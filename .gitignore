@@ -1,0 +1,22 @@
+# Node
+node_modules/
+dist/
+*.local
+
+# Tauri / Rust (future code/ scaffold)
+target/
+gen/schemas/
+
+# Vite
+.vite/
+
+# Env & secrets
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

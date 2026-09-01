@@ -1,0 +1,24 @@
+---
+description: Keep docs/progress.md and docs/stack.md current across sessions
+alwaysApply: true
+---
+
+# Progress docs
+
+Cursor chats for this repo crash often. Durable state lives in files, not chat history.
+
+## Always do
+
+1. At the start of a session that continues Toki work, read `docs/progress.md` and `docs/stack.md` before planning or coding.
+2. After any meaningful decision, scaffold step, or completed task, update `docs/progress.md` in the same turn:
+   - bump **Last updated** and **Status** / **Phase**
+   - append a short **Session log** entry (date + bullets)
+   - move resolved items out of **Open questions**
+3. If the stack or mandatory UI kit changes, update `docs/stack.md` and note it in the progress log. If scope changes, update `docs/features.md`.
+4. Do not treat chat memory as enough. If work happened and the docs were not updated, update them before ending the turn.
+
+## Do not
+
+- Put long design specs in `progress.md` (that belongs in `/design.md`).
+- Grow the real app inside `interface-sample/`.
+- Change locked stack choices without updating `docs/stack.md`.
