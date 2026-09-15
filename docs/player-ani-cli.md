@@ -9,11 +9,13 @@ Update when flags, env vars, or the invoke strategy change. Re-verify against [p
 | Owner | Responsibility |
 |-------|----------------|
 | Toki Tracker | AniList identity, lists, progress writeback |
-| Toki Player | Build argv/env, spawn ani-cli, observe playback lifecycle, report success/failure to UI |
+| Toki Player | Build argv/env, spawn ani-cli **resolve**, spawn/control **mpv via JSON IPC**, report lifecycle to UI |
 | Toki Watch together (low prio) | Later: sync pause/seek across peers; each peer still runs this Player path locally |
-| ani-cli | Search/scrape, pick stream URL, launch player (mpv by default) |
-| mpv / configured player | Actual playback |
+| ani-cli | Search/scrape, pick stream URL (`ANI_CLI_PLAYER=debug` for resolve-only) |
+| mpv / configured player | Actual playback (Toki-owned session + IPC; not “fire and forget ani-cli → mpv” only) |
 | ani-skip | Optional OP/ED skip flags for mpv |
+
+**Architecture (updated 2026-09-15):** ani-cli **resolves** streams. **Default play is in-app:** a loopback HLS proxy injects the CDN `Referer` (WebView cannot set it), then **hls.js** plays in the media stage. **Open in mpv** remains the external IPC fallback. Scrapers stay outside the binary. Never persist stream URLs.
 
 Toki does **not** vendor scrapers in v1. Prefer a **system** `ani-cli` on `PATH` (or a user-configured absolute path). That keeps GPL scrapers outside a permissive Toki core.
 

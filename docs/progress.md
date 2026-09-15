@@ -4,27 +4,27 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 
 ## Status
 
-**Phase:** product scoping → next: AniList tracker implementation  
-**App code:** none yet (`code/` empty)  
-**Last updated:** 2026-09-01  
-**Priority north star:** AniList load / edit / instant save. Everything else waits its turn.
+**Phase:** Tracker solid + hybrid player (ani-cli resolve → mpv IPC)  
+**App code:** `code/` — Tauri 2 + Vite/React; AniList OAuth/lists/CRUD; list cache; player probe/resolve/play  
+**Last updated:** 2026-09-15  
+**Priority north star:** AniList load / edit / instant save remains core; player is now on the path (hybrid B).
 
 ## Current plan
 
-1. Scaffold Tauri 2 + Vite React TypeScript (layout: `code/` vs root — still open).
-2. Tailwind + shadcn/Radix from `/design.md`.
-3. **AniList first:** OAuth, fetch MediaListCollection, search media, add/update/delete list entries with optimistic UI and instant AniList writeback; SQLite cache.
-4. Library / show UI on live AniList data (not mocks).
-5. Player against `docs/player-ani-cli.md` (probe → map → play → completion → progress bump).
-6. Discovery / Pace / notifications / onboarding polish once tracker + play loop work.
-7. **Watch together:** low priority — keep the spec in `features.md`; implement only after the above.
+1. ~~Scaffold Tauri 2 + Vite React TypeScript in `code/`.~~
+2. ~~Tailwind tokens from `/design.md`.~~
+3. ~~AniList OAuth + lists + search + save/delete with optimistic UI.~~
+4. Verify live AniList with a real developer client ID (user machine).
+5. ~~Local list cache (plugin-store / localStorage) — SQLite still later.~~
+6. ~~Player probe + resolve + IPC-controlled mpv play.~~
+7. Polish: auto mark-watched from percent, title rematch UX, true embed spike if Linux wid works.
+8. Discovery / Pace → Watch together last.
 
 ## Open questions
 
-- Repo layout: `code/` vs flatten to root.
 - Toki core license (permissive + system ani-cli vs GPL-all). **MIT is in place provisionally** (root `LICENSE`); revisit before publishing.
 - Offline write queue in v1 vs online-only mutations (instant AniList is the default path).
-- AniList ↔ ani-cli title matching UX.
+- AniList ↔ ani-cli title matching UX (manual query + `-S` shipped; confirm-flow polish open).
 - Player required vs optional install.
 - Sequels: suggest-only vs opt-in auto-Planning (score gate?).
 - Schedule: watching only vs + planning.
@@ -33,15 +33,38 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 - Episode skip: local defer-only vs optional AniList progress adjust.
 - Default notification pack after onboarding (which kinds start on).
 - “Watchable” alert: only after Play resolve, or airing-time + softer “checking sources”.
+- **True in-window libmpv embed** on Linux (plugins mark embed experimental) vs shipping IPC mpv window long-term.
 
 ## Settled (recent)
 
-- **Build order:** AniList tracker (load/modify/save instantly) → UI → Player → Discovery/Pace → Watch together last.
+- **Repo layout:** app lives under `code/` (not flattened to root).
+- **Build order:** AniList tracker → UI → Player → Discovery/Pace → Watch together last.
 - Watch together remains specified but **low priority**.
-- Pace soft/hard, multi-show allocators, habit→timeline, notifications, onboarding taste+optional AniList — as before.
 - Player contract: `docs/player-ani-cli.md`.
+- **Player architecture (2026-09-15): hybrid B** — ani-cli resolves; Toki-controlled mpv via JSON IPC. Not WebView `<video>`. Not vendored scrapers. libmpv pixel-embed deferred (Linux embed flaky).
+- Product id: `com.toki.app`; deep link scheme `toki://` → `toki://auth/callback` (**registered** at runtime on Linux/Windows via `register_all` + JS `register("toki")`; single-instance plugin forwards links to the open window).
+- Auth redirect: prefer `toki://auth/callback` in desktop; pin URL remains browser-only / manual fallback.
 
 ## Session log
+
+### 2026-09-15 — tracker harden + hybrid player B
+
+- Optimistic list/entry mutations; 429 one-shot retry; invalid-token logout; notes on media page.
+- List cache (`list-cache.ts`) for offline read of already-synced lists + library empty states / progress bars.
+- Player probe in Settings; Rust `player_resolve` / `player_play` / `player_ipc` / `player_stop`.
+- Media page Play: query + `-S` + quality → ani-cli debug resolve → mpv with IPC; title map stored without URLs; Mark watched.
+- Frontend `npm run build` green. Documented hybrid B in `stack.md`.
+- **Linux Wayland:** auto-set `__NV_DISABLE_EXPLICIT_SYNC=1` + `WEBKIT_DISABLE_DMABUF_RENDERER=1` before webview (Gdk Error 71 crash).
+- **AniList HTTP 400:** schema renamed `MediaListGroup.isCompletedList` → `isSplitCompletedList`; query + types fixed. Client now surfaces GraphQL error text on non-OK HTTP.
+
+### 2026-09-08 — tracker scaffold + AniList UI
+
+- Scaffolded Tauri 2 + Vite React TS into `code/`; Tailwind v4 + design tokens; package renamed to `toki`.
+- AniList module: GraphQL client (429/retry headers), auth store (Tauri plugin-store / localStorage fallback), Viewer + MediaListCollection + search + Save/Delete mutations.
+- App shell + routes: Login (client ID, open OAuth, paste redirect/hash, paste token), Library (status tabs, +1 ep), Search (add Plan/Watching/Completed), Media detail (status/progress/score/delete), Settings.
+- Tauri: productName Toki, deep-link + store + opener plugins, capabilities updated.
+- Frontend `npm run build` green. Full `tauri dev` may still need system WebKit deps on Linux.
+- **Auth:** desktop registers `toki://` (Rust `register_all` + JS `register`, single-instance for deep-link handoff). Login prefers `toki://auth/callback`; pin URL kept as browser/manual fallback. README/Settings updated.
 
 ### 2026-09-01 (2) — project review + fixes
 

@@ -44,7 +44,7 @@ MIT for the Toki core (provisional — final call tracked in `progress.md`). GPL
 ## Integrations (planned)
 
 - **AniList GraphQL:** OAuth (implicit + custom URI), list mutations as primary write path
-- **ani-cli:** system binary shell-out (quality, skip, Syncplay); not vendored scrapers in v1. Contract: `docs/player-ani-cli.md`
+- **Player (hybrid B):** system **ani-cli** resolves streams (`ANI_CLI_PLAYER=debug`); system **mpv** plays under Toki JSON IPC control. Scrapers stay outside the binary. True libmpv WebView embed is experimental on Linux — IPC-controlled mpv window is the shipping path. Contract: `docs/player-ani-cli.md`
 - **Self-host:** no Toki SaaS; optional later sync of Toki-owned state only
 
 ## Out of scope for now

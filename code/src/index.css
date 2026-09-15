@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #111016;
+  --color-nav: #17151d;
+  --color-surface: #1d1a23;
+  --color-surface-hover: #25212c;
+  --color-surface-active: #2b2633;
+  --color-border: #302b38;
+  --color-text: #f4f1f5;
+  --color-text-secondary: #b8b2be;
+  --color-text-muted: #8a8494;
+  --color-accent: #f84982;
+  --color-accent-fg: #1a0710;
+  --color-success: #35c89a;
+  --color-error: #e95c73;
+  --color-warning: #e7b65c;
+  --color-info: #7d9be8;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --font-sans: "Manrope", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-bg);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  /* Native controls on WebKit/GTK often ignore Tailwind text color without this. */
+  input,
+  select,
+  textarea {
+    color: var(--color-text);
+    background-color: var(--color-bg);
+    border-color: var(--color-border);
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--color-text-muted);
+    opacity: 1;
+  }
+
+  select {
+    color: var(--color-text);
+    background-color: var(--color-bg);
+  }
+
+  select option {
+    background-color: var(--color-surface);
+    color: var(--color-text);
+  }
+
+  /* Number spinners / date internals */
+  input[type="number"] {
+    appearance: textfield;
+  }
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    opacity: 0.5;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer components {
+  .toki-field {
+    @apply w-full rounded-md border border-border bg-bg px-3 py-1.5 text-sm text-text;
+  }
+
+  .toki-field-sm {
+    @apply rounded-md border border-border bg-bg px-2.5 py-1.5 text-sm tabular-nums text-text;
+  }
+
+  .toki-btn {
+    @apply rounded-md border border-border px-3 py-1.5 text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-50;
+  }
+
+  .toki-btn-primary {
+    @apply rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-50;
+  }
+
+  .toki-label {
+    @apply block text-[11px] font-medium uppercase tracking-wide text-text-muted;
+  }
+
+  .toki-section-title {
+    @apply text-[11px] font-semibold uppercase tracking-wide text-text-muted;
+  }
+}
