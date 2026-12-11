@@ -24,11 +24,13 @@ import {
   fetchCategoryArt,
   type BrowseFilters,
 } from "@/lib/anilist/browse";
+import { AniListError } from "@/lib/anilist/client";
 import { getListCache, setListCache } from "@/lib/anilist/list-cache";
 import type {
   Media,
   MediaListCollection,
   MediaListEntry,
+  MediaListGroup,
   MediaListStatus,
 } from "@/lib/anilist/types";
 import { useAuth, useOptionalAuth } from "@/lib/auth-context";
@@ -63,7 +65,74 @@ function listsKey(userId: number | undefined): ListsQueryKey {
   return ["anilist", "lists", userId] as const;
 }
 
-function patchCollectionEntry(
+const CANONICAL_GROUP_NAME: Record<MediaListStatus, string> = {
+  CURRENT: "Watching",
+  REPEATING: "Rewatching",
+  PLANNING: "Planning",
+  COMPLETED: "Completed",
+  PAUSED: "Paused",
+  DROPPED: "Dropped",
+};
+
+function findCanonicalGroupIndex(
+  lists: MediaListGroup[],
+  status: MediaListStatus,
+  mediaFormat: string | null | undefined,
+  preferredIndex: number,
+): number {
+  if (preferredIndex >= 0 && preferredIndex < lists.length && !lists[preferredIndex].isCustomList) {
+    return preferredIndex;
+  }
+
+  const canonicalLower = CANONICAL_GROUP_NAME[status].toLowerCase();
+  const exactIdx = lists.findIndex(
+    (g) => !g.isCustomList && !g.isSplitCompletedList && g.name.trim().toLowerCase() === canonicalLower,
+  );
+  if (exactIdx >= 0) return exactIdx;
+
+  if (status === "COMPLETED") {
+    const plainCompletedIdx = lists.findIndex(
+      (g) => !g.isCustomList && !g.isSplitCompletedList && g.name.toLowerCase().includes("complet"),
+    );
+    if (plainCompletedIdx >= 0) return plainCompletedIdx;
+
+    if (mediaFormat) {
+      const formatToken = mediaFormat.replace(/_/g, " ").toLowerCase();
+      const formatIdx = lists.findIndex(
+        (g) =>
+          !g.isCustomList &&
+          (g.isSplitCompletedList || g.name.toLowerCase().includes("complet")) &&
+          g.name.toLowerCase().includes(formatToken),
+      );
+      if (formatIdx >= 0) return formatIdx;
+    }
+
+    const splitIdx = lists.findIndex(
+      (g) => !g.isCustomList && (g.isSplitCompletedList || g.name.toLowerCase().includes("complet")),
+    );
+    if (splitIdx >= 0) return splitIdx;
+    return -1;
+  }
+
+  return lists.findIndex((g) => {
+    if (g.isCustomList) return false;
+    const name = g.name.trim().toLowerCase();
+    switch (status) {
+      case "CURRENT":
+        return name === "current" || (name.includes("watching") && !name.includes("rewatch"));
+      case "REPEATING":
+        return name === "repeating" || name.includes("rewatch") || name.includes("repeat");
+      case "PLANNING":
+        return name.includes("plan");
+      case "PAUSED":
+        return name.includes("paus");
+      case "DROPPED":
+        return name.includes("drop");
+    }
+  });
+}
+
+export function patchCollectionEntry(
   data: AnimeListsData | undefined,
   entryId: number | undefined,
   mediaId: number | undefined,
@@ -71,45 +140,81 @@ function patchCollectionEntry(
   serverEntry?: MediaListEntry,
 ): AnimeListsData | undefined {
   if (!data) return data;
-  const lists = data.collection.lists.map((group) => {
-    let entries = group.entries.map((e) => {
-      const match =
-        (entryId != null && e.id === entryId) ||
-        (mediaId != null && e.mediaId === mediaId);
-      if (!match) return e;
-      if (serverEntry) return { ...serverEntry, media: serverEntry.media ?? e.media };
-      return { ...e, ...patch, media: e.media };
-    });
 
-    // New entry (add from search) — only when we have a full server entry
-    if (
-      serverEntry &&
-      mediaId != null &&
-      !group.entries.some((e) => e.mediaId === mediaId || e.id === serverEntry.id) &&
-      group.name &&
-      !group.isCustomList
-    ) {
-      // AniList groups by status name; match loosely
-      const statusName = (serverEntry.status || "").toLowerCase();
-      const groupName = group.name.toLowerCase();
-      if (
-        groupName.includes(statusName) ||
-        (serverEntry.status === "CURRENT" && groupName.includes("watching")) ||
-        (serverEntry.status === "PLANNING" && groupName.includes("plan")) ||
-        (serverEntry.status === "COMPLETED" && groupName.includes("complet"))
-      ) {
-        entries = [serverEntry, ...entries];
+  const isMatch = (e: MediaListEntry) =>
+    (entryId != null && e.id === entryId) ||
+    (mediaId != null && e.mediaId === mediaId) ||
+    (serverEntry != null && (e.id === serverEntry.id || e.mediaId === serverEntry.mediaId));
+
+  let existing: MediaListEntry | undefined;
+  let originalNonCustomIdx = -1;
+  for (let i = 0; i < data.collection.lists.length; i++) {
+    const group = data.collection.lists[i];
+    const found = group.entries.find(isMatch);
+    if (found) {
+      if (!existing) existing = found;
+      if (!group.isCustomList && originalNonCustomIdx === -1) {
+        originalNonCustomIdx = i;
       }
     }
+  }
 
-    return { ...group, entries };
+  if (!serverEntry && !existing) return data;
+
+  const updated: MediaListEntry = serverEntry
+    ? { ...serverEntry, media: serverEntry.media ?? existing!.media }
+    : { ...existing!, ...patch, media: existing!.media };
+
+  // Keep custom lists intact (updating matching entries in place),
+  // and remove matching entries from all non-custom groups before reinserting.
+  const lists = data.collection.lists.map((group) => {
+    if (group.isCustomList) {
+      return {
+        ...group,
+        entries: group.entries.map((e) => (isMatch(e) ? updated : e)),
+      };
+    }
+    return {
+      ...group,
+      entries: group.entries.filter((e) => !isMatch(e)),
+    };
   });
+
+  const sameStatus = existing != null && existing.status === updated.status;
+  const targetIdx = findCanonicalGroupIndex(
+    lists,
+    updated.status,
+    updated.media?.format,
+    sameStatus ? originalNonCustomIdx : -1,
+  );
+
+  if (targetIdx >= 0) {
+    lists[targetIdx] = {
+      ...lists[targetIdx],
+      entries: [updated, ...lists[targetIdx].entries],
+    };
+  } else {
+    lists.push({
+      name: CANONICAL_GROUP_NAME[updated.status],
+      isCustomList: false,
+      isSplitCompletedList: false,
+      entries: [updated],
+    });
+  }
 
   return {
     ...data,
     collection: { ...data.collection, lists },
     fromCache: false,
   };
+}
+
+function findEntryInCollection(collection: MediaListCollection, mediaId: number): MediaListEntry | null {
+  for (const group of collection.lists) {
+    const found = group.entries.find((e) => e.mediaId === mediaId);
+    if (found) return found;
+  }
+  return null;
 }
 
 function removeCollectionEntry(
@@ -260,9 +365,12 @@ export function useBumpProgress() {
 
 /** Search & browse with infinite paging. Filters are the query key, so each view caches separately. */
 export function useBrowseAnime(filters: BrowseFilters) {
-  const { token } = useAuth();
+  const { token, viewer } = useAuth();
+  const queryKey = filters.onList
+    ? (["anilist", "browse", filters, viewer?.id ?? null] as const)
+    : (["anilist", "browse", filters] as const);
   return useInfiniteQuery({
-    queryKey: ["anilist", "browse", filters],
+    queryKey,
     queryFn: ({ pageParam }) => browseAnime(token, filters, pageParam),
     initialPageParam: 1,
     getNextPageParam: (last) => (last.hasNextPage ? last.page + 1 : undefined),
@@ -326,10 +434,30 @@ export function useMedia(mediaId: number) {
 
 export function useEntryForMedia(mediaId: number) {
   const { token, viewer, isLocal } = useAuth();
+  const queryClient = useQueryClient();
+  const userId = viewer?.id;
   return useQuery({
-    queryKey: ["anilist", "entry", viewer?.id, mediaId],
-    queryFn: () => (isLocal ? getLocalEntry(viewer!.id, mediaId) : fetchEntryForMedia(token!, viewer!.id, mediaId)),
-    enabled: Boolean((token || isLocal) && viewer?.id && mediaId > 0),
+    queryKey: ["anilist", "entry", userId, mediaId],
+    queryFn: async () => {
+      if (isLocal) return getLocalEntry(userId!, mediaId);
+      try {
+        return await fetchEntryForMedia(token!, userId!, mediaId);
+      } catch (err) {
+        if (err instanceof AniListError && (err.status === 401 || err.status === 403)) {
+          throw err;
+        }
+        const memCollection = queryClient.getQueryData<AnimeListsData>(listsKey(userId))?.collection;
+        if (memCollection) {
+          return findEntryInCollection(memCollection, mediaId);
+        }
+        const snap = await getListCache(userId!);
+        if (snap) {
+          return findEntryInCollection(snap.collection, mediaId);
+        }
+        throw err;
+      }
+    },
+    enabled: Boolean((token || isLocal) && userId && mediaId > 0),
     staleTime: 30_000,
   });
 }
@@ -423,13 +551,69 @@ export function useDeleteListEntry() {
       await queryClient.cancelQueries({ queryKey: ["anilist", "entry"] });
       const listsKeyFull = listsKey(userId);
       const prevLists = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
+
+      let mediaId: number | undefined;
       if (prevLists) {
+        for (const group of prevLists.collection.lists) {
+          const found = group.entries.find((e) => e.id === id);
+          if (found) {
+            mediaId = found.mediaId;
+            break;
+          }
+        }
         queryClient.setQueryData(listsKeyFull, removeCollectionEntry(prevLists, id));
       }
-      return { prevLists, listsKeyFull };
+
+      if (mediaId == null && userId != null) {
+        const entryQueries = queryClient.getQueriesData<MediaListEntry | null>({
+          queryKey: ["anilist", "entry", userId],
+        });
+        for (const [, entry] of entryQueries) {
+          if (entry && entry.id === id) {
+            mediaId = entry.mediaId;
+            break;
+          }
+        }
+      }
+
+      const entryKey = mediaId != null ? (["anilist", "entry", userId, mediaId] as const) : undefined;
+      const prevEntry = entryKey ? queryClient.getQueryData<MediaListEntry | null>(entryKey) : undefined;
+      if (entryKey) {
+        queryClient.setQueryData(entryKey, null);
+      }
+
+      return { prevLists, listsKeyFull, entryKey, prevEntry };
     },
     onError: (_err, _id, ctx) => {
       if (ctx?.prevLists) queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
+      if (ctx?.entryKey && ctx.prevEntry !== undefined) {
+        queryClient.setQueryData(ctx.entryKey, ctx.prevEntry);
+      }
+    },
+    onSuccess: (_deleted, id, ctx) => {
+      const listsKeyFull = ctx?.listsKeyFull ?? listsKey(userId);
+      const current = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
+      const next = current ? removeCollectionEntry(current, id) : undefined;
+      if (next) {
+        queryClient.setQueryData(listsKeyFull, next);
+      }
+      if (ctx?.entryKey) {
+        queryClient.setQueryData(ctx.entryKey, null);
+      }
+      if (userId && !isLocal) {
+        if (next?.collection) {
+          void setListCache(userId, next.collection);
+        } else {
+          void getListCache(userId).then((snap) => {
+            if (!snap) return;
+            const patched = removeCollectionEntry(
+              { collection: snap.collection, fromCache: true, cachedAt: snap.cachedAt },
+              id,
+            );
+            if (patched?.collection) void setListCache(userId, patched.collection);
+          });
+        }
+      }
     },
     onSettled: async () => {
       void queryClient.invalidateQueries({ queryKey: ["anilist", "lists"] });

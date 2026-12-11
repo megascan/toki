@@ -1,5 +1,5 @@
 import { getPrefs } from "@/lib/prefs";
-import { anilistRequest } from "./client";
+import { AniListError, anilistRequest } from "./client";
 import type {
   FuzzyDate,
   Media,
@@ -286,8 +286,11 @@ export async function fetchEntryForMedia(
       token,
     );
     return data.MediaList;
-  } catch {
-    return null;
+  } catch (err) {
+    if (err instanceof AniListError && err.status === 404) {
+      return null;
+    }
+    throw err;
   }
 }
 

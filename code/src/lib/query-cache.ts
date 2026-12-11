@@ -42,7 +42,15 @@ const PERSISTED: Record<string, number> = {
 };
 
 let store: Promise<Store> | null = null;
-const getStore = () => (store ??= Store.load(STORE_FILE));
+function getStore(): Promise<Store> {
+  if (!store) {
+    store = Store.load(STORE_FILE).catch((err) => {
+      store = null;
+      throw err;
+    });
+  }
+  return store;
+}
 
 const storage = {
   async getItem(key: string): Promise<string | null> {
@@ -73,8 +81,20 @@ const storage = {
 export const queryPersister = createAsyncStoragePersister({ storage, key: KEY, throttleTime: 2000 });
 
 export function shouldPersistQuery(query: Query): boolean {
-  const [scope, kind] = query.queryKey;
-  return query.state.status === "success" && scope === "anilist" && typeof kind === "string" && kind in PERSISTED;
+  const [scope, kind, filters] = query.queryKey;
+  if (query.state.status !== "success" || scope !== "anilist" || typeof kind !== "string" || !(kind in PERSISTED)) {
+    return false;
+  }
+  if (
+    kind === "browse" &&
+    filters &&
+    typeof filters === "object" &&
+    "onList" in filters &&
+    (filters as { onList?: unknown }).onList != null
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /** Keep persisted kinds in memory long enough to be worth saving. */
