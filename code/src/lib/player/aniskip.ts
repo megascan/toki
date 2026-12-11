@@ -36,12 +36,35 @@ type ApiResult = {
   }[];
 };
 
-async function fetchSkipTimes(malId: number, episode: number): Promise<SkipTime[]> {
+const ANISKIP_TIMEOUT_MS = 8_000;
+
+function withTimeout(signal: AbortSignal | undefined, ms: number): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  if (!signal) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeout]);
+  const ctrl = new AbortController();
+  const abort = (s: AbortSignal) => ctrl.abort(s.reason);
+  if (signal.aborted) abort(signal);
+  else if (timeout.aborted) abort(timeout);
+  else {
+    signal.addEventListener("abort", () => abort(signal), { once: true });
+    timeout.addEventListener("abort", () => abort(timeout), { once: true });
+  }
+  return ctrl.signal;
+}
+
+async function fetchSkipTimes(
+  malId: number,
+  episode: number,
+  signal?: AbortSignal,
+): Promise<SkipTime[]> {
   const qs = TYPES.map((t) => `types[]=${t}`).join("&");
   // episodeLength=0 returns every submission; we pick by real duration once the video loads.
-  const res = await fetch(`${API}/${malId}/${episode}?${qs}&episodeLength=0`);
-  // 404 = nobody has submitted times for this episode yet.
-  if (res.status === 404) return [];
+  const res = await fetch(`${API}/${malId}/${episode}?${qs}&episodeLength=0`, {
+    signal: withTimeout(signal, ANISKIP_TIMEOUT_MS),
+  });
+  // 404 = nobody has submitted times for this episode yet; 429 = rate-limited, skip silently.
+  if (res.status === 404 || res.status === 429) return [];
   if (!res.ok) throw new Error(`AniSkip ${res.status}`);
   const body = (await res.json()) as ApiResult;
   if (!body.found || !body.results) return [];
@@ -56,7 +79,7 @@ async function fetchSkipTimes(malId: number, episode: number): Promise<SkipTime[
 export function useSkipTimes(malId: number | null | undefined, episode: number | null) {
   return useQuery({
     queryKey: ["aniskip", malId, episode],
-    queryFn: () => fetchSkipTimes(malId!, episode!),
+    queryFn: ({ signal }) => fetchSkipTimes(malId!, episode!, signal),
     enabled: malId != null && malId > 0 && episode != null && episode > 0,
     staleTime: Infinity,
     retry: 1,
