@@ -37,27 +37,9 @@ import {
 import { useAllEntries } from "@/lib/anilist/hooks";
 import { useAuth } from "@/lib/auth-context";
 import type { MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
+import { LIBRARY_STATUSES } from "@/lib/route-search";
 import { formatTimeAgo, formatTimeUntil } from "@/lib/time";
 import { cn, statusLabel } from "@/lib/utils";
-
-/** Tab order — active statuses first. */
-export const LIBRARY_STATUSES: MediaListStatus[] = [
-  "CURRENT",
-  "REPEATING",
-  "PLANNING",
-  "COMPLETED",
-  "PAUSED",
-  "DROPPED",
-];
-
-export type LibrarySearch = { status?: MediaListStatus };
-
-export function parseLibrarySearch(search: Record<string, unknown>): LibrarySearch {
-  const s = search.status;
-  return typeof s === "string" && (LIBRARY_STATUSES as string[]).includes(s)
-    ? { status: s as MediaListStatus }
-    : {};
-}
 
 // ─── Sorting + filtering ────────────────────────────────────────────────────
 
