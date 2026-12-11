@@ -298,6 +298,7 @@ struct DebugLinks {
     url: String,
     audio_url: Option<String>,
     subtitle_url: Option<String>,
+    referrer: Option<String>,
     quality_label: Option<String>,
 }
 
@@ -308,7 +309,7 @@ fn http_url(s: &str) -> Option<&str> {
 
 fn parse_debug_output(text: &str) -> Result<DebugLinks, String> {
     let text = strip_ansi(text);
-    let mut listed: Vec<(String, String)> = Vec::new();
+    let mut listed: Vec<(String, String, Option<String>)> = Vec::new();
     let mut selected: Option<String> = None;
     let mut audio_url: Option<String> = None;
     let mut subtitle_url: Option<String> = None;
@@ -335,8 +336,10 @@ fn parse_debug_output(text: &str) -> Result<DebugLinks, String> {
             "subs" if subtitle_url.is_none() => subtitle_url = http_url(t).map(str::to_string),
             _ => {
                 if let Some((q, rest)) = t.split_once('>') {
-                    if let Some(u) = http_url(rest.split('|').next().unwrap_or(rest)) {
-                        listed.push((q.trim().to_string(), u.to_string()));
+                    let mut cols = rest.split('|');
+                    if let Some(u) = cols.next().and_then(http_url) {
+                        let referrer = cols.next().and_then(http_url).map(str::to_string);
+                        listed.push((q.trim().to_string(), u.to_string(), referrer));
                     }
                 }
             }
@@ -344,14 +347,12 @@ fn parse_debug_output(text: &str) -> Result<DebugLinks, String> {
     }
 
     let url = selected
-        .or_else(|| listed.first().map(|(_, u)| u.clone()))
+        .or_else(|| listed.first().map(|(_, u, _)| u.clone()))
         .ok_or_else(|| String::from("ani-cli did not return a stream URL"))?;
-    let quality_label = listed
-        .iter()
-        .find(|(_, u)| *u == url)
-        .or(listed.first())
-        .map(|(q, _)| q.clone());
-    Ok(DebugLinks { url, audio_url, subtitle_url, quality_label })
+    let matched = listed.iter().find(|(_, u, _)| *u == url).or(listed.first());
+    let quality_label = matched.map(|(q, _, _)| q.clone());
+    let referrer = matched.and_then(|(_, _, r)| r.clone());
+    Ok(DebugLinks { url, audio_url, subtitle_url, referrer, quality_label })
 }
 
 /// Captured mpv argv from a fake player (name must contain "mpv" so ani-cli
@@ -574,6 +575,58 @@ fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
     Some(best)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_resolve_result(
+    url: String,
+    subtitle_url: Option<String>,
+    audio_url: Option<String>,
+    referrer: Option<String>,
+    matched_title: Option<String>,
+    quality_label: Option<String>,
+    mpv_extra_args: Vec<String>,
+    skip_applied: bool,
+    upgrade_master: impl FnOnce(&str, Option<&str>) -> Option<String>,
+) -> ResolveResult {
+    let (url, audio_url) = match audio_url {
+        Some(a) => (url, Some(a)),
+        None => (upgrade_master(&url, referrer.as_deref()).unwrap_or(url), None),
+    };
+    ResolveResult {
+        url,
+        subtitle_url,
+        audio_url,
+        referrer,
+        matched_title,
+        quality_label,
+        mpv_extra_args,
+        skip_applied,
+        ok: true,
+    }
+}
+
+fn resolve_from_debug(
+    debug: DebugLinks,
+    captured: CapturedPlayArgs,
+    skip: bool,
+    upgrade_master: impl FnOnce(&str, Option<&str>) -> Option<String>,
+) -> ResolveResult {
+    let referrer = debug.referrer.or(captured.referrer);
+    let audio_url = debug.audio_url.or(captured.audio_url);
+    let subtitle_url = debug.subtitle_url.or(captured.subtitle_url);
+    let skip_applied = skip && !captured.skip_args.is_empty();
+    build_resolve_result(
+        debug.url,
+        subtitle_url,
+        audio_url,
+        referrer,
+        captured.matched_title,
+        debug.quality_label,
+        captured.skip_args,
+        skip_applied,
+        upgrade_master,
+    )
+}
+
 #[tauri::command(async)]
 pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
     let query = args.query.trim();
@@ -611,37 +664,28 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         let quality_label = parse_debug_output(&combined)
             .ok()
             .and_then(|d| d.quality_label);
-        let (url, audio_url) = match captured.audio_url {
-            Some(a) => (url, Some(a)),
-            None => (crate::stream_proxy::master_with_audio(&url, captured.referrer.as_deref()).unwrap_or(url), None),
-        };
-        return Ok(ResolveResult {
+        return Ok(build_resolve_result(
             url,
-            subtitle_url: captured.subtitle_url,
-            audio_url,
-            referrer: captured.referrer,
-            matched_title: captured.matched_title,
+            captured.subtitle_url,
+            captured.audio_url,
+            captured.referrer,
+            captured.matched_title,
             quality_label,
-            mpv_extra_args: captured.skip_args,
-            skip_applied: skip,
-            ok: true,
-        });
+            captured.skip_args,
+            skip,
+            crate::stream_proxy::master_with_audio,
+        ));
     }
 
-    // Fallback: debug player (URL only — no referrer).
+    // Fallback: debug player (preserve referrer and any captured metadata).
     let debug_out = run_ani_cli_debug(target, args.episode);
     match parse_debug_output(&debug_out) {
-        Ok(DebugLinks { url, audio_url, subtitle_url, quality_label }) => Ok(ResolveResult {
-            url,
-            subtitle_url,
-            audio_url,
-            referrer: None,
-            matched_title: None,
-            quality_label,
-            mpv_extra_args: Vec::new(),
-            skip_applied: false,
-            ok: true,
-        }),
+        Ok(debug) => Ok(resolve_from_debug(
+            debug,
+            captured,
+            skip,
+            crate::stream_proxy::master_with_audio,
+        )),
         Err(_) => {
             let merged = format!("{combined}\n{debug_out}");
             let mut msg = classify_ani_cli_failure(&merged, args.episode);
@@ -973,25 +1017,68 @@ fn installed_provider(ani_cli_path: Option<&str>) -> Result<Provider, String> {
     provider_from_script(&script)
 }
 
-fn provider_fetch(provider: &Provider, path: &str, query: Option<(&str, &str)>) -> Result<String, String> {
+const PROVIDER_MAX_RETRIES: usize = 2;
+const PROVIDER_BACKOFF_BASE_MS: u64 = 250;
+const PROVIDER_RETRY_CAP: Duration = Duration::from_secs(5);
+
+fn is_cloudflare_block(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("<title>just a moment")
+}
+
+fn provider_retry_delay(attempt: usize, retry_after: Option<&str>) -> Duration {
+    if let Some(secs) = retry_after.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Duration::from_secs(secs).min(PROVIDER_RETRY_CAP);
+    }
+    let mult = 1u64.checked_shl(attempt as u32).unwrap_or(u64::MAX);
+    Duration::from_millis(PROVIDER_BACKOFF_BASE_MS.saturating_mul(mult)).min(PROVIDER_RETRY_CAP)
+}
+
+fn provider_fetch_with(
+    provider: &Provider,
+    path: &str,
+    query: Option<(&str, &str)>,
+    max_retries: usize,
+    mut sleep: impl FnMut(Duration),
+) -> Result<String, String> {
     let url = format!("{}{}", provider.base, path);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .user_agent(&provider.agent)
-        .build();
-    let mut req = agent.get(&url);
-    if let Some((k, v)) = query {
-        req = req.query(k, v);
+    for attempt in 0..=max_retries {
+        let mut req = crate::dns::stream_agent()
+            .get(&url)
+            .set("User-Agent", &provider.agent)
+            .timeout(Duration::from_secs(10));
+        if let Some((k, v)) = query {
+            req = req.query(k, v);
+        }
+        match req.call() {
+            Ok(resp) => {
+                let page = resp.into_string().map_err(|e| format!("Search failed: {e}"))?;
+                if is_cloudflare_block(&page) {
+                    return Err("Search blocked by Cloudflare".into());
+                }
+                return Ok(page);
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let retry_after = resp.header("Retry-After").map(str::to_string);
+                let cf_mitigated = resp.header("cf-mitigated").is_some();
+                let body = resp.into_string().unwrap_or_default();
+                if cf_mitigated || is_cloudflare_block(&body) {
+                    return Err("Search blocked by Cloudflare".into());
+                }
+                let retryable = code == 429 || (500..=599).contains(&code);
+                if retryable && attempt < max_retries {
+                    sleep(provider_retry_delay(attempt, retry_after.as_deref()));
+                    continue;
+                }
+                return Err(format!("Search failed: HTTP {code}"));
+            }
+            Err(e) => return Err(format!("Search failed: {e}")),
+        }
     }
-    let page = match req.call() {
-        Ok(resp) => resp.into_string().map_err(|e| format!("Search failed: {e}"))?,
-        Err(ureq::Error::Status(code, _)) => return Err(format!("Search failed: HTTP {code}")),
-        Err(e) => return Err(format!("Search failed: {e}")),
-    };
-    if page.to_ascii_lowercase().contains("<title>just a moment") {
-        return Err("Search blocked by Cloudflare".into());
-    }
-    Ok(page)
+    unreachable!()
+}
+
+fn provider_fetch(provider: &Provider, path: &str, query: Option<(&str, &str)>) -> Result<String, String> {
+    provider_fetch_with(provider, path, query, PROVIDER_MAX_RETRIES, std::thread::sleep)
 }
 
 #[tauri::command(async)]
@@ -1274,6 +1361,19 @@ fn miruro_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> 
     Ok(ListingInfo { aired: parse_miruro_aired(&page), seasons: parse_miruro_seasons(&page), episode_count, episodes })
 }
 
+fn hianime_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> {
+    let page = provider_fetch(provider, &format!("/{id}"), None)?;
+    let num = id.rsplit('-').next().unwrap_or("");
+    let episodes = if num.is_empty() {
+        Vec::new()
+    } else {
+        let list = provider_fetch(provider, &format!("/api/theme/episode/list/{num}"), None)?;
+        parse_episode_list(&list, id)
+    };
+    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
+    Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+}
+
 #[tauri::command(async)]
 pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
     let id = args.id.trim();
@@ -1287,13 +1387,7 @@ pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
     if id.contains('_') {
         return Err("Bad listing id".into());
     }
-    let page = provider_fetch(&provider, &format!("/{id}"), None)?;
-    let num = id.rsplit('-').next().unwrap_or("");
-    let episodes = provider_fetch(&provider, &format!("/api/theme/episode/list/{num}"), None)
-        .map(|list| parse_episode_list(&list, id))
-        .unwrap_or_default();
-    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
-    Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+    hianime_listing(&provider, id)
 }
 
 // ─── Playback session (mpv + IPC) ───────────────────────────────────────────
@@ -1918,7 +2012,259 @@ https://ic.example/a/sub.jpeg
         assert_eq!(d.url, "https://ic.example/m/b.m3u8");
         assert_eq!(d.audio_url.as_deref(), Some("https://ic.example/m/aud.m3u8"));
         assert_eq!(d.subtitle_url.as_deref(), Some("https://ic.example/a/sub.jpeg"));
+        assert_eq!(d.referrer.as_deref(), Some("https://ultracloud.cc/"));
         assert_eq!(d.quality_label.as_deref(), Some("480p icarus-3-1"));
+    }
+
+    #[test]
+    fn parse_debug_output_no_pipe_referrer_none() {
+        let sample = "All links:\n720 >https://example.com/a.m3u8\nSelected link:\nhttps://example.com/a.m3u8\n";
+        let d = parse_debug_output(sample).unwrap();
+        assert_eq!(d.url, "https://example.com/a.m3u8");
+        assert!(d.referrer.is_none());
+    }
+
+    #[test]
+    fn provider_retry_delay_backoff_and_cap() {
+        assert_eq!(provider_retry_delay(0, None), Duration::from_millis(250));
+        assert_eq!(provider_retry_delay(1, None), Duration::from_millis(500));
+        assert_eq!(provider_retry_delay(0, Some("2")), Duration::from_secs(2));
+        assert_eq!(provider_retry_delay(0, Some(" 30 ")), Duration::from_secs(5));
+        assert_eq!(
+            provider_retry_delay(0, Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Duration::from_millis(250)
+        );
+    }
+
+    type MockResponse = (u16, Vec<(&'static str, &'static str)>, &'static str);
+    type MockHandle = std::thread::JoinHandle<Vec<(String, Option<String>)>>;
+
+    fn spawn_mock_server(responses: Vec<MockResponse>) -> (String, MockHandle) {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind mock server");
+        let base = format!("http://{}", server.server_addr());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, headers, body) in responses {
+                let Some(req) = server.recv_timeout(Duration::from_secs(5)).expect("recv") else {
+                    break;
+                };
+                let ua = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("user-agent"))
+                    .map(|h| h.value.as_str().to_string());
+                seen.push((req.url().to_string(), ua));
+                let mut resp = tiny_http::Response::from_string(body).with_status_code(status);
+                for (k, v) in headers {
+                    resp = resp.with_header(tiny_http::Header::from_bytes(k, v).unwrap());
+                }
+                req.respond(resp).expect("respond");
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    fn test_provider(base: String) -> Provider {
+        Provider { kind: ProviderKind::Hianime, base, agent: "TokiTestAgent/1.0".into() }
+    }
+
+    #[test]
+    fn provider_fetch_retries_429_and_5xx_with_backoff() {
+        let (base, handle) = spawn_mock_server(vec![
+            (429, vec![], "slow down"),
+            (503, vec![], "unavailable"),
+            (200, vec![], "ok body"),
+        ]);
+        let provider = test_provider(base);
+        let mut delays = Vec::new();
+        let body = provider_fetch_with(&provider, "/search", Some(("q", "frieren")), 2, |d| delays.push(d))
+            .expect("should recover after 2 retries");
+        assert_eq!(body, "ok body");
+        assert_eq!(delays, vec![Duration::from_millis(250), Duration::from_millis(500)]);
+        let seen = handle.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|(u, ua)| u == "/search?q=frieren" && ua.as_deref() == Some("TokiTestAgent/1.0")));
+    }
+
+    #[test]
+    fn provider_fetch_honors_and_caps_retry_after() {
+        let (base, handle) = spawn_mock_server(vec![
+            (429, vec![("Retry-After", "2")], "rate limited"),
+            (503, vec![("Retry-After", "60")], "overloaded"),
+            (200, vec![], "recovered"),
+        ]);
+        let provider = test_provider(base);
+        let mut delays = Vec::new();
+        let body = provider_fetch_with(&provider, "/search", None, 2, |d| delays.push(d))
+            .expect("should succeed");
+        assert_eq!(body, "recovered");
+        assert_eq!(delays, vec![Duration::from_secs(2), Duration::from_secs(5)]);
+        assert_eq!(handle.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn provider_fetch_exhausts_retries_on_5xx() {
+        let (base, handle) = spawn_mock_server(vec![
+            (500, vec![], "err1"),
+            (502, vec![], "err2"),
+            (503, vec![], "err3"),
+        ]);
+        let provider = test_provider(base);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&provider, "/search", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search failed: HTTP 503");
+        assert_eq!(delays, vec![Duration::from_millis(250), Duration::from_millis(500)]);
+        assert_eq!(handle.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn provider_fetch_does_not_retry_404_or_cloudflare() {
+        let (base, handle) = spawn_mock_server(vec![(404, vec![], "not found")]);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&test_provider(base), "/missing", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search failed: HTTP 404");
+        assert!(delays.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (base, handle) = spawn_mock_server(vec![(200, vec![], "<html><title>Just a moment...</title></html>")]);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&test_provider(base), "/cf200", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search blocked by Cloudflare");
+        assert!(delays.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (base, handle) = spawn_mock_server(vec![(503, vec![], "<html><title>Just a moment...</title></html>")]);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&test_provider(base), "/cf503", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search blocked by Cloudflare");
+        assert!(delays.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (base, handle) = spawn_mock_server(vec![(403, vec![("cf-mitigated", "challenge")], "blocked")]);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&test_provider(base), "/cf403", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search blocked by Cloudflare");
+        assert!(delays.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hianime_listing_propagates_episode_list_error() {
+        let (base, handle) = spawn_mock_server(vec![
+            (200, vec![], "<div>Aired: Oct 5, 2024</div>"),
+            (404, vec![], "missing"),
+        ]);
+        let err = hianime_listing(&test_provider(base), "frieren-42").unwrap_err();
+        assert_eq!(err, "Search failed: HTTP 404");
+        let seen = handle.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "/frieren-42");
+        assert_eq!(seen[1].0, "/api/theme/episode/list/42");
+
+        // Empty trailing numeric segment skips episode-list fetch cleanly.
+        let (base, handle) = spawn_mock_server(vec![(200, vec![], "<div>Aired: Oct 5, 2024</div>")]);
+        let info = hianime_listing(&test_provider(base), "frieren-").unwrap();
+        assert!(info.episodes.is_empty());
+        assert!(info.episode_count.is_none());
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn debug_fallback_preserves_metadata_and_upgrades_master() {
+        let debug = DebugLinks {
+            url: "https://cdn.example/1080/index.m3u8".into(),
+            audio_url: None,
+            subtitle_url: None,
+            referrer: Some("https://embed.example/".into()),
+            quality_label: Some("1080p".into()),
+        };
+        let captured = CapturedPlayArgs {
+            url: None,
+            audio_url: None,
+            referrer: Some("https://fallback.example/".into()),
+            subtitle_url: Some("https://cdn.example/sub.vtt".into()),
+            matched_title: Some("Frieren Episode 1".into()),
+            skip_args: vec!["--chapters-file=/tmp/ch".into()],
+        };
+        let mut seen_upgrade = None;
+        let res = resolve_from_debug(debug, captured, true, |url, referrer| {
+            seen_upgrade = Some((url.to_string(), referrer.map(str::to_string)));
+            Some("https://cdn.example/master.m3u8".into())
+        });
+        assert_eq!(
+            seen_upgrade,
+            Some(("https://cdn.example/1080/index.m3u8".into(), Some("https://embed.example/".into())))
+        );
+        assert_eq!(res.url, "https://cdn.example/master.m3u8");
+        assert!(res.audio_url.is_none());
+        assert_eq!(res.referrer.as_deref(), Some("https://embed.example/"));
+        assert_eq!(res.subtitle_url.as_deref(), Some("https://cdn.example/sub.vtt"));
+        assert_eq!(res.matched_title.as_deref(), Some("Frieren Episode 1"));
+        assert_eq!(res.quality_label.as_deref(), Some("1080p"));
+        assert_eq!(res.mpv_extra_args, vec!["--chapters-file=/tmp/ch"]);
+        assert!(res.skip_applied);
+        assert!(res.ok);
+    }
+
+    #[test]
+    fn debug_fallback_merges_captured_and_handles_empty_state() {
+        // When debug omits referrer/audio_url, captured values are merged and master upgrade is skipped.
+        let debug = DebugLinks {
+            url: "https://cdn.example/720/index.m3u8".into(),
+            audio_url: None,
+            subtitle_url: None,
+            referrer: None,
+            quality_label: Some("720p".into()),
+        };
+        let captured = CapturedPlayArgs {
+            url: None,
+            audio_url: Some("https://cdn.example/audio.m3u8".into()),
+            referrer: Some("https://captured.example/".into()),
+            subtitle_url: None,
+            matched_title: Some("Show Ep 2".into()),
+            skip_args: Vec::new(),
+        };
+        let res = resolve_from_debug(debug, captured, true, |_, _| {
+            panic!("master_with_audio should not run when audio_url is present");
+        });
+        assert_eq!(res.url, "https://cdn.example/720/index.m3u8");
+        assert_eq!(res.audio_url.as_deref(), Some("https://cdn.example/audio.m3u8"));
+        assert_eq!(res.referrer.as_deref(), Some("https://captured.example/"));
+        assert_eq!(res.matched_title.as_deref(), Some("Show Ep 2"));
+        assert!(!res.skip_applied);
+
+        // When skip is false, skip_applied stays false even if skip_args exist.
+        let debug = DebugLinks {
+            url: "https://cdn.example/720/index.m3u8".into(),
+            audio_url: None,
+            subtitle_url: None,
+            referrer: None,
+            quality_label: None,
+        };
+        let captured = CapturedPlayArgs {
+            skip_args: vec!["--script=/tmp/skip.lua".into()],
+            ..CapturedPlayArgs::default()
+        };
+        let res = resolve_from_debug(debug, captured, false, |_, _| None);
+        assert!(!res.skip_applied);
+        assert_eq!(res.mpv_extra_args, vec!["--script=/tmp/skip.lua"]);
+
+        // Empty captured + 5.1 debug output keeps optional metadata empty.
+        let debug = DebugLinks {
+            url: "https://cdn.example/a.m3u8".into(),
+            audio_url: None,
+            subtitle_url: None,
+            referrer: None,
+            quality_label: Some("720".into()),
+        };
+        let res = resolve_from_debug(debug, CapturedPlayArgs::default(), true, |_, _| None);
+        assert_eq!(res.url, "https://cdn.example/a.m3u8");
+        assert!(res.referrer.is_none());
+        assert!(res.matched_title.is_none());
+        assert!(res.mpv_extra_args.is_empty());
+        assert!(!res.skip_applied);
+        assert!(res.ok);
     }
 
     #[test]
