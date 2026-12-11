@@ -98,16 +98,15 @@ const REQUIRED: &[Required] = &[
 /// Element names from `gst-inspect-1.0` with no args (`plugin:  element: description`).
 #[cfg(target_os = "linux")]
 fn installed_elements() -> Option<std::collections::HashSet<String>> {
-    let out = std::process::Command::new("gst-inspect-1.0")
-        // Toki may point these at its fallback plugin + a private registry
-        // (see lib.rs); probe what the system itself provides.
-        .env_remove("GST_PLUGIN_PATH")
+    let mut cmd = std::process::Command::new("gst-inspect-1.0");
+    // Toki may point these at its fallback plugin + a private registry
+    // (see lib.rs); probe what the system itself provides.
+    cmd.env_remove("GST_PLUGIN_PATH")
         .env_remove("GST_PLUGIN_SYSTEM_PATH")
         .env_remove("GST_REGISTRY")
         .env_remove("GST_REGISTRY_1_0")
-        .env("GST_REGISTRY_FORK", "yes")
-        .output()
-        .ok()?;
+        .env("GST_REGISTRY_FORK", "yes");
+    let out = crate::process::run_command_bounded(&mut cmd, std::time::Duration::from_secs(5), None).ok()?;
     if !out.status.success() {
         return None;
     }

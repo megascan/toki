@@ -276,15 +276,22 @@ export function matchScore(matchedTitle: string, target: MatchTarget): number {
 
 export const EXACT_MATCH = 100;
 
+export type RunMeta = {
+  resolveId?: string;
+  probeMaxEpisode?: boolean;
+};
+
 /**
  * Await attempts in priority order. An exact title match returns at once
  * (nothing later can beat it); otherwise every attempt settles and the best
  * fit wins. `onError` sees each failure and may rethrow to abort.
+ * `onCancel` is invoked when returning early on an exact match or aborting.
  */
 export async function chooseHit<H extends { matchedTitle?: string }>(
   runs: Promise<H | null>[],
   target: MatchTarget,
   onError: (e: unknown) => void,
+  onCancel?: () => void,
 ): Promise<{ hit: H; index: number } | null> {
   const hits: { hit: H; index: number; matchedTitle?: string }[] = [];
   for (let index = 0; index < runs.length; index++) {
@@ -292,7 +299,12 @@ export async function chooseHit<H extends { matchedTitle?: string }>(
     try {
       hit = await runs[index];
     } catch (e) {
-      onError(e);
+      try {
+        onError(e);
+      } catch (abortErr) {
+        onCancel?.();
+        throw abortErr;
+      }
       continue;
     }
     if (!hit) continue;
@@ -301,6 +313,7 @@ export async function chooseHit<H extends { matchedTitle?: string }>(
       !isWrongSeason(hit.matchedTitle, target) &&
       matchScore(hit.matchedTitle, target) >= EXACT_MATCH
     ) {
+      onCancel?.();
       return { hit, index };
     }
     hits.push({ hit, index, matchedTitle: hit.matchedTitle });
@@ -1052,23 +1065,38 @@ async function numberingDiffers(
 async function runWaves<H extends { matchedTitle?: string }>(
   tries: RankedCandidate[],
   target: MatchTarget,
-  run: (query: string, selectNth: number) => Promise<H | null>,
+  run: (query: string, selectNth: number, episode?: number, meta?: RunMeta) => Promise<H | null>,
   onError: (e: unknown) => void,
+  waveOpts?: { resolveId?: string; onCancel?: (resolveId: string) => void; signal?: AbortSignal },
 ): Promise<RankedOutcome<H> | null> {
+  const probeMaxEpisode = tries.length === 1;
   for (let start = 0; start < tries.length; start += RANKED_WAVE) {
+    if (waveOpts?.signal?.aborted) return null;
     const wave = tries.slice(start, start + RANKED_WAVE);
-    const runs = wave.map((c) => run(c.query, c.selectNth));
+    const waveId = waveOpts?.resolveId ? `${waveOpts.resolveId}:w${start}` : undefined;
+    const cancelWave = () => {
+      if (waveId) waveOpts?.onCancel?.(waveId);
+    };
+    const runs = wave.map((c) =>
+      run(c.query, c.selectNth, undefined, { resolveId: waveId, probeMaxEpisode }),
+    );
     for (const r of runs) r.catch(() => undefined);
     for (let i = 0; i < wave.length; i++) {
       let hit: H | null;
       try {
         hit = await runs[i];
       } catch (e) {
-        onError(e);
+        try {
+          onError(e);
+        } catch (abortErr) {
+          cancelWave();
+          throw abortErr;
+        }
         continue;
       }
       const playedOther = hit?.matchedTitle != null && !hit.matchedTitle.startsWith(wave[i].title);
       if (!hit || (playedOther && !wave[i].exact && isWrongSeason(hit.matchedTitle, target))) continue;
+      cancelWave();
       return {
         kind: "hit",
         hit,
@@ -1088,9 +1116,12 @@ async function idShortcut<H extends { matchedTitle?: string }>(
   ranked: RankedCandidate[],
   opts: {
     target: MatchTarget;
-    run: (query: string, selectNth: number, episode?: number) => Promise<H | null>;
+    run: (query: string, selectNth: number, episode?: number, meta?: RunMeta) => Promise<H | null>;
     onError: (e: unknown) => void;
     onRanked?: (candidates: RankedCandidate[]) => void;
+    resolveId?: string;
+    onCancel?: (resolveId: string) => void;
+    signal?: AbortSignal;
   },
   info: ((id: string) => Promise<ListingInfo>) | null,
 ): Promise<RankedOutcome<H> | null> {
@@ -1106,7 +1137,13 @@ async function idShortcut<H extends { matchedTitle?: string }>(
     .filter((c) => (c.score === Infinity && !stalePin(c)) || c.id === own.id)
     .slice(0, RANKED_WAVE);
   opts.onRanked?.(tries);
-  return (await runWaves(tries, opts.target, opts.run, opts.onError)) ?? { kind: "miss", wrongSeason: null };
+  return (
+    (await runWaves(tries, opts.target, opts.run, opts.onError, {
+      resolveId: opts.resolveId,
+      onCancel: opts.onCancel,
+      signal: opts.signal,
+    })) ?? { kind: "miss", wrongSeason: null }
+  );
 }
 
 /**
@@ -1120,11 +1157,16 @@ export async function resolveRanked<H extends { matchedTitle?: string }>(opts: {
   pinned?: { query: string; selectNth: number };
   search: (query: string) => Promise<SearchListing[]>;
   /** `episode` overrides the target's when AniList's numbering maps elsewhere. */
-  run: (query: string, selectNth: number, episode?: number) => Promise<H | null>;
+  run: (query: string, selectNth: number, episode?: number, meta?: RunMeta) => Promise<H | null>;
   onError: (e: unknown) => void;
   onRanked?: (candidates: RankedCandidate[]) => void;
   /** A listing's page (air date, season strip): enables the doubtful-match lookups. */
   listing?: (id: string) => Promise<ListingInfo>;
+  /** Batch resolve ID used to scope wave cancellations. */
+  resolveId?: string;
+  /** Called immediately when a wave selects a winner or aborts. */
+  onCancel?: (resolveId: string) => void;
+  signal?: AbortSignal;
 }): Promise<RankedOutcome<H>> {
   const searched = await Promise.allSettled(opts.queries.map((q) => opts.search(q)));
   let results: Results = searched.flatMap((r, i) =>
@@ -1188,7 +1230,10 @@ export async function resolveRanked<H extends { matchedTitle?: string }>(opts: {
   const plan = info && ranked[0] ? await planEpisode(ranked[0], everything, opts.target, info) : null;
   if (plan) {
     try {
-      const hit = await opts.run(plan.candidate.query, plan.candidate.selectNth, plan.episode);
+      const hit = await opts.run(plan.candidate.query, plan.candidate.selectNth, plan.episode, {
+        resolveId: opts.resolveId,
+        probeMaxEpisode: true,
+      });
       if (hit) {
         return {
           kind: "hit",
@@ -1229,7 +1274,10 @@ export async function resolveRanked<H extends { matchedTitle?: string }>(opts: {
   }
   if (fallback) {
     try {
-      const hit = await opts.run(fallback.candidate.query, fallback.candidate.selectNth, fallback.episode);
+      const hit = await opts.run(fallback.candidate.query, fallback.candidate.selectNth, fallback.episode, {
+        resolveId: opts.resolveId,
+        probeMaxEpisode: true,
+      });
       if (hit) {
         return {
           kind: "hit",
@@ -1267,7 +1315,11 @@ export async function resolveRanked<H extends { matchedTitle?: string }>(opts: {
           (i === 0 || (c.score >= top - FALLBACK_WINDOW && (c.exact || (c.titleScore ?? 0) >= FALLBACK_MIN_TITLE)))),
     )
     .slice(0, RANKED_MAX_RUNS);
-  const played = await runWaves(tries, opts.target, opts.run, opts.onError);
+  const played = await runWaves(tries, opts.target, opts.run, opts.onError, {
+    resolveId: opts.resolveId,
+    onCancel: opts.onCancel,
+    signal: opts.signal,
+  });
   if (played) return played;
   const all = results.flatMap((r) => r.listings.map((l) => `${l.title} Episode 1`));
   return { kind: "miss", wrongSeason: ranked.length ? null : onlyWrongSeason(all, opts.target) };

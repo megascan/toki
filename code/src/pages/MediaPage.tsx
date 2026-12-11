@@ -9,9 +9,11 @@ import {
 } from "@/lib/anilist/hooks";
 import type { MediaListStatus } from "@/lib/anilist/types";
 import {
+  createResolveId,
   defaultQueryFromTitles,
   getPlayerSettings,
   getTitleMap,
+  playerCancelResolve,
   playerGetDuration,
   playerGetTimePos,
   playerPlay,
@@ -100,6 +102,24 @@ export function MediaPage() {
   const saveResume = useSetResume();
   const resumeRef = useRef<ResumePoint | null>(resume);
   resumeRef.current = resume;
+  const activeResolveRef = useRef<{ id: string; controller: AbortController } | null>(null);
+
+  function cancelActiveResolve() {
+    const active = activeResolveRef.current;
+    if (!active) return;
+    activeResolveRef.current = null;
+    active.controller.abort();
+    void playerCancelResolve(active.id);
+  }
+
+  function beginResolve() {
+    cancelActiveResolve();
+    const next = { id: createResolveId(), controller: new AbortController() };
+    activeResolveRef.current = next;
+    return next;
+  }
+
+  useEffect(() => () => cancelActiveResolve(), []);
 
   const media = mediaQuery.data;
   const entry = entryQuery.data;
@@ -316,6 +336,7 @@ export function MediaPage() {
       setMatchOpen(true);
       return;
     }
+    const req = beginResolve();
     setPlayBusy(true);
     try {
       setPlayMsg(opts.resumeAt != null ? "Switching stream…" : "Resolving stream…");
@@ -342,8 +363,13 @@ export function MediaPage() {
         aniCliPath,
         // ani-skip only produces mpv flags; the in-app player asks AniSkip directly.
         skip: false,
-        onAttempt: (msg) => setPlayMsg(msg),
+        resolveId: req.id,
+        signal: req.controller.signal,
+        onAttempt: (msg) => {
+          if (!req.controller.signal.aborted) setPlayMsg(msg);
+        },
       });
+      if (req.controller.signal.aborted) return;
       const usedQ = resolved.usedQuery ?? q;
       const usedS = resolved.usedSelectNth ?? (selectNth > 0 ? selectNth : 1);
       setQueryDraft(usedQ);
@@ -384,6 +410,7 @@ export function MediaPage() {
         : "";
       setPlayMsg(`Playing in-app${matched}${fellBackToSub ? " · no dub found, playing sub" : ""}`);
     } catch (e) {
+      if (req.controller.signal.aborted) return;
       setPlayMsg(null);
       const msg = e instanceof Error ? e.message : String(e);
       const pmax = providerMaxFromError(msg);
@@ -394,7 +421,10 @@ export function MediaPage() {
       setError(msg.replace(/\s*\[providerMax=\d+\]\s*$/, ""));
       setMatchOpen(true);
     } finally {
-      setPlayBusy(false);
+      if (activeResolveRef.current?.id === req.id) {
+        activeResolveRef.current = null;
+        setPlayBusy(false);
+      }
     }
   }
 
@@ -423,6 +453,7 @@ export function MediaPage() {
       setMatchOpen(true);
       return;
     }
+    const req = beginResolve();
     setPlayBusy(true);
     try {
       setPlayMsg("Resolving for mpv…");
@@ -447,8 +478,13 @@ export function MediaPage() {
         selectNth: selectNth > 0 ? selectNth : undefined,
         aniCliPath,
         skip: skipIntro,
-        onAttempt: (msg) => setPlayMsg(msg),
+        resolveId: req.id,
+        signal: req.controller.signal,
+        onAttempt: (msg) => {
+          if (!req.controller.signal.aborted) setPlayMsg(msg);
+        },
       });
+      if (req.controller.signal.aborted) return;
       setEmbed(null);
       await playerStop();
       await playerPlay({
@@ -471,10 +507,14 @@ export function MediaPage() {
         `Playing in mpv (external window)${skipNote}${fellBackToSub ? " · no dub found, playing sub" : ""}`,
       );
     } catch (e) {
+      if (req.controller.signal.aborted) return;
       setPlayMsg(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setPlayBusy(false);
+      if (activeResolveRef.current?.id === req.id) {
+        activeResolveRef.current = null;
+        setPlayBusy(false);
+      }
     }
   }
 
@@ -491,7 +531,7 @@ export function MediaPage() {
     try {
       return { resolved: await playerResolveWithFallback({ ...input, dub: wantDub }), fellBackToSub: false };
     } catch (e) {
-      if (!wantDub) throw e;
+      if (!wantDub || input.signal?.aborted) throw e;
       input.onAttempt?.("No dub found — trying sub…");
       return { resolved: await playerResolveWithFallback({ ...input, dub: false }), fellBackToSub: true };
     }
