@@ -163,6 +163,40 @@ fn is_ass(body: &[u8]) -> bool {
     body.starts_with(b"[Script Info]")
 }
 
+fn srt_timestamp(time: &str) -> Option<String> {
+    let bytes = time.as_bytes();
+    if bytes.len() != 12 || bytes[2] != b':' || bytes[5] != b':' || bytes[8] != b',' {
+        return None;
+    }
+    if !bytes.iter().enumerate().all(|(i, byte)| matches!(i, 2 | 5 | 8) || byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(time.replace(',', "."))
+}
+
+fn srt_to_vtt(srt: &str) -> Option<String> {
+    let srt = srt.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<_> = srt.lines().collect();
+    let mut out = String::from("WEBVTT\n\n");
+    let header_len = out.len();
+    for cue in lines.split(|line| line.trim().is_empty()) {
+        let [number, timing, text @ ..] = cue else { continue };
+        if number.trim().parse::<u32>().is_err() || text.is_empty() {
+            continue;
+        }
+        let Some((start, end)) = timing.split_once("-->") else { continue };
+        let Some(start) = srt_timestamp(start.trim()) else { continue };
+        let Some(end) = end.split_ascii_whitespace().next().and_then(srt_timestamp) else { continue };
+        out.push_str(&format!("{start} --> {end}\n"));
+        for line in text {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    (out.len() > header_len).then_some(out)
+}
+
 fn is_mpeg_ts(body: &[u8]) -> bool {
     body.len() > 188 && body[0] == 0x47 && body[188] == 0x47
 }
@@ -318,12 +352,33 @@ impl Reply {
     fn text(status: u16, body: impl Into<String>) -> Self {
         Reply { status, content_type: None, body: body.into().into_bytes() }
     }
+
+    fn vtt(body: Vec<u8>) -> Self {
+        Reply { status: 200, content_type: Some("text/vtt; charset=utf-8".into()), body }
+    }
 }
 
-/// Answer one proxied GET. `path` is `/<token>/v/<target>`; rewritten playlist
+fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
+    let text = String::from_utf8_lossy(&body);
+    let signature = text.trim_start_matches('\u{feff}').lines().next().unwrap_or_default();
+    if signature == "WEBVTT" || signature.starts_with("WEBVTT ") || signature.starts_with("WEBVTT\t") {
+        return Reply::vtt(body);
+    }
+    if is_ass(&body) {
+        return Reply::vtt(ass_to_vtt(&text).into_bytes());
+    }
+    if let Some(vtt) = srt_to_vtt(&text) {
+        return Reply::vtt(vtt.into_bytes());
+    }
+    Reply { status: 200, content_type: Some(content_type), body }
+}
+
+/// Answer one proxied GET. Media uses `/<token>/v/<target>`, subtitles use
+/// `/<token>/s/<target>`, and rewritten playlist
 /// URIs hang off `base` (`http://127.0.0.1:<port>`, or the LAN server's `/p`).
 fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
     let target_prefix = format!("/{token}/v/");
+    let subtitle_prefix = format!("/{token}/s/");
     let origin = format!("{base}/{token}");
     if let Some(enc) = path.strip_prefix(&format!("/{token}/m/")) {
         let enc = enc.split('?').next().unwrap_or(enc);
@@ -340,7 +395,8 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
         };
     }
     // Requests without the session token are refused.
-    let Some(enc) = path.strip_prefix(&target_prefix) else {
+    let subtitle = path.strip_prefix(&subtitle_prefix);
+    let Some(enc) = subtitle.or_else(|| path.strip_prefix(&target_prefix)) else {
         return Reply::text(404, "not found");
     };
     let target = match decode_target(enc.split('?').next().unwrap_or(enc)) {
@@ -348,6 +404,7 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
         Err(e) => return Reply::text(400, e),
     };
     match fetch_upstream(&target, referrer) {
+        Ok((ct, body)) if subtitle.is_some() => subtitle_reply(ct, body),
         Ok((ct, body)) if is_m3u8(&ct, &target, &body) => {
             let text = String::from_utf8_lossy(&body);
             let rewritten = match Url::parse(&target) {
@@ -360,11 +417,7 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
                 body: rewritten.into_bytes(),
             }
         }
-        Ok((_, body)) if is_ass(&body) => Reply {
-            status: 200,
-            content_type: Some("text/vtt; charset=utf-8".into()),
-            body: ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes(),
-        },
+        Ok((_, body)) if is_ass(&body) => Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes()),
         Ok((_, body)) if is_mpeg_ts(&body) => Reply { status: 200, content_type: Some("video/mp2t".into()), body },
         Ok((ct, body)) => Reply { status: 200, content_type: Some(ct), body },
         Err(e) => Reply::text(502, e),
@@ -485,7 +538,7 @@ pub fn start_proxy(
     let subtitle_path = subtitle_url.and_then(|s| {
         let s = s.trim();
         if s.starts_with("http://") || s.starts_with("https://") {
-            Some(format!("{origin}{}", proxy_path_for(s)))
+            Some(format!("{origin}/s/{}", encode_target(s)))
         } else {
             None
         }
@@ -549,6 +602,19 @@ mod tests {
             vtt,
             "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nFirst\n\n00:00:12.300 --> 00:00:14.050\nHello, world\nA &lt;b> &amp; c d\n\n"
         );
+    }
+
+    #[test]
+    fn subtitle_response_serves_srt_and_mislabeled_vtt_as_webvtt() {
+        let srt = "\u{feff}1\r\n00:00:01,123 --> 00:00:02,456\r\n<i>First</i>\r\nSecond line\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000 X1:100 X2:200\r\nLast";
+        let expected = b"WEBVTT\n\n00:00:01.123 --> 00:00:02.456\n<i>First</i>\nSecond line\n\n00:00:03.000 --> 00:00:04.000\nLast\n\n";
+        let converted = subtitle_reply("application/x-subrip".into(), srt.as_bytes().to_vec());
+        assert_eq!(converted.content_type.as_deref(), Some("text/vtt; charset=utf-8"));
+        assert_eq!(converted.body, expected);
+
+        let supplied = subtitle_reply("application/octet-stream".into(), expected.to_vec());
+        assert_eq!(supplied.content_type, converted.content_type);
+        assert_eq!(supplied.body, expected);
     }
 
     #[test]
@@ -683,14 +749,15 @@ mod live_tests {
     }
 
     /// ani-cli 5.2 split streams: resolve live, then walk master → audio/video → one segment each, plus subs.
-    /// `TOKI_TEST_QUERY=Frieren cargo test --lib split_audio_live -- --ignored --nocapture`
+    /// Set `TOKI_TEST_QUERY` and `TOKI_TEST_EPISODE` to check a specific episode.
     #[test]
     #[ignore]
     fn split_audio_live() {
         let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
         let query = std::env::var("TOKI_TEST_QUERY").unwrap_or_else(|_| "Frieren".into());
+        let episode = std::env::var("TOKI_TEST_EPISODE").map_or(1, |value| value.parse::<u32>().expect("episode number"));
         let r: crate::player::ResolveArgs = serde_json::from_value(serde_json::json!({
-            "query": query, "episode": 1, "quality": "best", "selectNth": 1
+            "query": query, "episode": episode, "quality": "best", "selectNth": 1
         }))
         .unwrap();
         let res = crate::player::player_resolve(r).expect("resolve");
@@ -713,13 +780,11 @@ mod live_tests {
             assert!(is_mpeg_ts(&first_segment(audio)));
             assert!(is_mpeg_ts(&first_segment(video)));
         }
-        if let Some(sub) = sub {
-            let resp = ureq::get(&sub).call().expect("sub");
-            assert!(resp.header("content-type").unwrap_or("").contains("vtt"));
-            let body = resp.into_string().unwrap();
-            eprintln!("{}", &body[..body.len().min(200)]);
-            assert!(body.starts_with("WEBVTT") && body.contains(" --> "));
-        }
+        let sub = sub.expect("subtitle URL");
+        let resp = ureq::get(&sub).call().expect("sub");
+        assert!(resp.header("content-type").unwrap_or("").contains("vtt"));
+        let body = resp.into_string().unwrap();
+        assert!(body.trim_start_matches('\u{feff}').starts_with("WEBVTT") && body.contains(" --> "));
         stop_proxy();
     }
 }
