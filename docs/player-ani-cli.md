@@ -9,11 +9,11 @@ Update when flags, env vars, or the invoke strategy change. Re-verify against [p
 | Owner | Responsibility |
 |-------|----------------|
 | Toki Tracker | AniList identity, lists, progress writeback |
-| Toki Player | Build argv/env, spawn ani-cli **resolve**, spawn/control **mpv via JSON IPC**, report lifecycle to UI |
+| Toki Player | Build argv/env, run `ani-cli` capture-resolve (`player_resolve`), start the in-app loopback HLS proxy (`player_play_embedded`) or spawn/control external `mpv` via Unix-socket JSON IPC (`player_play` / `player_ipc`), and report lifecycle/resume state to UI |
 | Toki Watch together (low prio) | Later: sync pause/seek across peers; each peer still runs this Player path locally |
-| ani-cli | Search/scrape, pick stream URL (`ANI_CLI_PLAYER=debug` for resolve-only) |
-| mpv / configured player | Actual playback (Toki-owned session + IPC; not “fire and forget ani-cli → mpv” only) |
-| ani-skip | Optional OP/ED skip flags for mpv |
+| ani-cli | Search/scrape and resolve stream arguments (`ANI_CLI_PLAYER=<tmp>/toki-capture-mpv` primary capture, `ANI_CLI_PLAYER=debug` fallback) |
+| EmbeddedPlayer / mpv | Default playback is in-app (`EmbeddedPlayer` + `hls.js` via loopback proxy); external `mpv` is the optional Toki-owned session with `--input-ipc-server` JSON IPC |
+| AniSkip API / ani-skip | In-app OP/ED/recap skip queries `api.aniskip.com` directly by AniList `media.idMal`; `ani-skip` on `PATH` is optional and only used for external `mpv` skip flags |
 
 **Architecture (updated 2026-09-15):** ani-cli **resolves** streams. **Default play is in-app:** a loopback HLS proxy injects the CDN `Referer` (WebView cannot set it), then **hls.js** plays in the media stage. **Open in mpv** remains the external IPC fallback. Scrapers stay outside the binary. Never persist stream URLs.
 
@@ -30,7 +30,7 @@ Toki does **not** vendor scrapers in v1. Prefer a **system** `ani-cli` on `PATH`
 - No JSON IPC, no stable machine-readable search API.
 - Interactive by default (fzf/rofi). GUI must drive **non-interactive** flags or a debug/custom player path.
 - Provider backends churn (v5 moved scrapers). Expect breakage; isolate behind this module.
-- Skip is mpv-oriented and often needs a MAL id scraped by ani-cli.
+- Skip has two paths: in-app playback queries the AniSkip API directly using AniList `media.idMal` (`code/src/lib/player/aniskip.ts`), whereas external `mpv` skip flags (`--skip`) rely on `ani-cli` + optional `ani-skip` on `PATH` (soft-degraded to no-skip when `ani-skip` is absent).
 - Env vars are unstable across ani-cli versions; prefer flags when both exist. Re-check on upgrade.
 
 ## v1 cut
@@ -57,7 +57,7 @@ Toki does **not** vendor scrapers in v1. Prefer a **system** `ani-cli` on `PATH`
 | Field | Purpose |
 |-------|---------|
 | `anilist_media_id` | Stable Toki/AniList key |
-| `ani_cli_query` | Search string that worked (usually romanized title) |
+| `ani_cli_query` | Search string that worked (defaults to `title.english`, then `userPreferred`, `romaji`, `native`) |
 | `ani_cli_select_nth` | Optional `-S` index when search is ambiguous |
 | `preferred_quality` | Per-title or global: `best` / `worst` / `360` / `480` / `720` / `1080` |
 | `dub` | Per-title audio override (unset = global preference); passed as `--dub` |
@@ -69,44 +69,64 @@ Never persist stream URLs, cookies, or scraper HTML in the product DB.
 
 ## Happy-path invoke
 
-### Play (preferred)
+### Resolve & handoff (shipped capture-resolve pipeline)
 
-Non-interactive play of one episode:
+Toki does **not** let `ani-cli` launch the video player directly. Instead, `player_resolve` (`code/src-tauri/src/player.rs`) runs `ani-cli` in a capture-only mode and hands the resolved stream to either the in-app loopback proxy (`player_play_embedded`) or a Toki-owned `mpv` process (`player_play`).
+
+1. **Primary capture (`write_capture_player` + `run_ani_cli_capture`):**
+   - Creates a per-run temp directory (`toki-ani-capture-<pid>-<ep>-<seq>`) so concurrent title/match variants do not collide.
+   - Writes an executable `/bin/sh` script named `toki-capture-mpv` (the filename contains `"mpv"` so `ani-cli` emits `--referrer`, `--sub-file`, `--audio-file`, and `ani-skip` flags) that dumps `"$@"` line-by-line to `$TOKI_MPV_CAPTURE` (`args.txt`) and exits `0`.
+   - Invokes `ani-cli` non-interactively with `stdin` null and piped stdout/stderr:
 
 ```bash
+ANI_CLI_PLAYER="/tmp/toki-ani-capture-…/toki-capture-mpv" \
+TOKI_MPV_CAPTURE="/tmp/toki-ani-capture-…/args.txt" \
+ANI_CLI_NO_DETACH=1 \
+ANI_CLI_EXIT_AFTER_PLAY=1 \
+TERM=xterm-256color \
 ani-cli \
-  -q "$QUALITY" \
-  -e "$EPISODE" \
-  -S "$SELECT_NTH" \
-  --skip \                    # if skip_intro
   --no-detach \
   --exit-after-play \
+  -q "$QUALITY" \
+  -e "$EPISODE" \
+  -S "$SELECT_NTH" \          # omitted if unset / 0
+  --dub \                     # if dub requested
+  --skip \                    # only if skip requested AND ani-skip is on PATH
   "$QUERY"
 ```
 
+2. **Debug fallback (`run_ani_cli_debug`):**
+   - If `toki-capture-mpv` captures no stream URL, `player_resolve` falls back to `ANI_CLI_PLAYER=debug` (`code/src-tauri/src/player.rs`).
+   - This fallback returns only what debug output exposes (stream/audio/subtitle URLs and optional quality label) **without** referrer or skip arguments (`referrer: None`, `mpv_extra_args: []`, `skip_applied: false`).
+   - If both capture and debug fail and output reports an invalid episode, `find_max_provider_episode` binary-searches the highest episode the provider accepts via `run_ani_cli_debug`.
+
+3. **Playback handoff:**
+   - **In-app (default):** `player_play_embedded` stops any active external `mpv` session, starts the loopback HLS proxy (`stream_proxy::start_proxy`) to inject the CDN `Referer` and handle split audio/subtitles, and returns localhost playlist/subtitle URLs to `EmbeddedPlayer` (`hls.js`).
+   - **External `mpv` (fallback):** `player_play` spawns `mpv` directly with `--input-ipc-server=<tmp>/toki-mpv-<pid>.sock`, `--force-window=yes`, `--keep-open=yes`, `--no-terminal`, `--idle=once`, a browser-like `--user-agent`, optional `--title`/`--force-media-title`, `--referrer` + derived `Origin` header, `--audio-file`, filtered `ani-skip` flags (`is_skip_flag`), optional `--start`, `--sub-file`, and `-- <url>`, waiting up to 5s for the IPC socket to appear.
+
 Notes:
 
-- **No `--` before the query.** ani-cli (verified 5.1.0) has no end-of-options handling: `--` is appended to the search text (`--+Frieren`), the site falls back to its popular list, and `-S 1` silently plays the wrong show (Attack on Titan). `player.rs` passes the query bare.
-- Omit `-S` when the mapping has no nth (only if the query is unique enough that ani-cli won’t open a menu — if it still menus, the mapping is incomplete; force a confirm UI).
-- `--no-detach` + `--exit-after-play` (mpv) keep the process in the foreground so Toki can wait on exit code.
-- Set env as backup/defaults, flags win:
+- **No `--` before the query.** `ani-cli` (verified 5.1.0) has no end-of-options handling: `--` is appended to the search text (`--+Frieren`), the site falls back to its popular list, and `-S 1` silently plays the wrong show (Attack on Titan). `player.rs` passes the query bare.
+- Omit `-S` when the mapping has no nth (only if the query is unique enough that `ani-cli` won’t open a menu — if it still menus, the mapping is incomplete; force a confirm UI).
+- `ani-cli` dies outright when `--skip` is set and `ani-skip` is missing, so `player_resolve` checks `find_on_path("ani-skip")` first and degrades to no-skip rather than failing the resolve.
+- Env vars used on `ani-cli` resolve runs:
 
 | Env | Use |
 |-----|-----|
-| `ANI_CLI_QUALITY` | Default quality if flag omitted |
-| `ANI_CLI_SKIP_INTRO=1` | Skip without `--skip` |
-| `ANI_CLI_PLAYER` | `mpv` (default) or absolute player; `debug` for URL-only spike |
-| `ANI_CLI_PLAYER_FLAGS` | Extra mpv flags (IPC socket path later) |
-| `ANI_CLI_NO_DETACH=1` | Same family as `--no-detach` |
-| `ANI_CLI_EXIT_AFTER_PLAY=1` | Same family as `--exit-after-play` |
-| `ANI_CLI_MODE=sub` | Not set by Toki — audio is chosen per resolve via the `--dub` flag |
+| `ANI_CLI_PLAYER` | Temporary `toki-capture-mpv` script on primary resolve; `debug` on fallback |
+| `TOKI_MPV_CAPTURE` | Output path (`args.txt`) where `toki-capture-mpv` records the captured `mpv` argv |
+| `ANI_CLI_NO_DETACH=1` | Paired with `--no-detach` so `ani-cli` stays synchronous until capture finishes |
+| `ANI_CLI_EXIT_AFTER_PLAY=1` | Paired with `--exit-after-play` so `ani-cli` exits immediately after invoking the capture script |
+| `TERM=xterm-256color` | Keeps a TTY-like `TERM` so `ani-cli` does not switch to `dmenu`/`rofi` |
+| `ANI_CLI_PLAYER_FLAGS` | Not used by Toki — `player_play` spawns `mpv` directly with `--input-ipc-server` |
+| `ANI_CLI_MODE` | Not set by Toki — audio is chosen per resolve via the `--dub` flag |
 
 ### Probe (onboarding / Settings)
 
 ```bash
 command -v ani-cli && ani-cli -V
 command -v mpv && mpv --version
-command -v ani-skip   # optional; soft-fail if skip enabled but missing
+command -v ani-skip   # optional; external mpv skip flags only (soft-degraded if missing)
 command -v fzf        # REQUIRED — see note below
 ```
 
@@ -126,7 +146,7 @@ Use to verify a stream URL exists without opening a window. Do not log full URLs
 
 AniList ids are not ani-cli ids. Mapping is Toki’s job.
 
-1. Default query = AniList `title.romaji` (fallback `english`, then `native`).
+1. Default query = AniList `title.english`, falling back to `userPreferred`, `romaji`, and `native` (`defaultQueryFromTitles` in `code/src/lib/player/matching.ts`). Ranked candidate generation (`titleQueryCandidates`) uses the same English-first precedence (`primary`, `title.english`, `title.userPreferred`, `title.romaji`, plus punctuation/season variants and filtered Latin synonyms).
 2. Run a **confirm** flow the first time: show top search candidates (see Candidate listing below). User picks one → store `ani_cli_query` + `ani_cli_select_nth`.
 3. Later plays reuse the mapping. Offer “Rematch title…” in the show menu when play fails or the user says it’s wrong.
 4. Episode number = AniList progress target / explicit ep. Be aware of specials and cour splits — if play fails, offer episode override without destroying the title map.
@@ -157,20 +177,26 @@ v1 should ship (1) + (3). Do not pretend AniList → ani-cli is automatic and pe
 
 ```text
 UI Play
-  → Player builds argv/env
-  → spawn ani-cli (piped stderr; no TTY fzf if mapping complete)
-  → wait (no-detach / exit-after-play)
-  → interpret exit + timing
-  → UI: success | retry | rematch | mark watched manually
+  → player_resolve (ani-cli via toki-capture-mpv; ANI_CLI_PLAYER=debug fallback)
+  → In-app (default): player_play_embedded → loopback HLS proxy → EmbeddedPlayer (hls.js + AniSkip API)
+  → External (fallback): player_play → mpv (--input-ipc-server) → player_ipc Unix-socket JSON IPC polling
+  → UI: resume sync | up-next | mark watched | retry / rematch on failure
 ```
 
-**Completion signal (v1)**
+**In-app playback & AniSkip**
 
-- Primary: process exit after `--exit-after-play` with a minimum watch duration threshold (e.g. > 2 minutes) → treat as “played.”
-- The exit code itself is **not** a completion signal: mpv exits 0 both for natural end-of-playback and for a user quit at any point. Only the wall-clock duration distinguishes them (and even that can’t see percent-watched), so never auto-bump on exit code alone.
-- `--exit-after-play` already implies `--no-detach` in current ani-cli; passing both is harmless redundancy.
-- Always offer explicit **Mark watched** / **+1** so a wrong auto-bump isn’t the only path.
-- Later: mpv IPC (`ANI_CLI_PLAYER_FLAGS=--input-ipc-server=…`) for true percent-watched and Watch together clock sync.
+- `MediaPage` (`code/src/pages/MediaPage.tsx`) queries skip timestamps via `useSkipTimes(media?.idMal, embed?.episode ?? null)` (`code/src/lib/player/aniskip.ts`, calling `https://api.aniskip.com/v2/skip-times/<malId>/<episode>` for `op`, `ed`, `mixed-op`, `mixed-ed`, and `recap`) and passes `skipTimes` and `autoSkip` into `EmbeddedPlayer`.
+- `EmbeddedPlayer` (`code/src/components/EmbeddedPlayer.tsx`) runs `pickSegments(skipTimes, Math.round(duration))` (picking submissions whose `episodeLength` is within 20s of real duration) to render manual skip controls and perform one-shot automatic OP/ED/recap skipping.
+- Resume position and completion come from `<video>` playback events (`onPosition`, up-next writeback, and explicit **Mark watched** / **+1**).
+
+**External `mpv` & active JSON IPC**
+
+- `player_play` (`code/src-tauri/src/player.rs`) spawns `mpv` directly with `--input-ipc-server=<tmp>/toki-mpv-<pid>.sock`.
+- `ipc_send` and `player_ipc` (`code/src-tauri/src/player.rs`) exchange newline-delimited JSON commands over the Unix domain socket (2s read/write timeout).
+- Frontend wrappers in `code/src/lib/player/api.ts` (`playerIpc`, `playerTogglePause`, `playerGetTimePos`, `playerGetDuration`, `playerGetPaused`) expose `mpv` JSON IPC queries to the UI.
+- `MediaPage` polls `playerGetTimePos()` and `playerGetDuration()` every 15s (`MPV_POLL_MS`) while an external `mpv` session is active, and performs one final read inside `onStop()` before stopping the session, saving or clearing the resume point.
+- **Non-Unix fallback:** On non-Unix platforms (Windows), `ipc_send` returns an error (`"mpv IPC on Windows is not wired yet"`), so IPC polling gracefully yields `null` until Windows named-pipe IPC is implemented.
+- Always offer explicit **Mark watched** / **+1**; never auto-bump AniList progress on process exit code alone.
 
 **Watch together (deferred)**
 
@@ -188,7 +214,7 @@ UI Play
 | No results / exit fast | Bad query or provider outage | Rematch title; “try again”; link to ani-cli status |
 | Cloudflare / empty debug URLs | Scraper blocked | “Source blocked — retry later”; no fake watchable alert |
 | Wrong show plays | Bad `-S` / query | Rematch; update mapping |
-| Skip does nothing | No ani-skip / no MAL id / not mpv | Soft warning; play without skip |
+| Skip does nothing | In-app: missing `media.idMal`, 404, or no AniSkip submission within 20s of duration. External `mpv`: `ani-skip` missing from `PATH` or no skip flags emitted | In-app: plays normally with no skip button/auto-skip. External `mpv`: degrades cleanly to no-skip |
 | Exit immediately | Crash or URL dead | Retry once; then rematch / quality change |
 | Long play then exit | Normal finish | Offer / auto progress bump per Settings |
 
@@ -220,7 +246,7 @@ If the source lacks the tier, ani-cli falls back (often to best). Surface a toas
 |----------|--------|
 | Linux | `mpv` + `ani-cli` on PATH; Flatpak mpv may need `flatpak_mpv` / docs |
 | macOS | Default player in ani-cli may be iina; Toki should force `ANI_CLI_PLAYER=mpv` or iina explicitly |
-| Windows | Expect Git Bash/WSL/scoop quirks; absolute `ani_cli_path` strongly recommended |
+| Windows | Expect Git Bash/WSL/scoop quirks; absolute `ani_cli_path` strongly recommended; `ipc_send` returns `"mpv IPC on Windows is not wired yet"` on non-Unix builds |
 
 ## Spike checklist (before building UI chrome)
 
@@ -233,7 +259,7 @@ If the source lacks the tier, ani-cli falls back (often to best). Surface a toas
 ## Open engineering calls
 
 1. Minimum watch duration before auto “played” (seconds).
-2. Whether early Player uses process-exit only, or mpv IPC (IPC helps later Watch together; not a reason to prioritize that feature).
+2. ~~Whether early Player uses process-exit only, or mpv IPC~~ — shipped on Unix: `player_play` spawns `mpv` with `--input-ipc-server` and `MediaPage` polls `time-pos`/`duration` over `player_ipc`. Remaining gap: Windows named-pipe IPC (`ipc_send` currently errors on non-Unix).
 3. Windows distribution story for ani-cli (document-only vs helper installer).
 4. How hard to fail onboarding if Player is missing (Player optional vs required — also a product call in `features.md`).
 
