@@ -113,6 +113,7 @@ export type MediaListEntry = {
 
 export type MediaListGroup = {
   name: string;
+  status?: MediaListStatus | null;
   isCustomList: boolean;
   /** AniList renamed isCompletedList → isSplitCompletedList */
   isSplitCompletedList: boolean;
