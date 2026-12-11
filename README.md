@@ -3,36 +3,29 @@
 **Track it. Watch it. Pace yourself.** A FOSS, local-first desktop client for watching and tracking anime — Letterboxd meets Leetify, built for anime.
 
 - **AniList** is the cloud source of truth for lists, progress, and scores.
-- **Local SQLite** caches that data and holds Toki-owned history, analytics, and plans.
+- **Local SQLite** (planned) caches that data and holds Toki-owned history, analytics, and plans.
 - **Player** shells out to a system [ani-cli](https://github.com/pystardust/ani-cli) install — Toki never vendors scrapers.
 
 ## Status
 
-AniList tracker scaffold lives in `code/`. Next: sign in with a real AniList API client and verify list load + instant save/delete.
+Early but usable on Linux. Working: AniList sign-in (token kept in the OS keyring), library/search/title pages with instant optimistic writeback, offline read of cached lists, and playback — ani-cli resolves the stream, Toki plays it in-app (or in mpv on request).
+
+Not yet: auto mark-watched on episode end, SQLite watch history, Discovery, Pace, Watch together. Details in [`docs/progress.md`](./docs/progress.md).
 
 ## Connect AniList (first run)
 
-**Desktop (`npm run tauri dev`)** registers `toki://` with the OS. Prefer that path.
+Toki ships with its own AniList API client (Client ID `50558`, redirect `toki://auth/callback`), so there's nothing to register: open Toki, hit **Sign in with AniList**, Approve, and the desktop app picks the session up via `toki://`. If the browser gets stuck on the `toki://…` page, copy that address into the "Didn't come back?" box.
 
-1. **Account** — [Create an AniList account](https://anilist.co/signup) (skip if you already have one).
-2. **API client** — Open [AniList Developer settings](https://anilist.co/settings/developer) → **Create New Application**.
-   - Name: anything (e.g. `Toki`)
-   - Redirect URL: `toki://auth/callback` (copy exactly)
-   - You only need the **Client ID** (not the secret). Overview: [AniList auth docs](https://docs.anilist.co/guide/auth/).
-3. **Paste Client ID** into Toki’s login screen and save.
-4. **Sign in** — **Open AniList login**, then Approve. Toki should return automatically.
-5. **If Approve stuck on `toki://…`** — paste the full address (or the token) into step 5.
-6. **Browser-only Vite** (`npm run dev` without Tauri): set redirect to [`https://anilist.co/api/v2/oauth/pin`](https://anilist.co/api/v2/oauth/pin) and paste the token AniList shows after Approve.
+The Client ID is public by design (AniList's implicit grant puts it in the sign-in URL); the client **secret** is never used and must never be committed. Forks can use their own client by setting `VITE_ANILIST_CLIENT_ID` — register it with the same `toki://auth/callback` redirect.
 
 ## Run (frontend)
 
 ```bash
 cd code
 npm install
-npm run dev          # http://localhost:1420
-# optional prefill:
-# export VITE_ANILIST_CLIENT_ID=your_client_id
+npm run dev          # http://localhost:1420 (browser preview: paste the toki:// address after Approve)
 npm run tauri dev    # needs system WebView (webkit2gtk on Linux)
+# optional: export VITE_ANILIST_CLIENT_ID=<your own AniList client id>
 ```
 
 ## Layout

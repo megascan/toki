@@ -12,15 +12,14 @@ export function formatTimeUntil(seconds: number | null | undefined): string {
   return "soon";
 }
 
-export function formatAiringAt(unix: number | null | undefined): string {
-  if (unix == null || !Number.isFinite(unix)) return "";
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      weekday: "short",
-      hour: "numeric",
-      minute: "2-digit",
-    }).format(new Date(unix * 1000));
-  } catch {
-    return "";
-  }
+/** "just now" / "5m ago" / "3h ago" / "2d ago" / "4mo ago" / "2y ago" for a unix-seconds timestamp. */
+export function formatTimeAgo(unixSeconds: number, nowMs = Date.now()): string {
+  const s = Math.max(0, nowMs / 1000 - unixSeconds);
+  const days = Math.floor(s / 86_400);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (days < 1) return `${Math.floor(s / 3600)}h ago`;
+  if (days < 60) return `${days}d ago`;
+  if (days < 365) return `${Math.floor(days / 30)}mo ago`;
+  return `${Math.floor(days / 365)}y ago`;
 }

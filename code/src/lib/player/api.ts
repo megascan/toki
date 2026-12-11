@@ -6,6 +6,20 @@
  */
 
 import { Store } from "@tauri-apps/plugin-store";
+import { inRemote, remoteInvoke } from "@/lib/remote";
+import {
+  chooseHit,
+  EPISODE_SUFFIX,
+  matchIndices,
+  onlyWrongSeason,
+  resolveRanked,
+  titleQueryCandidates,
+  type MatchTarget,
+  type SearchListing,
+  type ListingInfo,
+} from "@/lib/player/matching";
+
+export { defaultQueryFromTitles, isWrongSeason, seasonOf, titleQueryCandidates } from "@/lib/player/matching";
 
 export type BinStatus = {
   found: boolean;
@@ -24,11 +38,17 @@ export type PlayerProbeResult = {
 export type ResolveResult = {
   url: string;
   subtitleUrl?: string;
+  /** Separate audio playlist when the provider splits video and audio. */
+  audioUrl?: string;
   /** Embed-site origin required by many HLS CDNs (mpv --referrer). */
   referrer?: string;
   /** Provider listing title ani-cli actually selected. */
   matchedTitle?: string;
   qualityLabel?: string;
+  /** ani-skip mpv flags (chapters/script opts); only honored by external mpv. */
+  mpvExtraArgs: string[];
+  /** Skip was requested and ani-skip was installed to honor it. */
+  skipApplied: boolean;
   ok: boolean;
   /** Which query / -S actually worked (for saving the title map). */
   usedQuery?: string;
@@ -65,6 +85,8 @@ export type TitleMap = {
   aniCliSelectNth?: number;
   preferredQuality?: string;
   skipIntro?: boolean;
+  /** Per-show audio override; unset = Settings → Watching preferences. */
+  dub?: boolean;
 };
 
 const MAP_STORE = "toki-player-maps.json";
@@ -77,7 +99,13 @@ function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/** The desktop app, or a phone paired with it (server mode runs the same commands). */
+function hasPlayer(): boolean {
+  return isTauri() || inRemote();
+}
+
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (inRemote()) return remoteInvoke<T>(cmd, args);
   if (!isTauri()) {
     throw new Error("Player commands require the desktop app (Tauri).");
   }
@@ -95,8 +123,8 @@ function asBin(raw: unknown): BinStatus {
   };
 }
 
-export async function playerProbe(): Promise<PlayerProbeResult> {
-  if (!isTauri()) {
+export async function playerProbe(aniCliPath?: string): Promise<PlayerProbeResult> {
+  if (!hasPlayer()) {
     return {
       aniCli: NOT_FOUND,
       mpv: NOT_FOUND,
@@ -106,7 +134,9 @@ export async function playerProbe(): Promise<PlayerProbeResult> {
     };
   }
   try {
-    const raw = await invoke<Record<string, unknown>>("player_probe");
+    const raw = await invoke<Record<string, unknown>>("player_probe", {
+      aniCliPath: aniCliPath?.trim() || null,
+    });
     const aniCli = asBin(raw.aniCli ?? raw.ani_cli);
     const mpv = asBin(raw.mpv);
     const fzf = asBin(raw.fzf);
@@ -131,6 +161,8 @@ export async function playerResolve(input: {
   quality?: string;
   selectNth?: number;
   aniCliPath?: string;
+  skip?: boolean;
+  dub?: boolean;
 }): Promise<ResolveResult> {
   const raw = await invoke<Record<string, unknown>>("player_resolve", {
     args: {
@@ -138,7 +170,9 @@ export async function playerResolve(input: {
       episode: input.episode,
       quality: input.quality ?? null,
       selectNth: input.selectNth ?? null,
-      aniCliPath: input.aniCliPath ?? null,
+      aniCliPath: input.aniCliPath?.trim() || null,
+      skip: input.skip ?? false,
+      dub: input.dub ?? false,
     },
   });
   const str = (a: unknown, b?: unknown) =>
@@ -146,64 +180,152 @@ export async function playerResolve(input: {
   return {
     url: String(raw.url ?? ""),
     subtitleUrl: str(raw.subtitleUrl, raw.subtitle_url),
+    audioUrl: str(raw.audioUrl, raw.audio_url),
     referrer: str(raw.referrer),
     matchedTitle: str(raw.matchedTitle, raw.matched_title),
     qualityLabel: str(raw.qualityLabel, raw.quality_label),
+    mpvExtraArgs: Array.isArray(raw.mpvExtraArgs)
+      ? raw.mpvExtraArgs.filter((a): a is string => typeof a === "string")
+      : [],
+    skipApplied: Boolean(raw.skipApplied),
     ok: Boolean(raw.ok),
     usedQuery: input.query,
     usedSelectNth: input.selectNth,
   };
 }
 
-/**
- * Try primary query, then alternate AniList titles and a few -S indices.
- * Providers often index English better than romaji (and vice versa).
- */
-export async function playerResolveWithFallback(input: {
+/** Search results are reused for a few minutes (dub → sub retry, next episode). */
+const SEARCH_TTL_MS = 10 * 60_000;
+const searchCache = new Map<string, { at: number; listings: Promise<SearchListing[]> }>();
+
+/** The provider search ani-cli runs for `query` — every listing, with its `-S` number. */
+export function playerSearch(query: string, aniCliPath?: string): Promise<SearchListing[]> {
+  const key = `${aniCliPath?.trim() ?? ""}\n${query.trim().toLowerCase()}`;
+  const hit = searchCache.get(key);
+  if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit.listings;
+  const listings = invoke<SearchListing[]>("player_search", {
+    args: { query, aniCliPath: aniCliPath?.trim() || null },
+  });
+  searchCache.set(key, { at: Date.now(), listings });
+  listings.catch(() => searchCache.delete(key));
+  return listings;
+}
+
+type FallbackInput = {
   primaryQuery: string;
-  title?: {
-    romaji?: string | null;
-    english?: string | null;
-    native?: string | null;
-    userPreferred?: string | null;
-  };
+  title?: MatchTarget;
   episode: number;
   quality?: string;
   selectNth?: number;
+  aniCliPath?: string;
+  skip?: boolean;
+  dub?: boolean;
   onAttempt?: (msg: string) => void;
-}): Promise<ResolveResult> {
-  const queries = titleQueryCandidates(input.title, input.primaryQuery);
-  const nthStart = input.selectNth && input.selectNth > 0 ? input.selectNth : 1;
-  const nths = Array.from(new Set([nthStart, 1, 2, 3])).filter((n) => n >= 1 && n <= 8);
+};
 
-  let lastErr: Error | null = null;
-  for (const query of queries) {
-    for (const selectNth of nths) {
-      input.onAttempt?.(
-        selectNth === 1 ? `Trying “${query}”…` : `Trying “${query}” (#${selectNth})…`,
-      );
-      try {
-        const hit = await playerResolve({
-          query,
-          episode: input.episode,
-          quality: input.quality,
-          selectNth,
-        });
-        if (hit.url) {
-          return { ...hit, usedQuery: query, usedSelectNth: selectNth };
-        }
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        const err = new PlayerResolveError(msg);
-        lastErr = err;
-        // Provider range known — don't thrash other titles for a too-high ep.
-        if (err.providerMax != null || /invalid episode|isn't on this stream listing/i.test(msg)) {
-          throw err;
-        }
-      }
-    }
+/**
+ * Search every AniList title variant once, score every listing, and run
+ * ani-cli only for the best few. An exact title match wins straight away;
+ * otherwise the listing whose title best fits the AniList entry does.
+ * Providers often index English better than romaji (and vice versa). If the
+ * search itself is unavailable, falls back to blind `-S 1..3` runs.
+ */
+export async function playerResolveWithFallback(input: FallbackInput): Promise<ResolveResult> {
+  const queries = titleQueryCandidates(input.title, input.primaryQuery);
+  const target: MatchTarget = { ...(input.title ?? {}), episode: input.episode };
+  const run = (query: string, selectNth: number, episode = input.episode) =>
+    playerResolve({
+      query,
+      episode,
+      quality: input.quality,
+      selectNth,
+      aniCliPath: input.aniCliPath,
+      skip: input.skip,
+      dub: input.dub,
+    }).then((hit) => (hit.url ? hit : null));
+  const errors = resolveErrors();
+  input.onAttempt?.(`Searching ${queries.length} title${queries.length === 1 ? "" : "s"}…`);
+
+  const ranked = await resolveRanked({
+    queries,
+    target,
+    pinned:
+      input.selectNth && input.selectNth > 1
+        ? { query: queries[0], selectNth: input.selectNth }
+        : undefined,
+    search: (q) => playerSearch(q, input.aniCliPath),
+    listing: (id) =>
+      invoke<ListingInfo>("player_listing", { args: { id, aniCliPath: input.aniCliPath?.trim() || null } }),
+    run,
+    onError: errors.onError,
+    onRanked: (c) =>
+      input.onAttempt?.(`Trying the best ${Math.min(c.length, 3)} of ${c.length} matches…`),
+  });
+  if (ranked.kind === "hit") {
+    // A mapped episode (episode 0, a split cour's next part) played from another
+    // listing than the show's own — don't remember that one as the show's match.
+    if (ranked.mapping) return { ...ranked.hit, usedQuery: undefined, usedSelectNth: undefined };
+    return { ...ranked.hit, usedQuery: ranked.query, usedSelectNth: ranked.selectNth };
   }
-  throw lastErr ?? new Error("Could not resolve a stream for any title variant.");
+  if (ranked.kind === "miss" && ranked.numbering) {
+    throw new Error(
+      `“${ranked.numbering}” numbers this show's episodes differently from AniList, so episode ${input.episode} there may be another episode — open Match and pick the listing and episode by hand.`,
+    );
+  }
+  if (ranked.kind === "miss") return errors.fail([ranked.wrongSeason ?? undefined], target);
+
+  // Search unavailable (provider changed, Cloudflare): try -S 1..3 blind.
+  const nths = matchIndices(input.selectNth);
+  // Blind runs are costly (one ani-cli each): only the main title spellings.
+  const attempts = queries.slice(0, 6).flatMap((query) => nths.map((selectNth) => ({ query, selectNth })));
+  const runs = attempts.map(({ query, selectNth }) => run(query, selectNth));
+  for (const r of runs) r.catch(() => undefined);
+  input.onAttempt?.(
+    `Searching ${queries.length} title${queries.length === 1 ? "" : "s"} × ${nths.length} matches…`,
+  );
+  const played: (string | undefined)[] = [];
+  const chosen = await chooseHit(
+    runs.map((r) => r.then((hit) => (played.push(hit?.matchedTitle), hit))),
+    target,
+    errors.onError,
+  );
+  if (chosen) {
+    const { query, selectNth } = attempts[chosen.index];
+    return { ...chosen.hit, usedQuery: query, usedSelectNth: selectNth };
+  }
+  return errors.fail(played, target);
+}
+
+/** Failure bookkeeping shared by the ranked and blind paths. */
+function resolveErrors() {
+  let lastErr: Error | null = null;
+  /** First "episode out of range" in priority order — the likely real listing's range. */
+  let rangeErr: PlayerResolveError | null = null;
+  return {
+    onError(e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const err = new PlayerResolveError(msg);
+      lastErr = err;
+      // Out of range on *this* listing — which may be a movie or another season,
+      // so keep looking; it only becomes the answer if nothing else plays.
+      if (err.providerMax != null || /invalid episode|isn't on this stream listing/i.test(msg)) {
+        rangeErr ??= err;
+        return;
+      }
+      // Broken install — other title variants would fail identically.
+      if (/not found on PATH|not an executable|fzf not found/i.test(msg)) throw err;
+    },
+    fail(played: (string | undefined)[], target: MatchTarget): never {
+      if (rangeErr) throw rangeErr;
+      const wrongSeason = onlyWrongSeason(played, target);
+      if (wrongSeason) {
+        throw new Error(
+          `Only found “${wrongSeason.replace(EPISODE_SUFFIX, "")}”, which looks like a different season — open Match and set the query / Match # by hand.`,
+        );
+      }
+      throw lastErr ?? new Error("Could not resolve a stream for any title variant.");
+    },
+  };
 }
 
 export type EmbeddedPlaySession = {
@@ -215,15 +337,23 @@ export type EmbeddedPlaySession = {
 export async function playerPlay(input: {
   url: string;
   subtitleUrl?: string;
+  audioUrl?: string;
   referrer?: string;
   title?: string;
+  /** ani-skip flags from resolve (OP/ED skip). */
+  mpvExtraArgs?: string[];
+  /** Seconds to start at (continuing from the in-app player). */
+  start?: number;
 }): Promise<PlaySession> {
   const raw = await invoke<Record<string, unknown>>("player_play", {
     args: {
       url: input.url,
       subtitleUrl: input.subtitleUrl ?? null,
+      audioUrl: input.audioUrl ?? null,
       referrer: input.referrer ?? null,
       title: input.title ?? null,
+      mpvExtraArgs: input.mpvExtraArgs ?? [],
+      start: input.start ?? null,
     },
   });
   return {
@@ -236,6 +366,7 @@ export async function playerPlay(input: {
 export async function playerPlayEmbedded(input: {
   url: string;
   subtitleUrl?: string;
+  audioUrl?: string;
   referrer?: string;
   title?: string;
 }): Promise<EmbeddedPlaySession> {
@@ -243,6 +374,7 @@ export async function playerPlayEmbedded(input: {
     args: {
       url: input.url,
       subtitleUrl: input.subtitleUrl ?? null,
+      audioUrl: input.audioUrl ?? null,
       referrer: input.referrer ?? null,
       title: input.title ?? null,
     },
@@ -263,7 +395,7 @@ export async function playerPlayEmbedded(input: {
 }
 
 export async function playerStop(): Promise<void> {
-  if (!isTauri()) return;
+  if (!hasPlayer()) return;
   try {
     await invoke("player_stop");
   } catch {
@@ -279,7 +411,7 @@ export async function playerIpc(command: unknown[]): Promise<unknown> {
 }
 
 export async function playerSessionActive(): Promise<boolean> {
-  if (!isTauri()) return false;
+  if (!hasPlayer()) return false;
   try {
     return await invoke<boolean>("player_session_active");
   } catch {
@@ -329,7 +461,17 @@ export async function playerGetPaused(): Promise<boolean | null> {
 
 // ─── Title map (no stream URLs) ─────────────────────────────────────────────
 
-async function mapStore(): Promise<Store | null> {
+type MapStore = Pick<Store, "get" | "set" | "save">;
+
+/** On a paired phone, title maps live on the computer so both stay in sync. */
+const remoteMapStore: MapStore = {
+  get: <T>(key: string) => remoteInvoke<T | null>("maps_get", { key }).then((v) => v ?? undefined),
+  set: (key, value) => remoteInvoke("maps_set", { key, value }),
+  save: async () => {},
+};
+
+async function mapStore(): Promise<MapStore | null> {
+  if (inRemote()) return remoteMapStore;
   if (!isTauri()) return null;
   return Store.load(MAP_STORE);
 }
@@ -362,48 +504,35 @@ export async function setTitleMap(map: TitleMap): Promise<void> {
   }
 }
 
-export function defaultQueryFromTitles(title: {
-  romaji?: string | null;
-  english?: string | null;
-  native?: string | null;
-  userPreferred?: string | null;
-}): string {
-  return (
-    title.english?.trim() ||
-    title.userPreferred?.trim() ||
-    title.romaji?.trim() ||
-    title.native?.trim() ||
-    ""
-  );
+// ─── Player settings ────────────────────────────────────────────────────────
+
+export type PlayerSettings = {
+  /** Absolute ani-cli path; blank = resolve from PATH. */
+  aniCliPath?: string;
+};
+
+const SETTINGS_KEY = "settings";
+const LS_SETTINGS = "toki:player:settings";
+
+export async function getPlayerSettings(): Promise<PlayerSettings> {
+  try {
+    const store = await mapStore();
+    if (!store) {
+      const raw = localStorage.getItem(LS_SETTINGS);
+      return raw ? (JSON.parse(raw) as PlayerSettings) : {};
+    }
+    return (await store.get<PlayerSettings>(SETTINGS_KEY)) ?? {};
+  } catch {
+    return {};
+  }
 }
 
-export function titleQueryCandidates(
-  title:
-    | {
-        romaji?: string | null;
-        english?: string | null;
-        native?: string | null;
-        userPreferred?: string | null;
-      }
-    | undefined,
-  primary?: string,
-): string[] {
-  const raw = [
-    primary?.trim(),
-    title?.english?.trim(),
-    title?.userPreferred?.trim(),
-    title?.romaji?.trim(),
-    title?.english?.replace(/\s*Season\s+\d+/i, "").trim(),
-    title?.romaji?.replace(/\s*\d+(st|nd|rd|th)\s+Season/i, "").trim(),
-  ].filter((s): s is string => Boolean(s && s.length >= 2));
-
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const q of raw) {
-    const key = q.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(q);
+export async function setPlayerSettings(settings: PlayerSettings): Promise<void> {
+  const store = await mapStore();
+  if (!store) {
+    localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));
+    return;
   }
-  return out;
+  await store.set(SETTINGS_KEY, settings);
+  await store.save();
 }

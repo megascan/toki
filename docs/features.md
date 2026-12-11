@@ -37,7 +37,10 @@ Preferred architecture label: **local-first desktop + AniList sync + separable p
 | Feature | Intent |
 |---------|--------|
 | Login / logout | AniList account is identity |
+| Profiles (**shipped**) | Netflix-style "Who's watching?": several AniList accounts on one install. Each profile has its own token (keyring), prefs, setup, discovery and list cache. Player setup is shared. Picker on launch when there are 2+ profiles |
 | Import lists | Watching, planning, completed, dropped, paused, repeating |
+| Local profiles (**shipped**) | No account, no sync: the list lives only on this computer (`lib/local-list.ts`, plugin-store `toki-local.json`), hooks branch on `isLocal` so every page works. Negative profile ids. Show snapshots refresh anonymously from AniList's public catalogue (no token). Can't be paired to a phone. "Move to AniList" uploads it to an account later |
+| Export / import (**shipped**) | Any profile: Toki backup (.json, full fidelity + prefs) and MyAnimeList XML (AniList, MAL, Kitsu… import it; shows without a MAL id are left out and counted). Imports read both (and MAL's .xml.gz): merged locally for local profiles, uploaded via `SaveMediaListEntry` for AniList ones |
 | Instant writeback | Bookmark, status, progress, score, notes → `SaveMediaListEntry`; remove → `DeleteMediaListEntry` |
 | Search / discovery | Against AniList, not a local catalog empire |
 | Optimistic UI | Feel instant; coalesce rapid +1 spam; budget for ~90 req/min (often ~30 when degraded); last-write-wins |
@@ -218,7 +221,8 @@ Goal: help you **find the next watch** and **never miss what you already care ab
 
 | Feature | Intent |
 |---------|--------|
-| Personal recommendations | Toki ranks locally: bounded seeds (e.g. high-scored completed) → AniList rec edges + tag/genre filters; exclude on-list / dropped noise |
+| Personal recommendations (**shipped: For you**) | Tag-profile taste scout ported from animewatch (`lib/discover/engine.ts`, parity-tested against the original). Profile = top N tags from COMPLETED / CURRENT (progress-weighted) / REPEATING, weighted score × tag rank × progress; candidates = RELEASING (started within lookback) + NOT_YET_RELEASED, ≤3 pages each; match = Σ profile weight × tag rank; ≥1.5, top 15 per scan; never re-suggests listed or previously picked titles. Runs locally (daily while open + manual), optional Discord webhook. Lives on Home as its own section. Later: blend in AniList rec edges |
+| Outside your usual (**shipped**) | Counterweight to the taste engine (`lib/discover/explore.ts`, Toki-native). Pool is the scan's candidates plus top-rated standouts (SCORE_DESC, popularity > 15k) from up to 4 genres under 10% of your watched titles, rotated daily. A show qualifies with ≥1 rarely-watched genre and a taste match below half the median For you score (an absolute cut-off fails because engine scores are unbounded sums). Quality is an AniList score ≥ 70, or top-half popularity for upcoming shows. At most 2 per lead genre, 1 per franchise; Ecchi skipped unless adult is on. Each card states its reason |
 | Airing schedule | Calendar / list for titles you care about (watching from cache + `nextAiringEpisode`; planning needs its own `airingSchedules(mediaId_in: …)` path because `AIRING` notifications skip it) |
 | Episode release alerts | Desktop + in-app notice when an ep you track is out **and watchable** (aired + resolve/play path ready — not just “AniList says it aired”) |
 | Interest alerts | Configurable pings for new/upcoming titles you might like (sequels, related additions, seasonal picks matching local taste) |
@@ -243,7 +247,7 @@ Goal: help you **find the next watch** and **never miss what you already care ab
 
 | Ship early | Later | Avoid |
 |------------|-------|-------|
-| Schedule for **Currently Watching** (+ toggle Planning) | Heavier affinity / embeddings; full seasonal calendar paging | Silent auto-write to AniList without an explicit setting |
+| Schedule for **Currently Watching** (+ toggle Planning) | Heavier affinity (on-device embeddings shipped as an optional re-ranker — see progress 2026-10-12); full seasonal calendar paging | Silent auto-write to AniList without an explicit setting |
 | Episode **watchable** alerts + interest alerts (all settings-gated) | Remote push microservice | Spammy alerts; “aired” pings when Play still fails |
 | Sequel / related **suggestions** from relations + notifications + airing status | `SaveRecommendation` contribution UI | Mass catalog crawl to train a private model (ToS / rate limits) |
 | Thin “For you” shelf: capped seed fan-out of AniList recs ∩ taste filters | Fancy CF beyond AniList’s edges | Opaque scores with no reason string; per-title rec fan-out every digest |
@@ -305,7 +309,7 @@ Everything alert-related is user-configurable; nothing “helpful” bypasses Se
 A short, polished first-run that makes Toki feel alive without dumping every setting.
 
 1. **Welcome + vibe** — brand, one-liner (track + watch + pace + watch together), FOSS/local-first note.
-2. **Show us what you like** — tick genre/tag/mood categories (action, romance, sports, “comfort”, seasonal, etc.). Builds a **local** taste seed for Discovery/interest alerts. Skippable.
+2. **What do you like to watch?** (**shipped**) — formats (series / movies / OVAs & specials / shorts → filters discovery), audio (sub / dub → default for Play), title language (English / romaji / Japanese / match AniList → every title in the app). Same controls in Settings. *(Planned extension:)* tick genre/tag/mood categories (action, romance, sports, “comfort”, seasonal, etc.). Builds a **local** taste seed for Discovery/interest alerts. Skippable.
 3. **Optionally connect AniList** — “Sync your watchlist” OAuth; live “lists incoming” moment. Not required to finish onboarding; can link later. If connected, merge list signals with category ticks (AniList remains list SoT when linked).
 4. **Permissions** — OS notifications (optional, with preview); explain local-only taste/habits.
 5. **Watching snapshot** — if AniList linked and several airing titles exist, offer **Create a timeline / slate** (drag board teaser) or skip. If not linked, light demo slate using picks from categories.
@@ -313,7 +317,11 @@ A short, polished first-run that makes Toki feel alive without dumping every set
 7. **Player check** — detect ani-cli/mpv; “set up later” allowed. (Watch together setup is out of onboarding until that feature is prioritized.)
 8. **Land on home** — one clear next action (Continue watching / Browse for you / Finish setup).
 
-Rules: skippable steps, back allowed, AniList optional at first run, no dark-pattern forced notifications or forced account, revisit via Settings → “Replay onboarding”. Cool ≠ long: a few delightful beats, not a wizard novel.
+Rules: skippable steps, back allowed, AniList optional at first run, no dark-pattern forced notifications or forced account, revisit via Settings → “Run setup again” (**shipped**).
+
+**Setup catch-up (shipped).** Setup steps are versioned in `lib/setup.ts` (`SETUP_STEPS`). Existing users who onboarded before a step existed get a short catch-up on launch: “Welcome back — Toki learned a new trick”, then only the missing steps, then back where they were. "Not now" snoozes for 7 days, but a step added later re-prompts even during a snooze. A Home banner keeps the way back in, and Settings replays every step. Brand-new users get every registered step in normal onboarding.
+
+*Adding a setup step for a new feature:* add an entry to `SETUP_STEPS` (id, title, one-line blurb, optional `alreadyDone` for data that already counts) and map its component in `pages/onboarding/setupSteps.tsx`. It then appears in first-run onboarding (after Welcome), in the catch-up for existing users, and in Settings replay — nothing else to wire. Cool ≠ long: a few delightful beats, not a wizard novel.
 
 ## Domain split
 

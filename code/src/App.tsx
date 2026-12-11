@@ -1,4 +1,5 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient } from "@tanstack/react-query";
+import { PersistQueryClientProvider } from "@tanstack/react-query-persist-client";
 import {
   Navigate,
   Outlet,
@@ -6,16 +7,37 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  useNavigate,
+  useRouterState,
+  useSearch,
 } from "@tanstack/react-router";
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AppShell } from "@/components/AppShell";
+import { ServerProfilesSync } from "@/components/DevicesSettings";
+import { RemoteGate } from "@/components/RemoteGate";
+import { inTauri } from "@/lib/secrets";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
 import { parseOAuthCallback } from "@/lib/anilist/auth";
-import { LibraryPage } from "@/pages/LibraryPage";
-import { LoginPage } from "@/pages/LoginPage";
+import { usePrefs } from "@/lib/prefs";
+import { isLocalProfile } from "@/lib/profiles";
+import {
+  QUERY_CACHE_BUSTER,
+  QUERY_CACHE_MAX_AGE,
+  configurePersistedQueries,
+  queryPersister,
+  shouldPersistQuery,
+} from "@/lib/query-cache";
+import { shouldPromptThisSession } from "@/lib/setup";
+import { SetupPage, parseSetupSearch } from "@/pages/onboarding/SetupPage";
+import { ForYouPage } from "@/pages/ForYouPage";
+import { HomePage } from "@/pages/HomePage";
+import { LibraryPage, parseLibrarySearch } from "@/pages/LibraryPage";
+import { OnboardingPage } from "@/pages/onboarding/OnboardingPage";
+import { ProfilesPage } from "@/pages/ProfilesPage";
 import { MediaPage } from "@/pages/MediaPage";
 import { SearchPage } from "@/pages/SearchPage";
-import { SettingsPage } from "@/pages/SettingsPage";
+import { parseBrowseFilters } from "@/lib/anilist/browse";
+import { SettingsPage, parseSettingsSearch } from "@/pages/SettingsPage";
 import "./index.css";
 
 const queryClient = new QueryClient({
@@ -25,6 +47,14 @@ const queryClient = new QueryClient({
     },
   },
 });
+configurePersistedQueries(queryClient);
+
+const persistOptions = {
+  persister: queryPersister,
+  maxAge: QUERY_CACHE_MAX_AGE,
+  buster: QUERY_CACHE_BUSTER,
+  dehydrateOptions: { shouldDehydrateQuery: shouldPersistQuery },
+};
 
 function DeepLinkBridge() {
   const { ingestOAuthCallback } = useAuth();
@@ -62,48 +92,132 @@ function DeepLinkBridge() {
   return null;
 }
 
-function AuthedLayout() {
-  const { token, ready } = useAuth();
-
-  if (!ready) {
-    return (
-      <div className="flex h-full items-center justify-center text-sm text-text-muted">
-        Starting…
-      </div>
-    );
-  }
-
-  if (!token) {
-    return <Navigate to="/login" />;
-  }
-
+function Starting() {
   return (
-    <AppShell>
+    <div className="flex h-full items-center justify-center text-sm text-text-muted">
+      Starting…
+    </div>
+  );
+}
+
+function AuthedLayout() {
+  const { signedIn, ready, profiles, activeProfile } = useAuth();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  // Titles are formatted at render time from prefs; remount the signed-in UI
+  // when the title language changes so every title re-renders.
+  const { titleLanguage } = usePrefs();
+
+  if (!ready) return <Starting />;
+
+  // Nobody picked yet (several people use this Toki) or their sign-in expired.
+  if (!signedIn) {
+    return profiles.length ? <Navigate to="/profiles" /> : <Navigate to="/login" />;
+  }
+
+  // A release added setup steps this user hasn't done → catch-up flow (once per
+  // session, so backing out of it can't loop; "Not now" snoozes for a week).
+  // (Not while already at /setup: this layout can render once more mid-navigation.)
+  if (pathname !== "/setup" && shouldPromptThisSession()) {
+    return <Navigate to="/setup" search={{ from: pathname }} replace />;
+  }
+
+  // Remount per profile too: the whole signed-in UI belongs to one person.
+  return (
+    <AppShell key={`${activeProfile?.id}:${titleLanguage}`}>
       <Outlet />
     </AppShell>
   );
 }
 
+/** First run: nobody has a profile on this Toki yet. */
 function LoginGate() {
-  const { token, ready } = useAuth();
-  if (!ready) {
-    return (
-      <div className="flex h-full items-center justify-center text-sm text-text-muted">
-        Starting…
-      </div>
-    );
-  }
-  if (token) return <Navigate to="/" />;
-  return <LoginPage />;
+  const { signedIn, ready, profiles } = useAuth();
+  const navigate = useNavigate();
+  // Decided once, on first ready: did this visit start with no profiles? If so,
+  // keep the onboarding mounted after sign-in so it can show its "You're in"
+  // step — and don't swap in the spinner while the new token's Viewer query loads.
+  const flowActive = useRef<boolean | null>(null);
+  if (ready && flowActive.current === null) flowActive.current = !signedIn && !profiles.length;
+
+  if (flowActive.current === null) return <Starting />;
+  if (!flowActive.current) return <Navigate to={signedIn ? "/" : "/profiles"} />;
+  return <OnboardingPage onFinish={() => void navigate({ to: "/" })} />;
+}
+
+function ProfilesGate() {
+  const { ready, profiles } = useAuth();
+  if (!ready) return <Starting />;
+  if (!profiles.length) return <Navigate to="/login" />;
+  return <ProfilesPage />;
+}
+
+type AddProfileSearch = { reauth?: number; resetPin?: boolean; upgrade?: number };
+
+function parseAddProfileSearch(search: Record<string, unknown>): AddProfileSearch {
+  const id = Number(search.reauth);
+  const reauth = Number.isInteger(id) && id > 0 ? id : undefined;
+  const resetPin = search.resetPin === true || search.resetPin === "1" || search.resetPin === "true";
+  // Local profiles (negative ids) moving to AniList.
+  const from = Number(search.upgrade);
+  const upgrade = Number.isInteger(from) && from < 0 ? from : undefined;
+  return { reauth, resetPin: reauth && resetPin ? true : undefined, upgrade };
+}
+
+/** Another person joins (or an expired profile signs back in, or a local profile moves to AniList). */
+function AddProfileGate() {
+  const { ready, profiles } = useAuth();
+  const { reauth, resetPin, upgrade } = useSearch({ from: "/profiles/add" });
+  const navigate = useNavigate();
+  // Fixed for this visit — the profile's name may refresh after sign-in.
+  const [reauthName] = useState(() => profiles.find((p) => p.id === reauth)?.name);
+  const [upgradeName] = useState(() => profiles.find((p) => p.id === upgrade && isLocalProfile(p))?.name);
+  // Once the flow is up, keep it mounted while the new sign-in's Viewer loads.
+  const started = useRef(false);
+  if (ready) started.current = true;
+  if (!started.current) return <Starting />;
+  const toPicker = () => void navigate({ to: "/profiles" });
+  return (
+    <OnboardingPage
+      onFinish={() => void navigate({ to: "/" })}
+      mode={
+        upgrade && upgradeName
+          ? {
+              kind: "upgrade",
+              fromId: upgrade,
+              name: upgradeName,
+              onCancel: () => void navigate({ to: "/settings", search: { tab: "account" } }),
+            }
+          : reauth && reauthName
+            ? { kind: "reauth", id: reauth, name: reauthName, resetPin: Boolean(resetPin), onCancel: toPicker }
+            : { kind: "add-profile", onCancel: toPicker }
+      }
+    />
+  );
 }
 
 const rootRoute = createRootRoute({
   component: () => (
     <>
       <DeepLinkBridge />
+      {inTauri() ? <ServerProfilesSync /> : null}
       <Outlet />
     </>
   ),
+});
+
+/** Setup catch-up / replay: signed-in only, full-screen like onboarding. */
+function SetupGate() {
+  const { signedIn, ready, profiles } = useAuth();
+  if (!ready) return <Starting />;
+  if (!signedIn) return <Navigate to={profiles.length ? "/profiles" : "/login"} />;
+  return <SetupPage />;
+}
+
+const setupRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/setup",
+  validateSearch: parseSetupSearch,
+  component: SetupGate,
 });
 
 const loginRoute = createRoute({
@@ -112,27 +226,55 @@ const loginRoute = createRoute({
   component: LoginGate,
 });
 
+const profilesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/profiles",
+  component: ProfilesGate,
+});
+
+const addProfileRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/profiles/add",
+  validateSearch: parseAddProfileSearch,
+  component: AddProfileGate,
+});
+
 const authedRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: "authed",
   component: AuthedLayout,
 });
 
-const libraryRoute = createRoute({
+const homeRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/",
+  component: HomePage,
+});
+
+const forYouRoute = createRoute({
+  getParentRoute: () => authedRoute,
+  path: "/for-you",
+  component: ForYouPage,
+});
+
+const libraryRoute = createRoute({
+  getParentRoute: () => authedRoute,
+  path: "/library",
+  validateSearch: parseLibrarySearch,
   component: LibraryPage,
 });
 
 const searchRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/search",
+  validateSearch: parseBrowseFilters,
   component: SearchPage,
 });
 
 const settingsRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/settings",
+  validateSearch: parseSettingsSearch,
   component: SettingsPage,
 });
 
@@ -144,7 +286,10 @@ const mediaRoute = createRoute({
 
 const routeTree = rootRoute.addChildren([
   loginRoute,
-  authedRoute.addChildren([libraryRoute, searchRoute, settingsRoute, mediaRoute]),
+  setupRoute,
+  profilesRoute,
+  addProfileRoute,
+  authedRoute.addChildren([homeRoute, forYouRoute, libraryRoute, searchRoute, settingsRoute, mediaRoute]),
 ]);
 
 const router = createRouter({ routeTree });
@@ -157,10 +302,12 @@ declare module "@tanstack/react-router" {
 
 export default function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <AuthProvider>
-        <RouterProvider router={router} />
-      </AuthProvider>
-    </QueryClientProvider>
+    <PersistQueryClientProvider client={queryClient} persistOptions={persistOptions}>
+      <RemoteGate>
+        <AuthProvider>
+          <RouterProvider router={router} />
+        </AuthProvider>
+      </RemoteGate>
+    </PersistQueryClientProvider>
   );
 }

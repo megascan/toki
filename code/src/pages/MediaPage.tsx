@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "@tanstack/react-router";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import {
@@ -10,7 +10,10 @@ import {
 import type { MediaListStatus } from "@/lib/anilist/types";
 import {
   defaultQueryFromTitles,
+  getPlayerSettings,
   getTitleMap,
+  playerGetDuration,
+  playerGetTimePos,
   playerPlay,
   playerPlayEmbedded,
   playerResolveWithFallback,
@@ -19,76 +22,40 @@ import {
   setTitleMap,
   providerMaxFromError,
 } from "@/lib/player/api";
+import { useSkipTimes } from "@/lib/player/aniskip";
+import { episodeTitleFor } from "@/lib/player/matching";
+import {
+  END_MARGIN_SECS,
+  formatClock,
+  getResume,
+  resumePointFor,
+  useResume,
+  useSetResume,
+  type ResumePoint,
+} from "@/lib/player/resume";
 import { EmbeddedPlayer } from "@/components/EmbeddedPlayer";
-import { cn, statusLabel } from "@/lib/utils";
+import { PlaybackMenu } from "@/components/PlaybackMenu";
+import { Check, ExternalLink, Loader2, Play, Plus, RotateCcw, SkipForward, Square, X } from "lucide-react";
+import { usePrefs } from "@/lib/prefs";
+import { inRemote } from "@/lib/remote";
+import { SectionHeading } from "@/components/Shelf";
+import { EpisodeGrid } from "@/components/show/EpisodeGrid";
+import { ListCard } from "@/components/show/ListCard";
+import { CastShelf, DetailsCard, RecommendedShelf, RelatedShelf, SourceCard } from "@/components/show/ShowExtras";
+import { ShowHero } from "@/components/show/ShowHero";
+import { useAuth } from "@/lib/auth-context";
+import { toast } from "@/lib/toast";
 
-const STATUSES: MediaListStatus[] = [
-  "CURRENT",
-  "PLANNING",
-  "COMPLETED",
-  "PAUSED",
-  "DROPPED",
-  "REPEATING",
-];
-
-const QUALITIES = [
-  { value: "best", label: "Best" },
-  { value: "1080", label: "1080" },
-  { value: "720", label: "720" },
-  { value: "480", label: "480" },
-  { value: "360", label: "360" },
-] as const;
-
-function stripHtml(html: string | null | undefined): string {
-  if (!html) return "";
-  return html
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/?i>/gi, "")
-    .replace(/<\/?b>/gi, "")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#039;/g, "'")
-    .trim();
+/** Episodes of the show's direct anime prequel, for matching a provider listing that merges both. */
+function prequelEpisodes(media: { relations?: { edges: Array<{ relationType: string | null; node: { type?: string | null; episodes?: number | null } | null }> } | null }) {
+  const edge = media.relations?.edges.find((e) => e.relationType === "PREQUEL" && e.node?.type === "ANIME");
+  return edge?.node?.episodes ?? null;
 }
 
-function formatFuzzy(d?: { year: number | null; month: number | null; day: number | null } | null) {
-  if (!d?.year) return null;
-  const m = d.month != null ? String(d.month).padStart(2, "0") : "??";
-  const day = d.day != null ? String(d.day).padStart(2, "0") : "??";
-  return `${d.year}.${m}.${day}`;
-}
-
-function formatCountdown(seconds: number | null | undefined): string | null {
-  if (seconds == null || seconds < 0) return null;
-  const d = Math.floor(seconds / 86400);
-  const h = Math.floor((seconds % 86400) / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const parts: string[] = [];
-  if (d) parts.push(`${d}d`);
-  if (h || d) parts.push(`${h}h`);
-  parts.push(`${m}m`);
-  return parts.join(" ");
-}
-
-function mediaStatusLabel(status: string | null | undefined): string {
-  switch (status) {
-    case "RELEASING":
-      return "RELEASING";
-    case "FINISHED":
-      return "FINISHED";
-    case "NOT_YET_RELEASED":
-      return "UPCOMING";
-    case "CANCELLED":
-      return "CANCELLED";
-    case "HIATUS":
-      return "HIATUS";
-    default:
-      return status ?? "";
-  }
-}
+/** mpv opens on the computer running Toki — no use from a paired phone. */
+const canUseMpv = !inRemote();
+/** mpv can't push its position, so it's asked this often. */
+const MPV_POLL_MS = 15_000;
 
 export function MediaPage() {
   const { id } = useParams({ from: "/authed/media/$id" });
@@ -97,11 +64,8 @@ export function MediaPage() {
   const entryQuery = useEntryForMedia(mediaId);
   const save = useSaveListEntry();
   const remove = useDeleteListEntry();
-  const [scoreDraft, setScoreDraft] = useState<string | null>(null);
-  const [notesDraft, setNotesDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [playMsg, setPlayMsg] = useState<string | null>(null);
-  const [epFilter, setEpFilter] = useState("");
 
   const [queryDraft, setQueryDraft] = useState("");
   const [selectNth, setSelectNth] = useState(1);
@@ -113,14 +77,34 @@ export function MediaPage() {
     playlistUrl: string;
     subtitleUrl?: string;
     title: string;
+    episode: number;
+    /** Resume point after a quality/audio switch. */
+    startAt?: number;
+    /** What the provider served ("1080"), for "Best · 1080p". */
+    qualityLabel?: string;
+    /** Actual audio (dub requests can fall back to sub). */
+    dub: boolean;
   } | null>(null);
   const [matchOpen, setMatchOpen] = useState(false);
   const [providerMaxEp, setProviderMaxEp] = useState<number | null>(null);
+  const [skipIntro, setSkipIntro] = useState(false);
+  const prefs = usePrefs();
+  /** Per-show audio override from the title map; undefined = follow Settings. */
+  const [dubOverride, setDubOverride] = useState<boolean | undefined>();
+  const dub = dubOverride ?? prefs.audio === "dub";
+  const [aniCliPath, setAniCliPath] = useState<string | undefined>();
+  /** Episode open in the external mpv window (its position is polled for resume). */
+  const [mpvEpisode, setMpvEpisode] = useState<number | null>(null);
+  /** Where you stopped mid-episode — shared with your other devices. */
+  const resume = useResume(mediaId).data ?? null;
+  const saveResume = useSetResume();
+  const resumeRef = useRef<ResumePoint | null>(resume);
+  resumeRef.current = resume;
 
   const media = mediaQuery.data;
   const entry = entryQuery.data;
-  const scoreValue = scoreDraft ?? (entry && entry.score > 0 ? String(entry.score) : "");
-  const notesValue = notesDraft ?? entry?.notes ?? "";
+  const skipTimes = useSkipTimes(media?.idMal, embed?.episode ?? null).data;
+  const scoreFormat = useAuth().viewer?.mediaListOptions?.scoreFormat;
 
   const totalEps = media?.episodes ?? null;
   const watched = entry?.progress ?? 0;
@@ -145,22 +129,18 @@ export function MediaPage() {
     return Array.from({ length: n }, (_, i) => i + 1);
   }, [totalEps, maxReleased, watched]);
 
-  const filteredEps = useMemo(() => {
-    const q = epFilter.trim();
-    if (!q) return episodes;
-    return episodes.filter((e) => String(e).includes(q));
-  }, [episodes, epFilter]);
-
   useEffect(() => {
     if (!media) return;
     let cancelled = false;
     void (async () => {
-      const map = await getTitleMap(media.id);
+      const [map, point] = await Promise.all([getTitleMap(media.id), getResume(media.id)]);
       if (cancelled) return;
       if (map) {
         setQueryDraft(map.aniCliQuery);
         setSelectNth(map.aniCliSelectNth ?? 1);
         if (map.preferredQuality) setQuality(map.preferredQuality);
+        setSkipIntro(Boolean(map.skipIntro));
+        setDubOverride(map.dub);
       } else {
         setQueryDraft(defaultQueryFromTitles(media.title));
       }
@@ -172,7 +152,9 @@ export function MediaPage() {
           : media.episodes != null && media.episodes > 0
             ? media.episodes
             : next;
-      setEpisode(Math.min(next, Math.max(1, cap)));
+      // Mid-way through the next episode (maybe on another device)? Start there.
+      const start = point && point.episode >= next && point.episode <= cap ? point.episode : next;
+      setEpisode(Math.min(start, Math.max(1, cap)));
     })();
     return () => {
       cancelled = true;
@@ -180,11 +162,43 @@ export function MediaPage() {
   }, [media, entry?.progress]);
 
   useEffect(() => {
+    void getPlayerSettings().then((s) => setAniCliPath(s.aniCliPath));
+  }, []);
+
+  useEffect(() => {
     const t = window.setInterval(() => {
       void playerSessionActive().then(setPlaying);
     }, 2000);
     return () => window.clearInterval(t);
   }, []);
+
+  // External mpv can't report in, so ask it where it is now and then.
+  useEffect(() => {
+    if (mpvEpisode == null || embed) return;
+    const t = window.setInterval(() => {
+      void Promise.all([playerGetTimePos(), playerGetDuration()]).then(([at, dur]) => {
+        if (at != null) onPosition(mpvEpisode, at, dur ?? 0);
+      });
+    }, MPV_POLL_MS);
+    return () => window.clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- onPosition only reads refs
+  }, [mpvEpisode, embed]);
+
+  /** A player says where it is: remember it, or forget it once the episode is basically over. */
+  function onPosition(ep: number, at: number, duration: number) {
+    if (duration > 0 && at > duration - END_MARGIN_SECS) {
+      if (resumeRef.current?.episode === ep) void saveResume(mediaId, null);
+      return;
+    }
+    const point = resumePointFor(ep, at, duration);
+    if (point) void saveResume(mediaId, point);
+  }
+
+  /** Saved position for `ep`, if that's the episode you stopped in. */
+  function resumeAtFor(ep: number): number | undefined {
+    const r = resumeRef.current;
+    return r && r.episode === ep ? r.at : undefined;
+  }
 
   async function saveStatus(status: MediaListStatus) {
     setError(null);
@@ -208,12 +222,19 @@ export function MediaPage() {
     let next = Math.max(0, ep);
     if (total != null) next = Math.min(next, total);
     const completed = total != null && next >= total;
+    // Watching something you planned (or hadn't listed) moves it to Watching —
+    // on an actual progress mark, never on Play alone.
+    const startedWatching = next > 0 && (!entry || entry.status === "PLANNING");
     try {
       await save.mutateAsync({
         id: entry?.id,
         mediaId,
         progress: next,
-        status: completed ? "COMPLETED" : (entry?.status ?? "CURRENT"),
+        status: completed
+          ? "COMPLETED"
+          : startedWatching
+            ? "CURRENT"
+            : (entry?.status ?? "CURRENT"),
         score: entry?.score,
         notes: entry?.notes,
       });
@@ -222,13 +243,7 @@ export function MediaPage() {
     }
   }
 
-  async function saveScore() {
-    const raw = scoreValue.trim();
-    const score = raw === "" ? 0 : Number(raw);
-    if (!Number.isFinite(score) || score < 0 || score > 100) {
-      setError("Score must be 0–100, or blank to clear.");
-      return;
-    }
+  async function saveScore(score: number) {
     setError(null);
     try {
       await save.mutateAsync({
@@ -239,24 +254,23 @@ export function MediaPage() {
         progress: entry?.progress,
         notes: entry?.notes,
       });
-      setScoreDraft(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Save failed");
     }
   }
 
-  async function saveNotes() {
+  async function saveNotes(notes: string) {
     setError(null);
     try {
       await save.mutateAsync({
         id: entry?.id,
         mediaId,
-        notes: notesValue,
+        notes,
         status: entry?.status ?? "PLANNING",
         progress: entry?.progress,
         score: entry?.score,
       });
-      setNotesDraft(null);
+      toast("Notes saved.");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Save failed");
     }
@@ -264,16 +278,26 @@ export function MediaPage() {
 
   async function onDelete() {
     if (!entry) return;
-    if (!window.confirm("Remove this title from your AniList?")) return;
     setError(null);
+    const snapshot = { mediaId, status: entry.status, progress: entry.progress, score: entry.score, notes: entry.notes };
     try {
       await remove.mutateAsync(entry.id);
+      toast(`Removed ${media ? mediaDisplayTitle(media) : "it"} from your list.`, {
+        action: { label: "Undo", run: () => void save.mutateAsync(snapshot) },
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Delete failed");
     }
   }
 
-  async function onPlay(ep = episode) {
+  /** `opts` overrides state that was just changed (setState hasn't landed yet). */
+  async function onPlay(
+    ep = episode,
+    opts: { quality?: string; dub?: boolean; resumeAt?: number; fromStart?: boolean } = {},
+  ) {
+    const startAt = opts.resumeAt ?? (opts.fromStart ? undefined : resumeAtFor(ep));
+    const useQuality = opts.quality ?? quality;
+    const useDub = opts.dub ?? dub;
     setError(null);
     setPlayMsg(null);
     setEpisode(ep);
@@ -294,13 +318,30 @@ export function MediaPage() {
     }
     setPlayBusy(true);
     try {
-      setPlayMsg("Resolving stream…");
-      const resolved = await playerResolveWithFallback({
+      setPlayMsg(opts.resumeAt != null ? "Switching stream…" : "Resolving stream…");
+      if (opts.fromStart && resumeRef.current?.episode === ep) void saveResume(mediaId, null);
+      const { resolved, fellBackToSub } = await resolveWithAudio(useDub, {
         primaryQuery: q,
-        title: media?.title,
+        title: media
+          ? {
+              ...media.title,
+              synonyms: media.synonyms,
+              format: media.format,
+              year: media.seasonYear ?? media.startDate?.year,
+              episodes: media.episodes,
+              start: media.startDate,
+              status: media.status,
+              episodeTitle: episodeTitleFor(media.streamingEpisodes, ep),
+              prequelEpisodes: prequelEpisodes(media),
+              anilistId: media.id,
+            }
+          : undefined,
         episode: ep,
-        quality,
+        quality: useQuality,
         selectNth: selectNth > 0 ? selectNth : undefined,
+        aniCliPath,
+        // ani-skip only produces mpv flags; the in-app player asks AniSkip directly.
+        skip: false,
         onAttempt: (msg) => setPlayMsg(msg),
       });
       const usedQ = resolved.usedQuery ?? q;
@@ -311,7 +352,9 @@ export function MediaPage() {
         anilistMediaId: mediaId,
         aniCliQuery: usedQ,
         aniCliSelectNth: usedS,
-        preferredQuality: quality,
+        preferredQuality: useQuality,
+        skipIntro,
+        dub: "dub" in opts ? dubOverrideFor(useDub) : dubOverride,
       });
       const title = media ? `${mediaDisplayTitle(media)} · ep ${ep}` : `Episode ${ep}`;
       setPlayMsg(
@@ -322,6 +365,7 @@ export function MediaPage() {
       const session = await playerPlayEmbedded({
         url: resolved.url,
         subtitleUrl: resolved.subtitleUrl,
+        audioUrl: resolved.audioUrl,
         referrer: resolved.referrer,
         title,
       });
@@ -329,20 +373,16 @@ export function MediaPage() {
         playlistUrl: session.playlistUrl,
         subtitleUrl: session.subtitleUrl,
         title,
+        episode: ep,
+        startAt,
+        qualityLabel: resolved.qualityLabel ?? undefined,
+        dub: useDub && !fellBackToSub,
       });
       setPlaying(true);
       const matched = resolved.matchedTitle
         ? ` · matched “${resolved.matchedTitle.replace(/\s+Episode\s+\d+.*/i, "")}”`
         : "";
-      setPlayMsg(`Playing in-app${matched}`);
-      if (!entry || entry.status === "PLANNING") {
-        void save.mutateAsync({
-          id: entry?.id,
-          mediaId,
-          status: "CURRENT",
-          progress: entry?.progress ?? Math.max(0, ep - 1),
-        });
-      }
+      setPlayMsg(`Playing in-app${matched}${fellBackToSub ? " · no dub found, playing sub" : ""}`);
     } catch (e) {
       setPlayMsg(null);
       const msg = e instanceof Error ? e.message : String(e);
@@ -359,14 +399,21 @@ export function MediaPage() {
   }
 
   async function onStop() {
+    if (mpvEpisode != null && !embed) {
+      // Last word from mpv before it goes.
+      const [at, dur] = await Promise.all([playerGetTimePos(), playerGetDuration()]);
+      if (at != null) onPosition(mpvEpisode, at, dur ?? 0);
+    }
     await playerStop();
     setEmbed(null);
+    setMpvEpisode(null);
     setPlaying(false);
     setPlayMsg("Stopped");
   }
 
   /** Same resolve path, system mpv window (fallback). */
-  async function onPlayExternal(ep = episode) {
+  async function onPlayExternal(ep = episode, at?: number) {
+    const start = at ?? resumeAtFor(ep);
     setError(null);
     setPlayMsg(null);
     setEpisode(ep);
@@ -379,12 +426,27 @@ export function MediaPage() {
     setPlayBusy(true);
     try {
       setPlayMsg("Resolving for mpv…");
-      const resolved = await playerResolveWithFallback({
+      const { resolved, fellBackToSub } = await resolveWithAudio(dub, {
         primaryQuery: q,
-        title: media?.title,
+        title: media
+          ? {
+              ...media.title,
+              synonyms: media.synonyms,
+              format: media.format,
+              year: media.seasonYear ?? media.startDate?.year,
+              episodes: media.episodes,
+              start: media.startDate,
+              status: media.status,
+              episodeTitle: episodeTitleFor(media.streamingEpisodes, ep),
+              prequelEpisodes: prequelEpisodes(media),
+              anilistId: media.id,
+            }
+          : undefined,
         episode: ep,
         quality,
         selectNth: selectNth > 0 ? selectNth : undefined,
+        aniCliPath,
+        skip: skipIntro,
         onAttempt: (msg) => setPlayMsg(msg),
       });
       setEmbed(null);
@@ -392,11 +454,22 @@ export function MediaPage() {
       await playerPlay({
         url: resolved.url,
         subtitleUrl: resolved.subtitleUrl,
+        audioUrl: resolved.audioUrl,
         referrer: resolved.referrer,
         title: media ? `${mediaDisplayTitle(media)} · ep ${ep}` : `Episode ${ep}`,
+        mpvExtraArgs: [...resolved.mpvExtraArgs, dub ? "--alang=en,eng" : "--alang=ja,jpn"],
+        start,
       });
       setPlaying(true);
-      setPlayMsg("Playing in mpv (external window)");
+      setMpvEpisode(ep);
+      const skipNote = !skipIntro
+        ? ""
+        : resolved.skipApplied
+          ? " · OP/ED skip on"
+          : " · skip unavailable (install ani-skip)";
+      setPlayMsg(
+        `Playing in mpv (external window)${skipNote}${fellBackToSub ? " · no dub found, playing sub" : ""}`,
+      );
     } catch (e) {
       setPlayMsg(null);
       setError(e instanceof Error ? e.message : String(e));
@@ -406,519 +479,413 @@ export function MediaPage() {
   }
 
 
-  async function onMarkWatched() {
-    await setProgressTo(episode);
-    setPlayMsg(`Marked ep ${episode}`);
-    setEpisode(episode + 1);
+  /**
+   * Resolve in the chosen audio. Many shows have no dub, or the dub lags the
+   * sub by a few episodes (an episode-range error on the dub listing) — rather
+   * than failing, fall back to sub.
+   */
+  async function resolveWithAudio(
+    wantDub: boolean,
+    input: Parameters<typeof playerResolveWithFallback>[0],
+  ) {
+    try {
+      return { resolved: await playerResolveWithFallback({ ...input, dub: wantDub }), fellBackToSub: false };
+    } catch (e) {
+      if (!wantDub) throw e;
+      input.onAttempt?.("No dub found — trying sub…");
+      return { resolved: await playerResolveWithFallback({ ...input, dub: false }), fellBackToSub: true };
+    }
+  }
+
+  /** Persist this show's player settings (the title map is replaced wholesale). */
+  async function saveShowSettings(patch: { skipIntro?: boolean; dub?: boolean; quality?: string }) {
+    const q = queryDraft.trim();
+    if (!q) return;
+    await setTitleMap({
+      anilistMediaId: mediaId,
+      aniCliQuery: q,
+      aniCliSelectNth: selectNth > 0 ? selectNth : 1,
+      preferredQuality: patch.quality ?? quality,
+      skipIntro: patch.skipIntro ?? skipIntro,
+      dub: "dub" in patch ? patch.dub : dubOverride,
+    });
+  }
+
+  async function onToggleSkip(next: boolean) {
+    setSkipIntro(next);
+    await saveShowSettings({ skipIntro: next });
+  }
+
+  /** Matching the global default clears the override, so the show follows Settings again. */
+  function dubOverrideFor(nextDub: boolean): boolean | undefined {
+    return nextDub === (prefs.audio === "dub") ? undefined : nextDub;
+  }
+
+  /** From the player menus. `at` = resume position when a stream is playing. */
+  async function onQualityChange(q: string, at?: number) {
+    setQuality(q);
+    if (embed && at != null) await onPlay(embed.episode, { quality: q, resumeAt: at });
+    else await saveShowSettings({ quality: q });
+  }
+
+  async function onAudioChange(nextDub: boolean, at?: number) {
+    const override = dubOverrideFor(nextDub);
+    setDubOverride(override);
+    if (embed && at != null) await onPlay(embed.episode, { dub: nextDub, resumeAt: at });
+    else await saveShowSettings({ dub: override });
+  }
+
+  /** From the player: never lowers progress when rewatching an earlier episode. */
+  async function markPlayedWatched(ep: number) {
+    if (resumeRef.current?.episode === ep) void saveResume(mediaId, null);
+    if (ep > watched) await setProgressTo(ep);
+    setPlayMsg(`Marked ep ${ep}`);
+  }
+
+  async function onPlayNext(ep: number) {
+    await markPlayedWatched(ep);
+    await onPlay(ep + 1);
   }
 
   if (!Number.isFinite(mediaId) || mediaId <= 0) {
-    return <p className="p-6 text-sm text-error">Invalid media id.</p>;
+    return <p className="p-6 text-sm text-error">That isn't a valid show.</p>;
   }
-  if (mediaQuery.isLoading) {
-    return <p className="p-6 text-sm text-text-muted">Loading…</p>;
-  }
+  if (mediaQuery.isLoading) return <ShowSkeleton />;
   if (!media) {
     return (
-      <div className="space-y-3 p-6">
-        <p className="text-sm text-error">Could not load this title.</p>
-        <Link to="/" className="text-sm text-accent hover:underline">
-          Back to library
+      <div className="mx-auto max-w-md space-y-3 px-6 py-16 text-center">
+        <h1 className="text-[22px] font-semibold text-text">Couldn't load this show</h1>
+        <p className="text-sm text-text-secondary">AniList didn't answer. Check your connection and try again.</p>
+        <Link to="/library" className="text-sm font-medium text-accent hover:underline">
+          Back to your library
         </Link>
       </div>
     );
   }
 
-  const cover = media.coverImage.large ?? media.coverImage.medium;
-  const banner = media.bannerImage || cover;
   const busy = save.isPending || remove.isPending;
-  const genres = media.genres ?? [];
-  const studios = media.studios?.nodes?.map((s) => s.name).join(", ") || null;
-  const synopsis = stripHtml(media.description);
-  const altTitle =
-    media.title.romaji && media.title.romaji !== mediaDisplayTitle(media)
-      ? media.title.romaji
-      : media.title.english && media.title.english !== mediaDisplayTitle(media)
-        ? media.title.english
-        : null;
+  const cover = media.coverImage.extraLarge ?? media.coverImage.large ?? media.coverImage.medium;
+  const title = mediaDisplayTitle(media);
+  const airing = new Map((media.airingSchedule?.nodes ?? []).map((n) => [n.episode, n.airingAt]));
   const nextAir = media.nextAiringEpisode;
-  const countdown = formatCountdown(nextAir?.timeUntilAiring ?? null);
-  const nextAirDate =
-    nextAir?.airingAt != null
-      ? new Date(nextAir.airingAt * 1000).toLocaleString(undefined, {
-          month: "numeric",
-          day: "numeric",
-          year: "numeric",
-          hour: "numeric",
-          minute: "2-digit",
-        })
-      : null;
+  const rewatch = episode <= watched;
+  const notOut = episode > maxReleased;
+  const resumeAt = notOut ? undefined : resume?.episode === episode ? resume.at : undefined;
+  const playLabel = notOut
+    ? `Ep ${episode} isn't out yet`
+    : resumeAt != null
+      ? `Continue · Ep ${episode} from ${formatClock(resumeAt)}`
+      : rewatch
+      ? `Rewatch · Ep ${episode}`
+      : watched > 0
+        ? `Continue · Ep ${episode}`
+        : `Play · Ep ${episode}`;
+
+  const playActions = (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2.5">
+        <button
+          type="button"
+          disabled={playBusy || notOut}
+          onClick={() => void onPlay(episode)}
+          className="inline-flex h-12 items-center gap-2 rounded-md bg-accent px-6 text-[15px] font-semibold text-accent-fg transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.98] disabled:opacity-60"
+        >
+          {playBusy ? <Loader2 className="size-5 animate-spin" aria-hidden /> : <Play className="size-5 fill-current" aria-hidden />}
+          {playLabel}
+        </button>
+        {resumeAt != null ? (
+          <button
+            type="button"
+            disabled={playBusy}
+            onClick={() => void onPlay(episode, { fromStart: true })}
+            className="toki-hit inline-flex items-center gap-1.5 px-1 text-[13px] font-medium text-text-secondary transition-colors hover:text-text disabled:opacity-50"
+          >
+            <RotateCcw className="size-3.5" aria-hidden />
+            Start over
+          </button>
+        ) : null}
+        {!entry ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void saveStatus("PLANNING")}
+            className="inline-flex h-12 items-center gap-2 rounded-md border border-white/15 bg-bg/60 px-5 text-sm font-medium text-text transition-colors hover:bg-surface-hover disabled:opacity-60"
+          >
+            <Plus className="size-4" aria-hidden />
+            Plan to Watch
+          </button>
+        ) : null}
+        <PlaybackMenu
+          variant="pill"
+          disabled={playBusy}
+          quality={quality}
+          onQuality={(q) => void onQualityChange(q)}
+          dub={dub}
+          onDub={(d) => void onAudioChange(d)}
+          autoSkip={skipIntro}
+          onAutoSkip={(on) => void onToggleSkip(on)}
+        />
+        {canUseMpv ? (
+          <button
+            type="button"
+            disabled={playBusy || notOut}
+            onClick={() => void onPlayExternal(episode)}
+            className="toki-hit inline-flex items-center gap-1.5 px-1 text-[13px] font-medium text-text-secondary transition-colors hover:text-text disabled:opacity-50"
+          >
+            <ExternalLink className="size-3.5" aria-hidden />
+            Open in mpv
+          </button>
+        ) : null}
+        {playing && !embed ? (
+          <button
+            type="button"
+            onClick={() => void onStop()}
+            className="toki-hit inline-flex items-center gap-1.5 px-1 text-[13px] font-medium text-text-secondary transition-colors hover:text-text"
+          >
+            <Square className="size-3.5 fill-current" aria-hidden />
+            Stop mpv
+          </button>
+        ) : null}
+      </div>
+      {playMsg ? (
+        <p className="text-[13px] text-text-secondary" role="status">
+          {playMsg}
+        </p>
+      ) : null}
+    </div>
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
-      {/* Top crumb */}
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2 text-[12px]">
-        <Link to="/" className="text-text-muted hover:text-text">
-          Library
-        </Link>
-        <span className="text-border">›</span>
-        <span className="truncate text-text-secondary">{mediaDisplayTitle(media)}</span>
-        <span className="text-border">›</span>
-        <span className="text-accent">Episode {episode}</span>
-      </div>
-
-      {/* 3-pane watch layout */}
-      <div className="grid min-h-0 flex-1 lg:grid-cols-[240px_minmax(0,1fr)] xl:grid-cols-[260px_minmax(0,1fr)_300px]">
-        {/* ── LEFT: show meta ── */}
-        <aside className="hidden min-h-0 flex-col overflow-y-auto border-r border-border bg-nav/50 p-4 lg:flex">
-          <div className="overflow-hidden rounded-lg ring-1 ring-border">
-            {cover ? (
-              <img src={cover} alt="" className="aspect-[2/3] w-full object-cover" />
-            ) : (
-              <div className="aspect-[2/3] bg-surface-active" />
-            )}
-          </div>
-
-          <h1 className="mt-3 text-[15px] font-semibold leading-snug text-text">
-            {mediaDisplayTitle(media)}
-          </h1>
-          {altTitle ? <p className="mt-1 text-[12px] text-text-muted">{altTitle}</p> : null}
-
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {totalEps != null ? (
-              <span className="rounded bg-surface px-2 py-0.5 text-[11px] tabular-nums text-text-secondary ring-1 ring-border">
-                {totalEps} eps
-              </span>
-            ) : null}
-            {media.status ? (
-              <span
-                className={cn(
-                  "rounded px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
-                  media.status === "RELEASING"
-                    ? "bg-accent/15 text-accent"
-                    : "bg-surface text-text-muted ring-1 ring-border",
-                )}
-              >
-                {mediaStatusLabel(media.status)}
-              </span>
-            ) : null}
-            {entry ? (
-              <span className="rounded bg-surface px-2 py-0.5 text-[10px] font-medium text-text-secondary ring-1 ring-border">
-                {statusLabel(entry.status)}
-              </span>
-            ) : null}
-          </div>
-
-          {synopsis ? (
-            <p className="mt-3 line-clamp-6 text-[12px] leading-relaxed text-text-secondary">
-              {synopsis}
-            </p>
-          ) : null}
-
-          <dl className="mt-4 space-y-1.5 border-t border-border pt-3 text-[12px]">
-            {(
-              [
-                ["Start", formatFuzzy(media.startDate)],
-                ["Country", media.countryOfOrigin],
-                ["Genres", genres.length ? genres.join(", ") : null],
-                [
-                  "Premiered",
-                  media.season && media.seasonYear
-                    ? `${media.season} ${media.seasonYear}`
-                    : media.seasonYear
-                      ? String(media.seasonYear)
-                      : null,
-                ],
-                ["Duration", media.duration != null ? `${media.duration} min` : null],
-                ["Score", media.averageScore != null ? (media.averageScore / 10).toFixed(1) : null],
-                ["Studios", studios],
-              ] as const
-            ).map(([k, v]) =>
-              v ? (
-                <div key={k} className="grid grid-cols-[72px_1fr] gap-2">
-                  <dt className="text-text-muted">{k}</dt>
-                  <dd className="min-w-0 break-words text-text-secondary">{v}</dd>
-                </div>
-              ) : null,
-            )}
-          </dl>
-
-          {media.siteUrl ? (
-            <a
-              href={media.siteUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="mt-4 text-[12px] font-medium text-accent hover:underline"
-            >
-              Open on AniList ↗
-            </a>
-          ) : null}
-        </aside>
-
-        {/* ── CENTER: stage ── */}
-        <section className="flex min-h-0 min-w-0 flex-col overflow-y-auto">
-          {/* Hero player stage */}
-          <div className="relative aspect-video w-full shrink-0 overflow-hidden bg-black">
-            {embed ? (
-              <EmbeddedPlayer
-                playlistUrl={embed.playlistUrl}
-                subtitleUrl={embed.subtitleUrl}
-                title={embed.title}
-                onEnded={() => setPlayMsg("Episode ended")}
-                onError={(msg) => {
-                  // Ignore teardown/abort noise; keep real failures local + banner once.
-                  if (/aborted|interrupted/i.test(msg)) return;
-                  setError(msg);
-                }}
-                className="absolute inset-0"
-              />
-            ) : (
-              <>
-                {banner ? (
-                  <img
-                    src={banner}
-                    alt=""
-                    className="absolute inset-0 h-full w-full object-cover opacity-40"
-                  />
-                ) : null}
-                <div className="absolute inset-0 bg-gradient-to-t from-bg via-bg/40 to-transparent" />
-
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6">
-                  <button
-                    type="button"
-                    disabled={playBusy}
-                    onClick={() => void onPlay(episode)}
-                    className="flex size-16 items-center justify-center rounded-full bg-accent text-accent-fg shadow-lg transition hover:opacity-90 disabled:opacity-50"
-                    aria-label={`Play episode ${episode}`}
-                  >
-                    <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-                      <path d="M8 5v14l11-7z" />
-                    </svg>
-                  </button>
-                  <div className="text-center">
-                    <div className="text-[11px] uppercase tracking-wide text-text-muted">
-                      You are watching
-                    </div>
-                    <div className="text-lg font-semibold text-text">Episode {episode}</div>
-                  </div>
-                </div>
-
-                <div className="absolute inset-x-0 bottom-0 px-3 pb-3">
-                  <div className="h-1 overflow-hidden rounded-full bg-white/15">
-                    <div
-                      className="h-full rounded-full bg-accent"
-                      style={{
-                        width:
-                          totalEps && totalEps > 0
-                            ? `${Math.min(100, (watched / totalEps) * 100)}%`
-                            : "0%",
-                      }}
-                    />
-                  </div>
-                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-text-muted">
-                    <span>
-                      List progress {watched}
-                      {totalEps != null ? ` / ${totalEps}` : ""}
-                    </span>
-                    {playMsg ? <span className="text-text-secondary">{playMsg}</span> : null}
-                  </div>
-                </div>
-              </>
-            )}
-            {embed && playMsg ? (
-              <div className="pointer-events-none absolute left-2 top-2 rounded bg-bg/70 px-2 py-1 text-[11px] text-text-secondary backdrop-blur-sm">
-                {playMsg}
-              </div>
-            ) : null}
-          </div>
-
-          {error ? (
-            <p className="mx-4 mt-3 rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error" role="alert">
-              {error}
-            </p>
-          ) : null}
-
-          {/* Controls strip */}
-          <div className="space-y-3 border-b border-border px-4 py-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={playBusy}
-                onClick={() => void onPlay(episode)}
-                className="toki-btn-primary h-9 px-5"
-              >
-                {playBusy ? "…" : playing ? "Replay" : "Play"}
-              </button>
-              {playing || embed ? (
-                <button type="button" onClick={() => void onStop()} className="toki-btn h-9">
-                  Stop
-                </button>
-              ) : null}
-              <button
-                type="button"
-                disabled={playBusy}
-                onClick={() => void onPlayExternal(episode)}
-                className="toki-btn h-9"
-                title="Open system mpv window"
-              >
-                Open in mpv
-              </button>
-              <button type="button" disabled={busy} onClick={() => void onMarkWatched()} className="toki-btn h-9">
-                Mark ep {episode} watched
-              </button>
-              <button
-                type="button"
-                disabled={busy || watched <= 0}
-                onClick={() => void setProgressTo(Math.max(0, watched - 1))}
-                className="toki-btn h-9"
-              >
-                −1
-              </button>
-              <button
-                type="button"
-                onClick={() => setMatchOpen((v) => !v)}
-                className={cn("toki-btn h-9 text-[11px]", matchOpen && "bg-surface-active text-text")}
-              >
-                Match
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-[11px] text-text-muted">Quality</span>
-              <div className="flex overflow-hidden rounded-md ring-1 ring-border" role="group">
-                {QUALITIES.map((q) => (
-                  <button
-                    key={q.value}
-                    type="button"
-                    onClick={() => setQuality(q.value)}
-                    className={cn(
-                      "h-8 px-2.5 text-[11px] font-semibold transition-colors",
-                      quality === q.value
-                        ? "bg-accent text-accent-fg"
-                        : "bg-surface text-text-muted hover:bg-surface-hover hover:text-text",
-                    )}
-                  >
-                    {q.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {matchOpen ? (
-              <div className="grid gap-2 rounded-md bg-surface p-3 ring-1 ring-border sm:grid-cols-[1fr_4.5rem]">
-                <label className="space-y-1">
-                  <span className="toki-label">ani-cli query</span>
-                  <input
-                    value={queryDraft}
-                    onChange={(e) => setQueryDraft(e.target.value)}
-                    className="toki-field h-8 py-0"
-                    spellCheck={false}
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="toki-label">#</span>
-                  <input
-                    type="number"
-                    min={1}
-                    value={selectNth}
-                    onChange={(e) => setSelectNth(Math.max(1, Number(e.target.value) || 1))}
-                    className="toki-field-sm h-8 w-full py-0"
-                  />
-                </label>
-              </div>
-            ) : null}
-
-            {/* Next airing */}
-            {nextAir?.episode != null ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-surface px-3 py-2.5 ring-1 ring-border">
-                <div className="text-[12px] text-text-secondary">
-                  Next episode{" "}
-                  <span className="font-semibold text-text">{nextAir.episode}</span>
-                  {nextAirDate ? (
-                    <>
-                      {" "}
-                      expected <span className="text-text">{nextAirDate}</span>
-                    </>
-                  ) : null}
-                </div>
-                {countdown ? (
-                  <div className="text-[12px] font-medium tabular-nums text-accent">{countdown}</div>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-
-          {/* List status + score + notes (compact under stage) */}
-          <div className="space-y-3 p-4">
-            <div>
-              <div className="toki-section-title mb-2">Your list</div>
-              <div className="flex flex-wrap gap-1">
-                {STATUSES.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void saveStatus(s)}
-                    className={cn(
-                      "rounded-md px-2.5 py-1 text-[11px] font-medium disabled:opacity-50",
-                      entry?.status === s
-                        ? "bg-accent/15 text-accent"
-                        : "bg-surface text-text-secondary ring-1 ring-border hover:bg-surface-hover",
-                    )}
-                  >
-                    {statusLabel(s)}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] text-text-muted">Score</span>
-              <input
-                type="number"
-                min={0}
-                max={100}
-                placeholder="—"
-                value={scoreValue}
-                onChange={(e) => setScoreDraft(e.target.value)}
-                className="toki-field-sm h-8 w-16 py-0"
-              />
-              <span className="text-[11px] text-text-muted">/ 100</span>
-              <button type="button" disabled={busy} onClick={() => void saveScore()} className="toki-btn h-8">
-                Save
-              </button>
-              {entry ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void onDelete()}
-                  className="ml-auto text-[11px] text-error/80 hover:text-error hover:underline"
-                >
-                  Remove
-                </button>
-              ) : null}
-            </div>
-
-            <div>
-              <div className="mb-1 flex justify-between">
-                <span className="toki-section-title">Notes</span>
-                <span className="text-[10px] text-text-muted">private</span>
-              </div>
-              <textarea
-                value={notesValue}
-                onChange={(e) => setNotesDraft(e.target.value)}
-                rows={2}
-                placeholder="Notes…"
-                className="toki-field min-h-[3.5rem] resize-y py-2"
-              />
-              <button type="button" disabled={busy} onClick={() => void saveNotes()} className="toki-btn mt-2 h-8">
-                Save notes
-              </button>
-            </div>
-
-            {/* Mobile-only meta */}
-            <div className="space-y-2 border-t border-border pt-3 lg:hidden">
-              <h2 className="text-sm font-semibold text-text">{mediaDisplayTitle(media)}</h2>
-              {synopsis ? (
-                <p className="line-clamp-4 text-[12px] text-text-secondary">{synopsis}</p>
-              ) : null}
-            </div>
-          </div>
-        </section>
-
-        {/* ── RIGHT: episodes ── */}
-        <aside className="flex min-h-0 flex-col border-t border-border bg-nav/30 xl:border-l xl:border-t-0">
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2.5">
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-text">Episodes</h2>
-              <span className="rounded-full bg-surface px-1.5 py-0.5 text-[11px] tabular-nums text-text-muted ring-1 ring-border">
-                {totalEps ?? episodes.length}
-              </span>
-            </div>
-          </div>
-          <div className="shrink-0 border-b border-border p-2">
-            <input
-              value={epFilter}
-              onChange={(e) => setEpFilter(e.target.value)}
-              placeholder="Search episodes…"
-              className="toki-field h-8 py-0 text-[12px]"
+      {/* Watching: a theatre pinned above the page, sized to leave room for the rest. */}
+      {embed ? (
+        <div className="shrink-0 bg-black">
+          <div className="relative mx-auto aspect-video w-full max-w-[calc(66svh*16/9)]">
+            <EmbeddedPlayer
+              playlistUrl={embed.playlistUrl}
+              subtitleUrl={embed.subtitleUrl}
+              title={embed.title}
+              notice={playMsg}
+              skipTimes={skipTimes}
+              startAt={embed.startAt}
+              artwork={cover}
+              settings={{
+                quality,
+                qualityLabel: embed.qualityLabel,
+                onQuality: (q, at) => void onQualityChange(q, at),
+                dub: embed.dub,
+                onDub: (d, at) => void onAudioChange(d, at),
+                autoSkip: skipIntro,
+                onAutoSkip: (on) => void onToggleSkip(on),
+              }}
+              onOpenExternal={canUseMpv ? (at) => void onPlayExternal(embed.episode, at) : undefined}
+              onClose={() => void onStop()}
+              nextLabel={embed.episode + 1 <= maxReleased ? `Episode ${embed.episode + 1}` : null}
+              onNext={() => void onPlayNext(embed.episode)}
+              onMarkWatched={() => markPlayedWatched(embed.episode)}
+              onPosition={(at, dur) => onPosition(embed.episode, at, dur)}
+              onError={(msg) => {
+                // Ignore teardown/abort noise; keep real failures local + banner once.
+                if (/aborted|interrupted/i.test(msg)) return;
+                setError(msg);
+              }}
+              preferDub={dub}
+              onDubTrack={() => {
+                // The master had an English track even though no dub source was listed.
+                setEmbed((e) => (e && !e.dub ? { ...e, dub: true } : e));
+                setPlayMsg((m) => m?.replace(" · no dub found, playing sub", "") ?? m);
+              }}
+              className="absolute inset-0"
             />
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-2">
-            <ul className="space-y-1">
-              {filteredEps.map((ep) => {
-                const isWatched = ep <= watched;
-                const isCurrent = ep === episode;
-                const isReleased = ep <= maxReleased;
-                return (
-                  <li key={ep}>
-                    <button
-                      type="button"
-                      onClick={() => setEpisode(ep)}
-                      onDoubleClick={() => {
-                        if (isReleased) void onPlay(ep);
-                      }}
-                      className={cn(
-                        "flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left transition-colors",
-                        isCurrent
-                          ? "bg-accent/12 ring-1 ring-accent/30"
-                          : "hover:bg-surface-hover",
-                        !isReleased && "opacity-55",
-                      )}
-                    >
-                      <div
-                        className={cn(
-                          "flex size-9 shrink-0 items-center justify-center rounded bg-surface text-[11px] font-semibold tabular-nums ring-1 ring-border",
-                          isCurrent && "bg-accent/20 text-accent ring-accent/40",
-                          isWatched && !isCurrent && "text-text-muted",
-                        )}
-                      >
-                        {ep}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div
-                          className={cn(
-                            "truncate text-[13px] font-medium",
-                            isCurrent ? "text-accent" : "text-text",
-                          )}
-                        >
-                          Episode {ep}
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[10px]">
-                          {!isReleased ? (
-                            <span className="text-warning">Not out yet</span>
-                          ) : isWatched ? (
-                            <span className="text-success">Watched</span>
-                          ) : (
-                            <span className="text-text-muted">Unwatched</span>
-                          )}
-                          {isCurrent ? <span className="text-accent">· Selected</span> : null}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={!isReleased}
-                        className="shrink-0 rounded p-1.5 text-text-muted hover:bg-surface-active hover:text-accent disabled:opacity-30"
-                        aria-label={isReleased ? `Play episode ${ep}` : `Episode ${ep} not released`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (isReleased) void onPlay(ep);
-                        }}
-                      >
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-                          <path d="M8 5v14l11-7z" />
-                        </svg>
-                      </button>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-            <p className="px-2 py-3 text-[10px] text-text-muted">
-              Click to select · double-click or ▶ to play
-            </p>
+        </div>
+      ) : null}
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {embed ? (
+          <NowPlaying
+            title={title}
+            episode={embed.episode}
+            totalEps={totalEps}
+            watched={watched}
+            busy={busy || playBusy}
+            hasNext={embed.episode + 1 <= maxReleased}
+            message={playMsg}
+            onMarkWatched={() => void markPlayedWatched(embed.episode)}
+            onNext={() => void onPlayNext(embed.episode)}
+            onClose={() => void onStop()}
+          />
+        ) : (
+          <ShowHero media={media} actions={playActions} />
+        )}
+
+        <div className="mx-auto grid w-full max-w-[1440px] gap-8 px-6 pb-12 pt-6 @5xl:grid-cols-[minmax(0,1fr)_340px] @5xl:px-8">
+          <div className="min-w-0 space-y-10">
+            {error ? (
+              <p className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error" role="alert">
+                {error}
+              </p>
+            ) : null}
+
+            <section className="space-y-3" aria-labelledby="episodes-title">
+              <SectionHeading
+                id="episodes-title"
+                title="Episodes"
+                count={totalEps ?? episodes.length}
+                subtitle={[
+                  watched ? `${watched} watched` : "Not started",
+                  nextAir?.episode != null && nextAir.airingAt
+                    ? `Ep ${nextAir.episode} airs ${new Date(nextAir.airingAt * 1000).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              />
+              <EpisodeGrid
+                episodes={episodes}
+                watched={watched}
+                selected={episode}
+                playing={embed?.episode ?? null}
+                maxReleased={maxReleased}
+                airing={airing}
+                busyEpisode={playBusy ? episode : null}
+                onPlay={(ep) => void onPlay(ep)}
+              />
+            </section>
+
+            <CastShelf media={media} />
+            <RelatedShelf media={media} />
+            <RecommendedShelf media={media} />
           </div>
-        </aside>
+
+          <aside className="space-y-4 @5xl:sticky @5xl:top-6 @5xl:self-start">
+            <ListCard
+              entry={entry}
+              totalEps={totalEps}
+              scoreFormat={scoreFormat}
+              busy={busy}
+              onStatus={(st) => void saveStatus(st)}
+              onProgress={(n) => void setProgressTo(n)}
+              onScore={(n) => void saveScore(n)}
+              onNotes={(t) => void saveNotes(t)}
+              onRemove={() => void onDelete()}
+            />
+            <SourceCard
+              query={queryDraft}
+              selectNth={selectNth}
+              open={matchOpen}
+              onToggle={() => setMatchOpen((v) => !v)}
+              onQuery={setQueryDraft}
+              onNth={setSelectNth}
+            />
+            <DetailsCard media={media} />
+          </aside>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Under the player while watching: what's on, and the next thing to do. */
+function NowPlaying({
+  title,
+  episode,
+  totalEps,
+  watched,
+  busy,
+  hasNext,
+  message,
+  onMarkWatched,
+  onNext,
+  onClose,
+}: {
+  title: string;
+  episode: number;
+  totalEps: number | null;
+  watched: number;
+  busy: boolean;
+  hasNext: boolean;
+  message: string | null;
+  onMarkWatched: () => void;
+  onNext: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="border-b border-border">
+      <div className="mx-auto flex w-full max-w-[1440px] flex-wrap items-center justify-between gap-4 px-6 py-4 @5xl:px-8">
+        <div className="min-w-0">
+          <div className="toki-section-title text-accent">Now playing</div>
+          <h1 className="truncate text-xl font-bold tracking-tight text-text">{title}</h1>
+          <p className="truncate text-[13px] text-text-secondary">
+            Episode {episode}
+            {totalEps ? ` of ${totalEps}` : ""}
+            {message ? ` · ${message}` : ""}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {episode > watched ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onMarkWatched}
+              className="inline-flex h-10 items-center gap-1.5 rounded-md border border-border bg-surface-hover px-4 text-sm font-medium text-text transition-colors hover:bg-surface-active disabled:opacity-60"
+            >
+              <Check className="size-4" aria-hidden />
+              Mark ep {episode} watched
+            </button>
+          ) : (
+            <span className="inline-flex h-10 items-center gap-1.5 px-2 text-sm text-success">
+              <Check className="size-4" aria-hidden />
+              Watched
+            </span>
+          )}
+          {hasNext ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onNext}
+              className="inline-flex h-10 items-center gap-1.5 rounded-md bg-accent px-4 text-sm font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-60"
+            >
+              Next · Ep {episode + 1}
+              <SkipForward className="size-4" aria-hidden />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-10 items-center gap-1.5 rounded-md px-3 text-sm font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text"
+          >
+            <X className="size-4" aria-hidden />
+            Close player
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ShowSkeleton() {
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto" aria-hidden>
+      <div className="bg-surface/40">
+        <div className="mx-auto flex w-full max-w-[1440px] gap-8 px-6 pb-8 pt-14 @5xl:px-8">
+          <div className="hidden aspect-[2/3] w-[230px] animate-pulse rounded-xl bg-surface @3xl:block" />
+          <div className="flex flex-1 flex-col justify-end gap-3">
+            <div className="h-4 w-24 animate-pulse rounded bg-surface" />
+            <div className="h-10 w-2/3 animate-pulse rounded bg-surface" />
+            <div className="h-4 w-1/2 animate-pulse rounded bg-surface" />
+            <div className="h-16 w-full max-w-2xl animate-pulse rounded bg-surface" />
+            <div className="h-12 w-52 animate-pulse rounded-md bg-surface" />
+          </div>
+        </div>
+      </div>
+      <div className="mx-auto grid w-full max-w-[1440px] gap-8 px-6 pt-6 @5xl:grid-cols-[minmax(0,1fr)_340px] @5xl:px-8">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(128px,1fr))] gap-2">
+          {Array.from({ length: 12 }, (_, i) => (
+            <div key={i} className="h-[68px] animate-pulse rounded-lg bg-surface" />
+          ))}
+        </div>
+        <div className="h-72 animate-pulse rounded-xl bg-surface" />
       </div>
     </div>
   );

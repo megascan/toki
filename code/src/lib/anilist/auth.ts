@@ -1,68 +1,137 @@
 import { Store } from "@tauri-apps/plugin-store";
+import { inRemote } from "@/lib/remote";
+import { inTauri, keyringDelete, keyringGet, keyringSet, type SecretKey } from "@/lib/secrets";
 
-const TOKEN_KEY = "anilist_access_token";
-const CLIENT_ID_KEY = "anilist_client_id";
+const LEGACY_KEY = "anilist_access_token";
 const STORE_FILE = "toki-auth.json";
 
 const memory = new Map<string, string>();
 
-async function inTauri(): Promise<boolean> {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+/** Each profile's token has its own entry (lib/profiles). */
+function tokenKey(profileId: number): SecretKey {
+  return `anilist_access_token:${profileId}`;
 }
 
 async function getStore(): Promise<Store | null> {
-  if (!(await inTauri())) return null;
+  if (!inTauri()) return null;
   return Store.load(STORE_FILE);
 }
 
-export async function getStoredToken(): Promise<string | null> {
+// The token is (almost) full-account scope, so on desktop it lives in the OS
+// credential store (lib/secrets). plugin-store is only a fallback when no
+// keyring is usable (e.g. no Secret Service daemon).
+
+async function readToken(key: SecretKey): Promise<string | null> {
   const store = await getStore();
-  if (!store) return memory.get(TOKEN_KEY) ?? localStorage.getItem(TOKEN_KEY);
-  return (await store.get<string>(TOKEN_KEY)) ?? null;
+  if (!store) return memory.get(key) ?? localStorage.getItem(key);
+  try {
+    const fromKeyring = await keyringGet(key);
+    if (fromKeyring) return fromKeyring;
+  } catch (e) {
+    console.warn("toki: keyring unavailable, using plaintext store", e);
+  }
+  // Plaintext fallback, or a pre-keyring token (re-saved to the keyring by setStoredToken).
+  return (await store.get<string>(key)) ?? null;
 }
 
-export async function setStoredToken(token: string): Promise<void> {
+async function deleteToken(key: SecretKey): Promise<void> {
   const store = await getStore();
   if (!store) {
-    memory.set(TOKEN_KEY, token);
-    localStorage.setItem(TOKEN_KEY, token);
+    memory.delete(key);
+    localStorage.removeItem(key);
     return;
   }
-  await store.set(TOKEN_KEY, token);
-  await store.save();
+  try {
+    await keyringDelete(key);
+  } catch (e) {
+    console.warn("toki: keyring delete failed", e);
+  }
+  if (await store.has(key)) {
+    await store.delete(key);
+    await store.save();
+  }
 }
 
-export async function clearStoredToken(): Promise<void> {
+export function getStoredToken(profileId: number): Promise<string | null> {
+  return readToken(tokenKey(profileId));
+}
+
+export async function setStoredToken(profileId: number, token: string): Promise<void> {
+  const key = tokenKey(profileId);
   const store = await getStore();
   if (!store) {
-    memory.delete(TOKEN_KEY);
-    localStorage.removeItem(TOKEN_KEY);
+    memory.set(key, token);
+    // A paired phone gets the token fresh from the computer each launch.
+    if (!inRemote()) localStorage.setItem(key, token);
     return;
   }
-  await store.delete(TOKEN_KEY);
-  await store.save();
-}
-
-export async function getClientId(): Promise<string | null> {
-  const fromEnv = import.meta.env.VITE_ANILIST_CLIENT_ID as string | undefined;
-  if (fromEnv?.trim()) return fromEnv.trim();
-  const store = await getStore();
-  if (!store) return memory.get(CLIENT_ID_KEY) ?? localStorage.getItem(CLIENT_ID_KEY);
-  return (await store.get<string>(CLIENT_ID_KEY)) ?? null;
-}
-
-export async function setClientId(clientId: string): Promise<void> {
-  const store = await getStore();
-  if (!store) {
-    memory.set(CLIENT_ID_KEY, clientId);
-    localStorage.setItem(CLIENT_ID_KEY, clientId);
-    return;
+  try {
+    await keyringSet(key, token);
+    // Never leave a stale plaintext copy behind once the keyring has it.
+    if (await store.has(key)) {
+      await store.delete(key);
+      await store.save();
+    }
+  } catch (e) {
+    console.warn("toki: keyring unavailable, storing token in plaintext store", e);
+    await store.set(key, token);
+    await store.save();
   }
-  await store.set(CLIENT_ID_KEY, clientId);
-  await store.save();
 }
 
-export function buildAuthorizeUrl(clientId: string): string {
+export function clearStoredToken(profileId: number): Promise<void> {
+  return deleteToken(tokenKey(profileId));
+}
+
+/** The single token from before profiles existed (migrated into the first profile). */
+export function getLegacyToken(): Promise<string | null> {
+  return readToken(LEGACY_KEY);
+}
+
+export function clearLegacyToken(): Promise<void> {
+  return deleteToken(LEGACY_KEY);
+}
+
+/**
+ * AniList tokens are JWTs whose `sub` is the user id — lets the legacy token
+ * migrate into a profile without a network round trip. Not verified (no need:
+ * it only picks a storage slot; AniList still authenticates every request).
+ */
+export function tokenUserId(token: string): number | null {
+  const part = token.split(".")[1];
+  if (!part) return null;
+  try {
+    const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
+    const json = JSON.parse(atob(b64.padEnd(Math.ceil(b64.length / 4) * 4, "="))) as { sub?: unknown };
+    const id = Number(json.sub);
+    return Number.isInteger(id) && id > 0 ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Toki's AniList API client. Public by design: the implicit grant puts it in
+ * the authorize URL and never uses the client secret (which must stay private).
+ * Forks can point at their own client with VITE_ANILIST_CLIENT_ID.
+ */
+export const ANILIST_CLIENT_ID =
+  (import.meta.env.VITE_ANILIST_CLIENT_ID as string | undefined)?.trim() || "50558";
+
+/** Must match the Redirect URL registered on the AniList client above. */
+export const ANILIST_REDIRECT_URI = "toki://auth/callback";
+
+/**
+ * A second client for browsers on other devices (server mode), which can't
+ * open toki:// links. Its Redirect URL is AniList's pin page, which shows the
+ * token for the person to copy back into Toki. Unset → phones pair by QR only.
+ */
+export const ANILIST_PIN_CLIENT_ID =
+  (import.meta.env.VITE_ANILIST_PIN_CLIENT_ID as string | undefined)?.trim() || null;
+
+export const ANILIST_PIN_REDIRECT_URI = "https://anilist.co/api/v2/oauth/pin";
+
+export function buildAuthorizeUrl(clientId = ANILIST_CLIENT_ID): string {
   const params = new URLSearchParams({
     client_id: clientId,
     response_type: "token",
@@ -70,14 +139,18 @@ export function buildAuthorizeUrl(clientId: string): string {
   return `https://anilist.co/api/v2/oauth/authorize?${params.toString()}`;
 }
 
-export async function beginOAuthLogin(clientId: string): Promise<void> {
-  const url = buildAuthorizeUrl(clientId);
-  if (await inTauri()) {
+/** Open in the system browser (Tauri) or a new tab (browser-only Vite). */
+export async function openExternal(url: string): Promise<void> {
+  if (inTauri()) {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
     await openUrl(url);
     return;
   }
   window.open(url, "_blank", "noopener,noreferrer");
+}
+
+export async function beginOAuthLogin(): Promise<void> {
+  await openExternal(buildAuthorizeUrl());
 }
 
 export function parseOAuthCallback(input: string): string | null {

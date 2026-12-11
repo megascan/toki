@@ -1,21 +1,44 @@
-import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   deleteMediaListEntry,
   fetchAnimeListCollection,
   fetchEntryForMedia,
+  fetchHotAiring,
   fetchMediaById,
+  fetchTrendingCovers,
   saveMediaListEntry,
-  searchAnime,
   type SaveListInput,
 } from "@/lib/anilist/api";
+import {
+  GENRE_TILES,
+  THEME_TILES,
+  browseAnime,
+  fetchCatalogue,
+  fetchCategoryArt,
+  type BrowseFilters,
+} from "@/lib/anilist/browse";
 import { getListCache, setListCache } from "@/lib/anilist/list-cache";
 import type {
+  Media,
   MediaListCollection,
   MediaListEntry,
   MediaListStatus,
 } from "@/lib/anilist/types";
-import { useAuth } from "@/lib/auth-context";
+import { useAuth, useOptionalAuth } from "@/lib/auth-context";
+import {
+  deleteLocalEntry,
+  getLocalCollection,
+  getLocalEntry,
+  refreshLocalMedia,
+  saveLocalEntry,
+} from "@/lib/local-list";
 
 const STATUS_ORDER: MediaListStatus[] = [
   "CURRENT",
@@ -108,12 +131,28 @@ function removeCollectionEntry(
 }
 
 export function useAnimeLists() {
-  const { token, viewer } = useAuth();
+  const { token, viewer, isLocal } = useAuth();
   const userId = viewer?.id;
+  const queryClient = useQueryClient();
   const [cachePlaceholder, setCachePlaceholder] = useState<AnimeListsData | undefined>();
 
+  // A local list's show snapshots (airing times, new episodes) refresh in the
+  // background from the public catalogue; the list itself never leaves here.
   useEffect(() => {
-    if (!userId) {
+    if (!isLocal || !userId) return;
+    let cancelled = false;
+    void refreshLocalMedia(userId)
+      .then((changed) => {
+        if (changed && !cancelled) void queryClient.invalidateQueries({ queryKey: listsKey(userId) });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [isLocal, userId, queryClient]);
+
+  useEffect(() => {
+    if (!userId || isLocal) {
       setCachePlaceholder(undefined);
       return;
     }
@@ -129,11 +168,14 @@ export function useAnimeLists() {
     return () => {
       cancelled = true;
     };
-  }, [userId]);
+  }, [userId, isLocal]);
 
   return useQuery({
     queryKey: listsKey(userId),
     queryFn: async (): Promise<AnimeListsData> => {
+      if (isLocal) {
+        return { collection: await getLocalCollection(userId!, viewer!.name), fromCache: false, cachedAt: null };
+      }
       try {
         const collection = await fetchAnimeListCollection(token!, userId!);
         await setListCache(userId!, collection);
@@ -150,7 +192,7 @@ export function useAnimeLists() {
         throw err;
       }
     },
-    enabled: Boolean(token && userId),
+    enabled: Boolean((token || isLocal) && userId),
     staleTime: 30_000,
     placeholderData: cachePlaceholder,
   });
@@ -185,13 +227,90 @@ export function useEntriesByStatus() {
   };
 }
 
-export function useSearchAnime(search: string) {
+/** Every list entry once (custom lists can repeat an entry across groups). */
+export function useAllEntries() {
+  const query = useEntriesByStatus();
+  const all = useMemo(
+    () => query.statusOrder.flatMap((s) => query.byStatus.get(s) ?? []),
+    // byStatus is rebuilt from query.data on every render; key off the data instead.
+    [query.data],
+  );
+  return { ...query, all };
+}
+
+/** "+1 episode": completes the entry on its final episode, Planning → Watching on the first. */
+export function useBumpProgress() {
+  const save = useSaveListEntry();
+  const bump = useCallback(
+    async (entry: MediaListEntry) => {
+      const total = entry.media.episodes;
+      const next = total != null ? Math.min(entry.progress + 1, total) : entry.progress + 1;
+      const completed = total != null && next >= total;
+      await save.mutateAsync({
+        id: entry.id,
+        mediaId: entry.mediaId,
+        progress: next,
+        status: completed ? "COMPLETED" : entry.status === "PLANNING" ? "CURRENT" : entry.status,
+      });
+    },
+    [save],
+  );
+  return { bump, isPending: save.isPending };
+}
+
+/** Search & browse with infinite paging. Filters are the query key, so each view caches separately. */
+export function useBrowseAnime(filters: BrowseFilters) {
+  const { token } = useAuth();
+  return useInfiniteQuery({
+    queryKey: ["anilist", "browse", filters],
+    queryFn: ({ pageParam }) => browseAnime(token, filters, pageParam),
+    initialPageParam: 1,
+    getNextPageParam: (last) => (last.hasNextPage ? last.page + 1 : undefined),
+    staleTime: 5 * 60_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** Every AniList genre and tag — changes rarely, so cache for the session. */
+export function useCatalogue() {
+  return useQuery({
+    queryKey: ["anilist", "catalogue"],
+    queryFn: fetchCatalogue,
+    staleTime: Infinity,
+    gcTime: Infinity,
+  });
+}
+
+/** Banner art for the Search category tiles. Decorative — tiles fall back to a colour. */
+export function useCategoryArt() {
   const { token } = useAuth();
   return useQuery({
-    queryKey: ["anilist", "search", search.trim()],
-    queryFn: () => searchAnime(token, search.trim()),
-    enabled: search.trim().length >= 2,
-    staleTime: 60_000,
+    queryKey: ["anilist", "category-art"],
+    queryFn: () => fetchCategoryArt([...GENRE_TILES, ...THEME_TILES], token),
+    staleTime: 24 * 60 * 60_000,
+    retry: false,
+  });
+}
+
+/** Trending artwork (onboarding, empty Home). Decorative — never retried or surfaced as an error. */
+export function useTrendingCovers() {
+  // Also shown on the phone's pairing screen, which sits outside AuthProvider.
+  const token = useOptionalAuth()?.token ?? null;
+  return useQuery({
+    queryKey: ["anilist", "trending-covers", Boolean(token)],
+    queryFn: () => fetchTrendingCovers(token),
+    staleTime: 60 * 60_000,
+    retry: false,
+  });
+}
+
+/** Trending shows that are airing right now (Home carousel). Refreshes every half hour. */
+export function useHotAiring() {
+  const { token } = useAuth();
+  return useQuery({
+    queryKey: ["anilist", "hot-airing"],
+    queryFn: () => fetchHotAiring(token),
+    staleTime: 30 * 60_000,
   });
 }
 
@@ -206,22 +325,26 @@ export function useMedia(mediaId: number) {
 }
 
 export function useEntryForMedia(mediaId: number) {
-  const { token, viewer } = useAuth();
+  const { token, viewer, isLocal } = useAuth();
   return useQuery({
     queryKey: ["anilist", "entry", viewer?.id, mediaId],
-    queryFn: () => fetchEntryForMedia(token!, viewer!.id, mediaId),
-    enabled: Boolean(token && viewer?.id && mediaId > 0),
+    queryFn: () => (isLocal ? getLocalEntry(viewer!.id, mediaId) : fetchEntryForMedia(token!, viewer!.id, mediaId)),
+    enabled: Boolean((token || isLocal) && viewer?.id && mediaId > 0),
     staleTime: 30_000,
   });
 }
 
 export function useSaveListEntry() {
-  const { token, viewer } = useAuth();
+  const { token, viewer, isLocal } = useAuth();
   const queryClient = useQueryClient();
   const userId = viewer?.id;
 
   return useMutation({
-    mutationFn: (input: SaveListInput) => saveMediaListEntry(token!, input),
+    mutationFn: (input: SaveListInput) =>
+      isLocal
+        ? // A show page's data saves the lookup when adding a new show.
+          saveLocalEntry(userId!, input, input.mediaId ? queryClient.getQueryData<Media>(["anilist", "media", input.mediaId]) : null)
+        : saveMediaListEntry(token!, input),
     onMutate: async (input) => {
       await queryClient.cancelQueries({ queryKey: ["anilist", "lists"] });
       await queryClient.cancelQueries({ queryKey: ["anilist", "entry"] });
@@ -274,8 +397,8 @@ export function useSaveListEntry() {
         const mid = serverEntry.mediaId ?? input.mediaId!;
         queryClient.setQueryData(["anilist", "entry", userId, mid], serverEntry);
       }
-      // Refresh durable cache in background
-      if (userId) {
+      // Refresh durable cache in background (a local list is its own store)
+      if (userId && !isLocal) {
         const data = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
         if (data?.collection) void setListCache(userId, data.collection);
       }
@@ -289,12 +412,12 @@ export function useSaveListEntry() {
 }
 
 export function useDeleteListEntry() {
-  const { token, viewer } = useAuth();
+  const { token, viewer, isLocal } = useAuth();
   const queryClient = useQueryClient();
   const userId = viewer?.id;
 
   return useMutation({
-    mutationFn: (id: number) => deleteMediaListEntry(token!, id),
+    mutationFn: (id: number) => (isLocal ? deleteLocalEntry(userId!, id) : deleteMediaListEntry(token!, id)),
     onMutate: async (id) => {
       await queryClient.cancelQueries({ queryKey: ["anilist", "lists"] });
       await queryClient.cancelQueries({ queryKey: ["anilist", "entry"] });

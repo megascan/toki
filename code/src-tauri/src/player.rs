@@ -1,9 +1,11 @@
 //! Player module — hybrid B:
 //! - ani-cli resolves streams (scrapers stay outside Toki)
-//! - mpv plays under Toki control via JSON IPC
+//! - default playback is in-app (loopback HLS proxy + hls.js, see stream_proxy)
+//! - external mpv under Toki control via JSON IPC is the fallback
 //!
-//! True pixel-embed of libmpv into the WebView is experimental on Linux;
-//! IPC-controlled mpv is the reliable integrated path. See docs/player-ani-cli.md.
+//! Every command is `#[tauri::command(async)]`: sync commands run on the main
+//! thread, and a resolve can chain many ani-cli runs (tens of seconds).
+//! See docs/player-ani-cli.md.
 
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -132,9 +134,38 @@ fn probe_bin(name: &str, version_args: &[&str]) -> BinStatus {
     }
 }
 
+/// Resolve ani-cli from the Settings override, else PATH.
+fn resolve_ani_cli(override_path: Option<&str>) -> Result<PathBuf, String> {
+    match override_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let path = PathBuf::from(p);
+            if is_executable(&path) {
+                Ok(path)
+            } else {
+                Err(format!("ani-cli path is not an executable file: {p}"))
+            }
+        }
+        None => find_on_path("ani-cli").ok_or_else(|| "ani-cli not found on PATH".to_string()),
+    }
+}
+
 /// Probe system binaries used by the ani-cli player path.
-pub fn probe() -> PlayerProbe {
-    let ani_cli = probe_bin("ani-cli", &["-V"]);
+pub fn probe(ani_cli_path: Option<&str>) -> PlayerProbe {
+    let ani_cli = match ani_cli_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(_) => match resolve_ani_cli(ani_cli_path) {
+            Ok(path) => BinStatus {
+                found: true,
+                version: run_version(&path, &["-V"]),
+                path: Some(path.display().to_string()),
+            },
+            Err(_) => BinStatus {
+                found: false,
+                path: None,
+                version: None,
+            },
+        },
+        None => probe_bin("ani-cli", &["-V"]),
+    };
     let mpv = probe_bin("mpv", &["--version"]);
     let fzf = probe_bin("fzf", &["--version"]);
     let ani_skip = probe_bin("ani-skip", &[]);
@@ -148,9 +179,9 @@ pub fn probe() -> PlayerProbe {
     }
 }
 
-#[tauri::command]
-pub fn player_probe() -> PlayerProbe {
-    probe()
+#[tauri::command(async)]
+pub fn player_probe(ani_cli_path: Option<String>) -> PlayerProbe {
+    probe(ani_cli_path.as_deref())
 }
 
 // ─── Resolve (ani-cli debug) ────────────────────────────────────────────────
@@ -163,6 +194,10 @@ pub struct ResolveArgs {
     pub quality: Option<String>,
     pub select_nth: Option<u32>,
     pub ani_cli_path: Option<String>,
+    /// Ask ani-cli for OP/ED skip flags (needs ani-skip; mpv playback only).
+    pub skip: Option<bool>,
+    /// Search the dubbed listing (`--dub`). Defaults to sub.
+    pub dub: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +206,8 @@ pub struct ResolveResult {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
     /// CDN often requires the embed-site origin (ani-cli --referrer).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub referrer: Option<String>,
@@ -178,6 +215,11 @@ pub struct ResolveResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_title: Option<String>,
     pub quality_label: Option<String>,
+    /// ani-skip flags ani-cli handed to mpv (chapters / skip script opts).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mpv_extra_args: Vec<String>,
+    /// True when skip was requested and ani-skip was available to honor it.
+    pub skip_applied: bool,
     pub ok: bool,
 }
 
@@ -212,6 +254,21 @@ fn classify_ani_cli_failure(combined: &str, episode: u32) -> String {
             "Episode {episode} isn't on this stream listing (invalid episode)."
         );
     }
+    // ani-cli dies with "No sources found" after any fetch error, so check the
+    // curl exit first: 60 is a bad TLS cert, usually a DNS filter's block page.
+    if let Some(host) = plain
+        .lines()
+        .find(|l| l.contains("connection error") && l.contains("curl exit 60"))
+        .and_then(|l| l.split("://").nth(1))
+        .and_then(|rest| rest.split('/').next())
+    {
+        return format!(
+            "Couldn't verify {host}'s TLS certificate. A DNS filter or ad blocker (NextDNS, Pi-hole, AdGuard…) is likely blocking the stream host — allowlist it."
+        );
+    }
+    if plain.contains("connection error") {
+        return "Couldn't reach the stream host (network error). Check your connection or DNS filter.".into();
+    }
     if plain.contains("no sources found") {
         return "No streams found for this title/episode (try Match #, a different query, or quality).".into();
     }
@@ -237,55 +294,64 @@ fn classify_ani_cli_failure(combined: &str, episode: u32) -> String {
     }
 }
 
-fn parse_debug_output(text: &str) -> Result<(String, Option<String>, Option<String>), String> {
+struct DebugLinks {
+    url: String,
+    audio_url: Option<String>,
+    subtitle_url: Option<String>,
+    quality_label: Option<String>,
+}
+
+fn http_url(s: &str) -> Option<&str> {
+    let s = s.trim();
+    (s.starts_with("http://") || s.starts_with("https://")).then_some(s)
+}
+
+fn parse_debug_output(text: &str) -> Result<DebugLinks, String> {
     let text = strip_ansi(text);
+    let mut listed: Vec<(String, String)> = Vec::new();
     let mut selected: Option<String> = None;
-    let mut subtitle: Option<String> = None;
-    let mut quality_label: Option<String> = None;
-    let mut after_selected = false;
-    let mut after_subs = false;
+    let mut audio_url: Option<String> = None;
+    let mut subtitle_url: Option<String> = None;
+    let mut section = "";
 
     for line in text.lines() {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        if t.eq_ignore_ascii_case("Selected link:") {
-            after_selected = true;
-            after_subs = false;
+        let lower = t.to_ascii_lowercase();
+        if matches!(lower.as_str(), "all links:" | "selected link:" | "audio:" | "subtitles:") {
+            section = match lower.as_str() {
+                "selected link:" => "selected",
+                "audio:" => "audio",
+                "subtitles:" => "subs",
+                _ => "all",
+            };
             continue;
         }
-        if t.eq_ignore_ascii_case("Subtitles:") {
-            after_subs = true;
-            after_selected = false;
-            continue;
-        }
-        if after_selected && (t.starts_with("http://") || t.starts_with("https://")) {
-            selected = Some(t.to_string());
-            after_selected = false;
-            continue;
-        }
-        if after_subs && (t.starts_with("http://") || t.starts_with("https://")) {
-            subtitle = Some(t.to_string());
-            after_subs = false;
-            continue;
-        }
-        // "720 >https://..."
-        if let Some((q, rest)) = t.split_once('>') {
-            let url = rest.trim();
-            if url.starts_with("http://") || url.starts_with("https://") {
-                quality_label = Some(q.trim().to_string());
-                if selected.is_none() {
-                    selected = Some(url.to_string());
+        match section {
+            "selected" if selected.is_none() => selected = http_url(t).map(str::to_string),
+            "audio" if audio_url.is_none() => audio_url = http_url(t).map(str::to_string),
+            "subs" if subtitle_url.is_none() => subtitle_url = http_url(t).map(str::to_string),
+            _ => {
+                if let Some((q, rest)) = t.split_once('>') {
+                    if let Some(u) = http_url(rest.split('|').next().unwrap_or(rest)) {
+                        listed.push((q.trim().to_string(), u.to_string()));
+                    }
                 }
             }
         }
     }
 
-    let url = selected.ok_or_else(|| {
-        String::from("ani-cli did not return a stream URL")
-    })?;
-    Ok((url, subtitle, quality_label))
+    let url = selected
+        .or_else(|| listed.first().map(|(_, u)| u.clone()))
+        .ok_or_else(|| String::from("ani-cli did not return a stream URL"))?;
+    let quality_label = listed
+        .iter()
+        .find(|(_, u)| *u == url)
+        .or(listed.first())
+        .map(|(q, _)| q.clone());
+    Ok(DebugLinks { url, audio_url, subtitle_url, quality_label })
 }
 
 /// Captured mpv argv from a fake player (name must contain "mpv" so ani-cli
@@ -293,9 +359,19 @@ fn parse_debug_output(text: &str) -> Result<(String, Option<String>, Option<Stri
 #[derive(Debug, Clone, Default)]
 struct CapturedPlayArgs {
     url: Option<String>,
+    audio_url: Option<String>,
     referrer: Option<String>,
     subtitle_url: Option<String>,
     matched_title: Option<String>,
+    skip_args: Vec<String>,
+}
+
+/// mpv flags ani-skip emits (via ani-cli `--skip`). Only these are forwarded
+/// to Toki's mpv, so the frontend can't smuggle arbitrary options through.
+fn is_skip_flag(arg: &str) -> bool {
+    ["--chapters-file=", "--script-opts=", "--script="]
+        .iter()
+        .any(|p| arg.starts_with(p))
 }
 
 fn parse_captured_mpv_args(text: &str) -> CapturedPlayArgs {
@@ -314,11 +390,19 @@ fn parse_captured_mpv_args(text: &str) -> CapturedPlayArgs {
             out.subtitle_url = Some(v.to_string());
             continue;
         }
+        if let Some(v) = line.strip_prefix("--audio-file=") {
+            out.audio_url = Some(v.to_string());
+            continue;
+        }
         if let Some(v) = line
             .strip_prefix("--force-media-title=")
             .or_else(|| line.strip_prefix("--force-media-title "))
         {
             out.matched_title = Some(v.to_string());
+            continue;
+        }
+        if is_skip_flag(line) {
+            out.skip_args.push(line.to_string());
             continue;
         }
         if line.starts_with('-') {
@@ -358,17 +442,44 @@ exit 0
     Ok(script)
 }
 
-fn run_ani_cli_capture(
-    ani: &Path,
-    query: &str,
-    episode: u32,
-    quality: &str,
+/// What to ask ani-cli for — shared by every resolve-time invocation.
+#[derive(Clone, Copy)]
+struct AniTarget<'a> {
+    ani: &'a Path,
+    query: &'a str,
+    quality: &'a str,
     select_nth: Option<u32>,
-) -> (String, CapturedPlayArgs) {
+    /// `--dub`: search the dubbed listing instead of sub.
+    dub: bool,
+}
+
+impl AniTarget<'_> {
+    /// Quality / match number / dub flags common to every run (query appended last by callers).
+    fn apply(&self, cmd: &mut Command, episode: u32) {
+        if let Some(path) = crate::dns::ani_cli_path_env() {
+            cmd.env("PATH", path);
+        }
+        cmd.arg("-q").arg(self.quality).arg("-e").arg(episode.to_string());
+        if let Some(n) = self.select_nth {
+            if n > 0 {
+                cmd.arg("-S").arg(n.to_string());
+            }
+        }
+        if self.dub {
+            cmd.arg("--dub");
+        }
+    }
+}
+
+fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, CapturedPlayArgs) {
+    // The frontend races several title/match variants at once, often for the
+    // same episode — each run needs its own capture dir.
+    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
-        "toki-ani-capture-{}-{}",
+        "toki-ani-capture-{}-{}-{}",
         std::process::id(),
-        episode
+        episode,
+        RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::create_dir_all(&tmp);
     let capture_file = tmp.join("args.txt");
@@ -377,7 +488,7 @@ fn run_ani_cli_capture(
         Err(e) => return (e, CapturedPlayArgs::default()),
     };
 
-    let mut cmd = Command::new(ani);
+    let mut cmd = Command::new(t.ani);
     cmd.env("ANI_CLI_PLAYER", &player)
         .env("ANI_CLI_NO_DETACH", "1")
         .env("ANI_CLI_EXIT_AFTER_PLAY", "1")
@@ -385,17 +496,12 @@ fn run_ani_cli_capture(
         // Keep a real TTY-ish TERM so ani-cli does not force dmenu/rofi.
         .env("TERM", "xterm-256color")
         .arg("--no-detach")
-        .arg("--exit-after-play")
-        .arg("-q")
-        .arg(quality)
-        .arg("-e")
-        .arg(episode.to_string());
-    if let Some(n) = select_nth {
-        if n > 0 {
-            cmd.arg("-S").arg(n.to_string());
-        }
+        .arg("--exit-after-play");
+    t.apply(&mut cmd, episode);
+    if skip {
+        cmd.arg("--skip");
     }
-    cmd.arg(query);
+    cmd.arg(t.query);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -417,26 +523,11 @@ fn run_ani_cli_capture(
     (combined, captured)
 }
 
-fn run_ani_cli_debug(
-    ani: &Path,
-    query: &str,
-    episode: u32,
-    quality: &str,
-    select_nth: Option<u32>,
-) -> String {
-    let mut cmd = Command::new(ani);
-    cmd.env("ANI_CLI_PLAYER", "debug")
-        .env("TERM", "xterm-256color")
-        .arg("-q")
-        .arg(quality)
-        .arg("-e")
-        .arg(episode.to_string());
-    if let Some(n) = select_nth {
-        if n > 0 {
-            cmd.arg("-S").arg(n.to_string());
-        }
-    }
-    cmd.arg(query);
+fn run_ani_cli_debug(t: AniTarget, episode: u32) -> String {
+    let mut cmd = Command::new(t.ani);
+    cmd.env("ANI_CLI_PLAYER", "debug").env("TERM", "xterm-256color");
+    t.apply(&mut cmd, episode);
+    cmd.arg(t.query);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -455,19 +546,13 @@ fn episode_is_invalid(combined: &str) -> bool {
 }
 
 /// Binary-search highest episode the provider accepts for this title mapping.
-fn find_max_provider_episode(
-    ani: &Path,
-    query: &str,
-    quality: &str,
-    select_nth: Option<u32>,
-    hi_hint: u32,
-) -> Option<u32> {
+fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
     let mut hi = hi_hint.clamp(1, 200);
-    let c1 = run_ani_cli_debug(ani, query, 1, quality, select_nth);
+    let c1 = run_ani_cli_debug(t, 1);
     if parse_debug_output(&c1).is_err() {
         return None;
     }
-    let ch = run_ani_cli_debug(ani, query, hi, quality, select_nth);
+    let ch = run_ani_cli_debug(t, hi);
     if parse_debug_output(&ch).is_ok() {
         return Some(hi);
     }
@@ -475,7 +560,7 @@ fn find_max_provider_episode(
     let mut best = 1u32;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let cm = run_ani_cli_debug(ani, query, mid, quality, select_nth);
+        let cm = run_ani_cli_debug(t, mid);
         if parse_debug_output(&cm).is_ok() {
             best = mid;
             lo = mid + 1;
@@ -489,7 +574,7 @@ fn find_max_provider_episode(
     Some(best)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
     let query = args.query.trim();
     if query.is_empty() {
@@ -499,47 +584,62 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         return Err("Episode must be >= 1".into());
     }
 
-    let ani = args
-        .ani_cli_path
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| find_on_path("ani-cli"))
-        .ok_or_else(|| "ani-cli not found on PATH".to_string())?;
+    let ani = resolve_ani_cli(args.ani_cli_path.as_deref())?;
 
     if find_on_path("fzf").is_none() {
         return Err("fzf not found — ani-cli requires it even for non-interactive resolve".into());
     }
 
     let quality = args.quality.as_deref().unwrap_or("best");
+    // ani-cli dies outright when --skip is set and ani-skip is missing, so
+    // degrade to no-skip rather than failing the whole resolve.
+    let skip = args.skip.unwrap_or(false) && find_on_path("ani-skip").is_some();
+    let target = AniTarget {
+        ani: &ani,
+        query,
+        quality,
+        select_nth: args.select_nth,
+        dub: args.dub.unwrap_or(false),
+    };
 
     // Primary: capture real mpv argv (includes --referrer the CDN needs).
     let (combined, captured) =
-        run_ani_cli_capture(&ani, query, args.episode, quality, args.select_nth);
+        run_ani_cli_capture(target, args.episode, skip);
 
     if let Some(url) = captured.url.clone() {
         // Prefer quality label from debug-style lines if present in log.
         let quality_label = parse_debug_output(&combined)
             .ok()
-            .and_then(|(_, _, q)| q);
+            .and_then(|d| d.quality_label);
+        let (url, audio_url) = match captured.audio_url {
+            Some(a) => (url, Some(a)),
+            None => (crate::stream_proxy::master_with_audio(&url, captured.referrer.as_deref()).unwrap_or(url), None),
+        };
         return Ok(ResolveResult {
             url,
             subtitle_url: captured.subtitle_url,
+            audio_url,
             referrer: captured.referrer,
             matched_title: captured.matched_title,
             quality_label,
+            mpv_extra_args: captured.skip_args,
+            skip_applied: skip,
             ok: true,
         });
     }
 
     // Fallback: debug player (URL only — no referrer).
-    let debug_out = run_ani_cli_debug(&ani, query, args.episode, quality, args.select_nth);
+    let debug_out = run_ani_cli_debug(target, args.episode);
     match parse_debug_output(&debug_out) {
-        Ok((url, subtitle_url, quality_label)) => Ok(ResolveResult {
+        Ok(DebugLinks { url, audio_url, subtitle_url, quality_label }) => Ok(ResolveResult {
             url,
             subtitle_url,
+            audio_url,
             referrer: None,
             matched_title: None,
             quality_label,
+            mpv_extra_args: Vec::new(),
+            skip_applied: false,
             ok: true,
         }),
         Err(_) => {
@@ -547,7 +647,7 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
             let mut msg = classify_ani_cli_failure(&merged, args.episode);
             if episode_is_invalid(&merged) {
                 if let Some(max_ep) =
-                    find_max_provider_episode(&ani, query, quality, args.select_nth, args.episode)
+                    find_max_provider_episode(target, args.episode)
                 {
                     msg = format!(
                         "Episode {} isn't on this stream listing. Provider only has episodes 1–{} for this title (AniList may list more — cour split or upload lag). Try ep {} or lower. [providerMax={}]",
@@ -560,6 +660,642 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
     }
 }
 
+// ─── Search (ani-cli's provider search, one request) ────────────────────────
+//
+// ani-cli's `-S n` only ever sees its own search results, so Toki runs that
+// same search once, scores every listing, and starts ani-cli just for the best
+// few. Everything provider-specific lives here: the installed script decides
+// the provider (`miruro_search` in 5.2+, `hianime_search` in 5.1); any other
+// errors and the frontend falls back to trying `-S 1..3` blind.
+
+const HIANIME_BASE: &str = "https://hianime.at";
+const MIRURO_BASE: &str = "https://miruro.cx";
+const PROVIDER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchArgs {
+    pub query: String,
+    pub ani_cli_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    /// ani-cli's `-S` number for this listing (1-based).
+    pub index: u32,
+    pub id: String,
+    pub title: String,
+    /// The listing's Japanese/romaji name (`data-jname`), often with a year: "Hunter x Hunter (2011)".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jname: Option<String>,
+    /// "TV", "Movie", "OVA", "ONA", "Special", …
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Episodes the provider has (its episode badge).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episodes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anilist_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mal_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+}
+
+/// Text between `start` and the next `end` after it.
+fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let at = s.find(start)? + start.len();
+    let len = s[at..].find(end)?;
+    Some(&s[at..at + len])
+}
+
+/// Type / episode count / Japanese name per listing slug, from the result cards.
+/// Kept apart from `parse_search` so ani-cli's own `-S` order is untouched.
+fn search_meta(main: &str) -> std::collections::HashMap<String, (Option<String>, Option<String>, Option<u32>)> {
+    let mut out = std::collections::HashMap::new();
+    for card in main.split("<div class=\"flw-item").skip(1) {
+        let Some(detail) = card.split("<div class=\"film-detail\">").nth(1) else { continue };
+        let Some(href) = between(detail, "<a href=\"", "\"") else { continue };
+        let id = href.rsplit('/').next().unwrap_or("").to_string();
+        let jname = between(detail, "data-jname=\"", "\"").map(unescape_html).filter(|j| !j.is_empty());
+        let kind = between(detail, "<span class=\"fdi-item\">", "<").map(|k| k.trim().to_string());
+        let episodes = between(card, "tick-eps\">", "<").and_then(|e| e.trim().parse().ok());
+        out.insert(id, (jname, kind, episodes));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ProviderKind {
+    Hianime,
+    Miruro,
+}
+
+#[derive(Debug, PartialEq)]
+struct Provider {
+    kind: ProviderKind,
+    base: String,
+    agent: String,
+}
+
+/// `name="value"` at the start of a line in a shell script.
+fn shell_assign<'a>(script: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=\"");
+    script.lines().find_map(|l| {
+        let v = l.trim_start().strip_prefix(&prefix)?;
+        v.find('"').map(|end| &v[..end])
+    })
+}
+
+fn provider_from_script(script: &str) -> Result<Provider, String> {
+    let (kind, var, default) = if script.contains("miruro_search()") {
+        (ProviderKind::Miruro, "miruro_base", MIRURO_BASE)
+    } else if script.contains("hianime_search()") {
+        (ProviderKind::Hianime, "base_api", HIANIME_BASE)
+    } else {
+        return Err("This ani-cli searches a provider Toki can't query directly".into());
+    };
+    let base = shell_assign(script, var).filter(|b| b.starts_with("http")).unwrap_or(default);
+    let agent = shell_assign(script, "agent").unwrap_or(PROVIDER_AGENT);
+    Ok(Provider {
+        kind,
+        base: base.trim_end_matches('/').to_string(),
+        agent: agent.to_string(),
+    })
+}
+
+fn unescape_html(s: &str) -> String {
+    s.replace("&#039;", "'").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+/// ani-cli's `hianime_search` sed pipeline: drop the "top 10" sidebar, split on
+/// each `film-detail`, take the last `film-name` link's slug and title.
+fn parse_search(page: &str) -> Vec<SearchHit> {
+    let main = page.split("id=\"main-sidebar\"").next().unwrap_or("").replace('\n', " ");
+    let mut out = Vec::new();
+    for chunk in main.split("<div class=\"film-detail\">").skip(1) {
+        // sed's leading `.*` is greedy: the last film-name in the chunk wins.
+        let Some(at) = chunk.rfind("<h3 class=\"film-name\">") else { continue };
+        let rest = chunk[at + "<h3 class=\"film-name\">".len()..].trim_start();
+        let Some(rest) = rest.strip_prefix("<a href=\"") else { continue };
+        let Some(end) = rest.find('"') else { continue };
+        let href = &rest[..end];
+        let Some(slash) = href.rfind('/') else { continue };
+        let id = &href[slash + 1..];
+        let rest = rest[end + 1..].trim_start();
+        let Some(rest) = rest.strip_prefix("title=\"") else { continue };
+        let Some(end) = rest.find('"') else { continue };
+        if id.is_empty() {
+            continue;
+        }
+        out.push(SearchHit {
+            index: out.len() as u32 + 1,
+            id: id.to_string(),
+            title: unescape_html(&rest[..end]),
+            jname: None,
+            kind: None,
+            episodes: None,
+            anilist_id: None,
+            mal_id: None,
+            year: None,
+        });
+    }
+    let meta = search_meta(&main);
+    for hit in &mut out {
+        if let Some((jname, kind, episodes)) = meta.get(&hit.id).cloned() {
+            hit.jname = jname;
+            hit.kind = kind;
+            hit.episodes = episodes;
+        }
+    }
+    out
+}
+
+fn js_string(s: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, i + 1)),
+            '\\' => match chars.next()?.1 {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'u' => {
+                    let hex: String = (0..4).filter_map(|_| chars.next().map(|(_, h)| h)).collect();
+                    out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
+                }
+                other => out.push(other),
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+fn js_string_after(s: &str, key: &str) -> Option<String> {
+    let at = s.find(key)? + key.len();
+    js_string(&s[at..]).map(|(v, _)| v)
+}
+
+fn js_number_after<T: std::str::FromStr>(s: &str, key: &str) -> Option<T> {
+    let at = s.find(key)? + key.len();
+    let rest = &s[at..];
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+fn last_quoted_value<'a>(s: &'a str, key: &str, allow_empty: bool) -> Option<&'a str> {
+    let mut end = s.len();
+    while let Some(at) = s[..end].rfind(key) {
+        let rest = &s[at + key.len()..];
+        if let Some(q) = rest.find('"') {
+            if allow_empty || q > 0 {
+                return Some(&rest[..q]);
+            }
+        }
+        end = at;
+    }
+    None
+}
+
+fn last_single_id<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let mut end = s.len();
+    while let Some(at) = s[..end].rfind(key) {
+        let rest = &s[at + key.len()..];
+        if let Some(q) = rest.find('"') {
+            if q > 0 && rest[q..].starts_with("\"]") {
+                return Some(&rest[..q]);
+            }
+        }
+        end = at;
+    }
+    None
+}
+
+fn miruro_item_parts(item: &str) -> Option<(&str, &str, &str, &str)> {
+    let rest = item.strip_prefix("{id:\"")?;
+    let q = rest.find('"')?;
+    if q == 0 {
+        return None;
+    }
+    let id = &rest[..q];
+    let body = &rest[q + 1..];
+    let mut end = body.len();
+    while let Some(at) = body[..end].rfind("external_ids:{") {
+        let ext_from = at + "external_ids:{".len();
+        let tail = &body[ext_from..];
+        let mut tend = tail.len();
+        while let Some(t) = tail[..tend].rfind("},title:{") {
+            let title_from = t + "},title:{".len();
+            if let Some(f) = tail[title_from..].rfind("},format:") {
+                return Some((id, &tail[..t], &tail[title_from..title_from + f], &tail[title_from + f..]));
+            }
+            tend = t;
+        }
+        end = at;
+    }
+    None
+}
+
+fn miruro_items(page: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in page.split('\n').filter(|l| l.contains("items:[")) {
+        let Some(at) = line.rfind("items:[") else { continue };
+        let body = &line[at + "items:[".len()..];
+        let body = body.find("],entityItems:").map_or(body, |e| &body[..e]);
+        let pieces: Vec<&str> = body.split("},{id:\"").collect();
+        let last = pieces.len() - 1;
+        for (i, p) in pieces.iter().enumerate() {
+            let mut item = String::with_capacity(p.len() + 6);
+            if i > 0 {
+                item.push_str("{id:\"");
+            }
+            item.push_str(p);
+            if i < last {
+                item.push('}');
+            }
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn miruro_kind(format: &str) -> Option<String> {
+    let kind = match format {
+        "TV" | "TV_SHORT" => "TV",
+        "MOVIE" => "Movie",
+        "OVA" => "OVA",
+        "ONA" => "ONA",
+        "SPECIAL" => "Special",
+        "MUSIC" => "Music",
+        _ => return None,
+    };
+    Some(kind.to_string())
+}
+
+fn parse_miruro_search(page: &str) -> Vec<SearchHit> {
+    let mut out = Vec::new();
+    for item in miruro_items(page) {
+        let Some((id, ext, title, tail)) = miruro_item_parts(&item) else { continue };
+        let shown = last_quoted_value(title, "english:\"", false)
+            .or_else(|| last_quoted_value(title, "romaji:\"", true))
+            .unwrap_or(title);
+        let mal = last_single_id(ext, "mal:[\"").unwrap_or("");
+        let Some(anilist) = last_single_id(ext, "anilist:[\"") else { continue };
+        let episodes = tail
+            .find("episode_counts:{")
+            .and_then(|at| {
+                let counts = &tail[at..];
+                let counts = &counts[..counts.find('}').unwrap_or(counts.len())];
+                js_number_after::<u32>(counts, "sub:")
+            })
+            .or_else(|| js_number_after(tail, "episode_count:"));
+        out.push(SearchHit {
+            index: out.len() as u32 + 1,
+            id: id.to_string(),
+            title: shown.to_string(),
+            jname: js_string_after(title, "romaji:\"").filter(|r| !r.is_empty()),
+            kind: js_string_after(tail, "format:\"").as_deref().and_then(miruro_kind),
+            episodes,
+            anilist_id: anilist.parse().ok(),
+            mal_id: mal.parse().ok(),
+            year: js_number_after(tail, "season_year:"),
+        });
+    }
+    out
+}
+
+fn installed_provider(ani_cli_path: Option<&str>) -> Result<Provider, String> {
+    let ani = resolve_ani_cli(ani_cli_path)?;
+    let script = std::fs::read_to_string(&ani).map_err(|e| format!("Couldn't read ani-cli: {e}"))?;
+    provider_from_script(&script)
+}
+
+fn provider_fetch(provider: &Provider, path: &str, query: Option<(&str, &str)>) -> Result<String, String> {
+    let url = format!("{}{}", provider.base, path);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .user_agent(&provider.agent)
+        .build();
+    let mut req = agent.get(&url);
+    if let Some((k, v)) = query {
+        req = req.query(k, v);
+    }
+    let page = match req.call() {
+        Ok(resp) => resp.into_string().map_err(|e| format!("Search failed: {e}"))?,
+        Err(ureq::Error::Status(code, _)) => return Err(format!("Search failed: HTTP {code}")),
+        Err(e) => return Err(format!("Search failed: {e}")),
+    };
+    if page.to_ascii_lowercase().contains("<title>just a moment") {
+        return Err("Search blocked by Cloudflare".into());
+    }
+    Ok(page)
+}
+
+#[tauri::command(async)]
+pub fn player_search(args: SearchArgs) -> Result<Vec<SearchHit>, String> {
+    let query = args.query.trim();
+    if query.is_empty() {
+        return Err("Empty search query".into());
+    }
+    let provider = installed_provider(args.ani_cli_path.as_deref())?;
+    let plus = query.replace(' ', "+");
+    match provider.kind {
+        ProviderKind::Miruro => {
+            Ok(parse_miruro_search(&provider_fetch(&provider, "/search", Some(("q", &plus)))?))
+        }
+        ProviderKind::Hianime => {
+            Ok(parse_search(&provider_fetch(&provider, &format!("/search?keyword={plus}"), None)?))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeasonsArgs {
+    /// Listing slug from a search hit ("oshi-no-ko-season-2-682").
+    pub id: String,
+    pub ani_cli_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SeasonLink {
+    pub id: String,
+    pub title: String,
+    /// The provider's own label: "Season 1", "Specials", "Movie", …
+    pub label: String,
+}
+
+/// A listing page's "More Seasons" strip: every season the provider groups with it.
+fn parse_seasons(page: &str) -> Vec<SeasonLink> {
+    let Some(list) = page.split("<div class=\"os-list\">").nth(1) else { return Vec::new() };
+    let list = list.split("<div class=\"clearfix\">").next().unwrap_or(list);
+    let mut out = Vec::new();
+    for item in list.split("<a href=\"").skip(1) {
+        let Some(end) = item.find('"') else { continue };
+        let id = item[..end].rsplit('/').next().unwrap_or("").to_string();
+        let title = between(item, "title=\"", "\"").map(unescape_html).unwrap_or_default();
+        let label = between(item, "<div class=\"title\">", "<").unwrap_or("").trim().to_string();
+        if !id.is_empty() && !title.is_empty() {
+            out.push(SeasonLink { id, title, label });
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiredDate {
+    pub year: u32,
+    pub month: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingInfo {
+    /// First air date ("Aired: Oct 5, 2026 to ?"), when the page gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aired: Option<AiredDate>,
+    pub seasons: Vec<SeasonLink>,
+    /// Episodes the listing really has (its episode list) — the search card's
+    /// badge counts broadcast slots ("Saiki K." shows 24, holds 120 shorts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_count: Option<u32>,
+    /// Each episode's number (ani-cli's `-e`) and title, in list order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<EpisodeName>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeName {
+    pub number: String,
+    pub title: String,
+}
+
+/// Decode the `\uXXXX` escapes the episode-list JSON leaves in titles ("Myst\u00e9rique").
+fn decode_unicode_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("\\u") {
+        out.push_str(&rest[..at]);
+        let hex = rest.get(at + 2..at + 6).and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32);
+        match hex {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[at + 6..];
+            }
+            None => {
+                out.push_str("\\u");
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A listing's episodes from ani-cli's episode-list response.
+fn parse_episode_list(list: &str, id: &str) -> Vec<EpisodeName> {
+    let list = decode_unicode_escapes(list).replace('\\', "").replace("\\n", " ");
+    list.split("ep-item")
+        .skip(1)
+        .filter(|item| item.contains(&format!("/watch/{id}?ep=")))
+        .filter_map(|item| {
+            let number = between(item, "data-number=\"", "\"")?.to_string();
+            let title = item
+                .find("ep-name")
+                .and_then(|at| between(&item[at..], "title=\"", "\""))
+                .map(unescape_html)
+                .unwrap_or_default();
+            Some(EpisodeName { number, title })
+        })
+        .collect()
+}
+
+const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+fn parse_aired(page: &str) -> Option<AiredDate> {
+    let at = page.find("Aired:")? + "Aired:".len();
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in page[at..].chars().take(300) {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).collect();
+    let mon = words.first()?.get(..3)?;
+    let month = MONTHS.iter().position(|m| mon.eq_ignore_ascii_case(m))? as u32 + 1;
+    let (day, year) = match (words.get(1)?.parse::<u32>(), words.get(2).and_then(|w| w.parse::<u32>().ok())) {
+        (Ok(d), Some(y)) if d <= 31 => (Some(d), y),
+        (Ok(y), _) if y > 1900 => (None, y),
+        _ => return None,
+    };
+    (1900..2100).contains(&year).then_some(AiredDate { year, month, day })
+}
+
+fn take_number(s: &str) -> Option<&str> {
+    let int = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    if int == 0 {
+        return None;
+    }
+    let rest = &s[int..];
+    let frac = rest
+        .strip_prefix('.')
+        .map(|r| r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len()))
+        .filter(|&n| n > 0)
+        .map_or(0, |n| n + 1);
+    Some(&s[..int + frac])
+}
+
+fn miruro_number_matches(page: &str) -> Vec<(usize, &str)> {
+    let bytes = page.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let key = match bytes[i] {
+            b',' | b'{' | b';' => "number:",
+            b'.' => "number=",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let from = i + 1 + key.len();
+        if page.get(i + 1..from) == Some(key) {
+            if let Some(n) = take_number(&page[from..]) {
+                out.push((from + n.len(), n));
+                i = from + n.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn miruro_episode_numbers(page: &str) -> Vec<String> {
+    let mut nums: Vec<(f64, &str)> = miruro_number_matches(page)
+        .into_iter()
+        .filter_map(|(_, n)| n.parse::<f64>().ok().map(|v| (v, n)))
+        .collect();
+    nums.sort_by(|a, b| a.0.total_cmp(&b.0));
+    nums.dedup_by(|b, a| a.0 == b.0);
+    nums.into_iter().map(|(_, n)| n.to_string()).collect()
+}
+
+fn sveltekit_deferred<'a>(page: &'a str, key: &str) -> Option<&'a str> {
+    let at = page.find(&format!("{key}:"))?;
+    let near = &page[at..page.len().min(at + 120)];
+    let d = near.find(".defer(")? + ".defer(".len();
+    let n = take_number(&near[d..])?;
+    let start = page.find(&format!(".resolve({n}, "))?;
+    let block = &page[start..];
+    Some(&block[..block.find("</script>").unwrap_or(block.len())])
+}
+
+fn miruro_episode_titles(block: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for (end, n) in miruro_number_matches(block) {
+        let rest = &block[end..];
+        let title = if let Some(r) = rest.strip_prefix(",title:\"") {
+            js_string(r).map(|(t, _)| t)
+        } else if rest.starts_with(';') {
+            let head = &rest[..rest.len().min(12)];
+            head.find(".title=\"").and_then(|t| js_string(&rest[t + ".title=\"".len()..]).map(|(v, _)| v))
+        } else {
+            None
+        };
+        if let Some(t) = title {
+            out.entry(n.to_string()).or_insert(t);
+        }
+    }
+    out
+}
+
+fn parse_miruro_episodes(page: &str) -> Vec<EpisodeName> {
+    let titles = sveltekit_deferred(page, "episodesData").map(miruro_episode_titles).unwrap_or_default();
+    miruro_episode_numbers(page)
+        .into_iter()
+        .map(|number| EpisodeName { title: titles.get(&number).cloned().unwrap_or_default(), number })
+        .collect()
+}
+
+fn parse_miruro_aired(page: &str) -> Option<AiredDate> {
+    let media = &page[page.find("data:{media:{")?..];
+    let at = media.find("startDate:{")? + "startDate:{".len();
+    let seg = &media[at..];
+    let seg = &seg[..seg.find('}')?];
+    let year: u32 = js_number_after(seg, "year:")?;
+    let month: u32 = js_number_after(seg, "month:")?;
+    ((1900..2100).contains(&year) && (1..=12).contains(&month)).then_some(AiredDate {
+        year,
+        month,
+        day: js_number_after(seg, "day:"),
+    })
+}
+
+fn parse_miruro_seasons(page: &str) -> Vec<SeasonLink> {
+    let Some(block) = sveltekit_deferred(page, "seasonsData") else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in block.split("{id:\"").skip(1) {
+        let Some(q) = item.find('"') else { continue };
+        let id = &item[..q];
+        let title = last_quoted_value(item.split("},").next().unwrap_or(item), "english:\"", false)
+            .or_else(|| last_quoted_value(item.split("},").next().unwrap_or(item), "romaji:\"", true))
+            .unwrap_or("");
+        let mut label = js_number_after::<u32>(item, "seasonNumber:").map(|n| format!("Season {n}")).unwrap_or_default();
+        if let Some(p) = js_number_after::<u32>(item, "partNumber:") {
+            label = format!("{label} Part {p}").trim().to_string();
+        }
+        if !id.is_empty() && !title.is_empty() {
+            out.push(SeasonLink { id: id.to_string(), title: title.to_string(), label });
+        }
+    }
+    out
+}
+
+fn miruro_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> {
+    let page = provider_fetch(provider, &format!("/watch/{id}/x"), Some(("ep", "1")))?;
+    let episodes = parse_miruro_episodes(&page);
+    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
+    Ok(ListingInfo { aired: parse_miruro_aired(&page), seasons: parse_miruro_seasons(&page), episode_count, episodes })
+}
+
+#[tauri::command(async)]
+pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
+    let id = args.id.trim();
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("Bad listing id".into());
+    }
+    let provider = installed_provider(args.ani_cli_path.as_deref())?;
+    if provider.kind == ProviderKind::Miruro {
+        return miruro_listing(&provider, id);
+    }
+    if id.contains('_') {
+        return Err("Bad listing id".into());
+    }
+    let page = provider_fetch(&provider, &format!("/{id}"), None)?;
+    let num = id.rsplit('-').next().unwrap_or("");
+    let episodes = provider_fetch(&provider, &format!("/api/theme/episode/list/{num}"), None)
+        .map(|list| parse_episode_list(&list, id))
+        .unwrap_or_default();
+    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
+    Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+}
+
 // ─── Playback session (mpv + IPC) ───────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -567,8 +1303,16 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
 pub struct PlayArgs {
     pub url: String,
     pub subtitle_url: Option<String>,
+    #[serde(default)]
+    pub audio_url: Option<String>,
     pub referrer: Option<String>,
     pub title: Option<String>,
+    /// ani-skip flags from resolve; filtered through `is_skip_flag` again here.
+    #[serde(default)]
+    pub mpv_extra_args: Vec<String>,
+    /// Seconds to start at (continuing from the in-app player).
+    #[serde(default)]
+    pub start: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -599,7 +1343,7 @@ fn kill_session_locked(slot: &mut Option<LiveSession>) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn player_stop() -> Result<(), String> {
     crate::stream_proxy::stop_proxy();
     let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
@@ -607,7 +1351,7 @@ pub fn player_stop() -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
     let url = args.url.trim();
     if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -638,7 +1382,22 @@ pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
         let r = ref_url.trim();
         if r.starts_with("http://") || r.starts_with("https://") {
             cmd.arg(format!("--referrer={r}"));
+            if let Ok(u) = url::Url::parse(r) {
+                if let Some(host) = u.host_str() {
+                    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                    cmd.arg(format!("--http-header-fields=Origin: {}://{host}{port}", u.scheme()));
+                }
+            }
         }
+    }
+    if let Some(audio) = args.audio_url.as_deref().and_then(http_url) {
+        cmd.arg(format!("--audio-file={audio}"));
+    }
+    for extra in args.mpv_extra_args.iter().filter(|a| is_skip_flag(a)) {
+        cmd.arg(extra);
+    }
+    if let Some(start) = args.start.filter(|s| s.is_finite() && *s > 0.0) {
+        cmd.arg(format!("--start={start:.1}"));
     }
     if let Some(sub) = args.subtitle_url.as_deref() {
         if sub.starts_with("http://") || sub.starts_with("https://") {
@@ -690,7 +1449,7 @@ pub struct EmbeddedPlaySession {
 }
 
 /// Play inside the WebView: start loopback proxy + return playlist URL for hls.js.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn player_play_embedded(args: PlayArgs) -> Result<EmbeddedPlaySession, String> {
     let url = args.url.trim();
     if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -705,6 +1464,7 @@ pub fn player_play_embedded(args: PlayArgs) -> Result<EmbeddedPlaySession, Strin
 
     let (playlist_url, subtitle_url, port) = crate::stream_proxy::start_proxy(
         url,
+        args.audio_url.as_deref(),
         args.referrer.as_deref(),
         args.subtitle_url.as_deref(),
     )?;
@@ -754,7 +1514,7 @@ fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Va
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn player_ipc(args: IpcArgs) -> Result<IpcResult, String> {
     if args.command.is_empty() {
         return Err("empty IPC command".into());
@@ -769,7 +1529,7 @@ pub fn player_ipc(args: IpcArgs) -> Result<IpcResult, String> {
     Ok(IpcResult { raw })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn player_session_active() -> bool {
     if crate::stream_proxy::proxy_active() {
         return true;
@@ -821,6 +1581,305 @@ https://hls.example/index.m3u8
         assert_eq!(c.referrer.as_deref(), Some("https://zokoanime.video/"));
         assert_eq!(c.subtitle_url.as_deref(), Some("https://example.com/a.vtt"));
         assert!(c.matched_title.as_deref().unwrap().contains("Slime"));
+        assert!(c.skip_args.is_empty());
+    }
+
+    #[test]
+    fn captures_only_ani_skip_flags() {
+        let sample = r#"
+--chapters-file=/tmp/ani-skip.chapters
+--script-opts=skip-skip_chapters=op
+--script=/home/u/.config/mpv/scripts/skip.lua
+--no-terminal
+--referrer=https://example.com/
+https://hls.example/index.m3u8
+"#;
+        let c = parse_captured_mpv_args(sample);
+        assert_eq!(c.skip_args.len(), 3);
+        assert!(c.skip_args.iter().all(|a| is_skip_flag(a)));
+        assert_eq!(c.url.as_deref(), Some("https://hls.example/index.m3u8"));
+        assert!(!is_skip_flag("--no-terminal"));
+        assert!(!is_skip_flag("--input-ipc-server=/tmp/x"));
+    }
+
+    #[test]
+    fn ani_target_flags() {
+        let args = |t: AniTarget| {
+            let mut cmd = Command::new("ani-cli");
+            t.apply(&mut cmd, 7);
+            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let sub = AniTarget {
+            ani: Path::new("ani-cli"),
+            query: "frieren",
+            quality: "720",
+            select_nth: Some(2),
+            dub: false,
+        };
+        assert_eq!(args(sub), ["-q", "720", "-e", "7", "-S", "2"]);
+        let dub = AniTarget { dub: true, select_nth: None, ..sub };
+        assert_eq!(args(dub), ["-q", "720", "-e", "7", "--dub"]);
+    }
+
+    #[test]
+    fn ani_cli_override_must_be_executable() {
+        assert!(resolve_ani_cli(Some("/definitely/not/ani-cli")).is_err());
+        let p = probe(Some("/definitely/not/ani-cli"));
+        assert!(!p.ani_cli.found);
+        assert!(!p.ready);
+    }
+
+    #[test]
+    fn provider_read_from_ani_cli_script() {
+        let script = "hianime_search() {\n:\n}\n# MAIN\nbase_api=\"https://example.to/\"\nagent=\"UA/1\"\n";
+        assert_eq!(
+            provider_from_script(script).unwrap(),
+            Provider { kind: ProviderKind::Hianime, base: "https://example.to".into(), agent: "UA/1".into() }
+        );
+        let bare = provider_from_script("hianime_search() { :; }").unwrap();
+        assert_eq!(bare.base, HIANIME_BASE);
+        let miruro = "miruro_search() {\n:\n}\nmiruro_base=\"https://m.example/\"\nagent=\"UA/2\"\n";
+        assert_eq!(
+            provider_from_script(miruro).unwrap(),
+            Provider { kind: ProviderKind::Miruro, base: "https://m.example".into(), agent: "UA/2".into() }
+        );
+        assert_eq!(provider_from_script("miruro_search() { :; }").unwrap().base, MIRURO_BASE);
+        assert!(provider_from_script("allanime_search() { :; }").is_err());
+    }
+
+    const MIRURO_SEARCH: &str = concat!(
+        "<script>x={type:\"data\",data:{items:[",
+        "{id:\"wHWR9m4V\",external_ids:{mal:[\"52991\"],imdb:[\"tt1\"],anilist:[\"154587\"],tmdb_tv:[\"2\"]},",
+        "title:{romaji:\"Sousou no Frieren\",english:\"Frieren: Beyond Journey’s End\",native:\"葬送のフリーレン\"},",
+        "format:\"TV\",status:\"FINISHED\",episode_count:28,episode_counts:{raw:28,sub:28,dub:28},season:\"FALL\",season_year:2023,",
+        "description:\"An elf \\\"mage\\\"\",next_airing:null},",
+        "{id:\"-ZpQ_x-\",external_ids:{anilist:[\"189513\"],anisearch:[\"20398\"]},",
+        "title:{romaji:\"Sousou no Frieren: ●● no Mahou Part 2\",english:null,native:\"x\"},format:\"ONA\",",
+        "episode_count:6,episode_counts:{raw:6,sub:null,dub:null},season_year:2025},",
+        "{id:\"noAnilist\",external_ids:{mal:[\"1\"]},title:{romaji:\"Dropped\",english:null},format:\"TV\"},",
+        "{id:\"twoMal\",external_ids:{mal:[\"5\",\"6\"],anilist:[\"77\"]},title:{romaji:\"R\",english:\"\"},format:\"MOVIE\",episode_count:1}",
+        "],entityItems:[],items:nope}}</script>"
+    );
+
+    #[test]
+    fn parse_miruro_search_like_ani_cli() {
+        let page = MIRURO_SEARCH.replace("],items:nope", "]");
+        let hits = parse_miruro_search(&page);
+        let rows: Vec<String> = hits
+            .iter()
+            .map(|h| format!("{} {}:{}:{:?}\t{}", h.index, h.anilist_id.unwrap_or(0), h.id, h.mal_id, h.title))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                "1 154587:wHWR9m4V:Some(52991)\tFrieren: Beyond Journey’s End",
+                "2 189513:-ZpQ_x-:None\tSousou no Frieren: ●● no Mahou Part 2",
+                "3 77:twoMal:None\tR",
+            ]
+        );
+        assert_eq!(hits[0].jname.as_deref(), Some("Sousou no Frieren"));
+        assert_eq!((hits[0].kind.as_deref(), hits[0].episodes, hits[0].year), (Some("TV"), Some(28), Some(2023)));
+        assert_eq!((hits[1].kind.as_deref(), hits[1].episodes, hits[1].year), (Some("ONA"), Some(6), Some(2025)));
+        assert_eq!((hits[2].kind.as_deref(), hits[2].episodes), (Some("Movie"), Some(1)));
+        assert!(parse_miruro_search("<html>nothing</html>").is_empty());
+    }
+
+    #[test]
+    fn parse_miruro_watch_page() {
+        let page = concat!(
+            "{type:\"data\",data:{media:{id:\"wHWR\",title:{romaji:\"S\"},startDate:{year:2023,month:9,day:29},endDate:{year:2024,month:3,day:22},",
+            "seasonNumber:1,seasonsData:__sveltekit_ab.defer(1),episodesData:__sveltekit_ab.defer(4),episodeNumber:1}}",
+            "<script>__sveltekit_ab.resolve(1, () => [[{id:\"wHWR\",title:{romaji:\"Sousou no Frieren\",english:\"Frieren\",native:\"n\"},year:2023,seasonNumber:1,partNumber:null},",
+            "{id:\"SK52\",title:{romaji:\"Sousou no Frieren 3rd Season\",english:null,native:\"n\"},year:2027,seasonNumber:3,partNumber:2}]])</script>",
+            "<script>__sveltekit_ab.resolve(4, () => (function(a,b){a.id=\"1\";a.number=1;a.title=\"The Journey\\u2019s End\";a.airDate=\"2023-09-29\";",
+            "b.id=\"2\";b.number=2;b.title=\"It Didn\\\"t Have\";return [{episodes:[a,b,{id:\"3\",number:3,title:\"Killing Magic\",duration:1500},",
+            "{id:\"3.5\",number:3.5,title:\"Recap\"}],currentEpisode:a}]}({},{})))</script>"
+        );
+        assert_eq!(parse_miruro_aired(page), Some(AiredDate { year: 2023, month: 9, day: Some(29) }));
+        assert_eq!(
+            parse_miruro_seasons(page),
+            vec![
+                SeasonLink { id: "wHWR".into(), title: "Frieren".into(), label: "Season 1".into() },
+                SeasonLink { id: "SK52".into(), title: "Sousou no Frieren 3rd Season".into(), label: "Season 3 Part 2".into() },
+            ]
+        );
+        assert_eq!(
+            parse_miruro_episodes(page),
+            vec![
+                EpisodeName { number: "1".into(), title: "The Journey’s End".into() },
+                EpisodeName { number: "2".into(), title: "It Didn\"t Have".into() },
+                EpisodeName { number: "3".into(), title: "Killing Magic".into() },
+                EpisodeName { number: "3.5".into(), title: "Recap".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_search_like_ani_cli() {
+        let page = r#"<div class="film_list">
+<div class="flw-item"><div class="film-detail">
+  <h3 class="film-name">
+    <a href="/watch/one-piece-100" title="One Piece">One Piece</a></h3></div></div>
+<div class="flw-item"><div class="film-detail"><h3 class="film-name"><a href="https://x/kaguya-sama-love-is-war-123"
+   title="Kaguya-sama: Love is War &#039;&amp;&quot;">K</a></h3></div></div>
+<div class="flw-item"><div class="film-detail"><p>no link</p></div></div>
+</div>
+<div id="main-sidebar"><div class="film-detail"><h3 class="film-name"><a href="/top-1" title="Top">T</a></h3></div></div>"#;
+        assert_eq!(
+            parse_search(page),
+            vec![
+                SearchHit {
+                    index: 1,
+                    id: "one-piece-100".into(),
+                    title: "One Piece".into(),
+                    jname: None,
+                    kind: None,
+                    episodes: None,
+                    anilist_id: None,
+                    mal_id: None,
+                    year: None
+                },
+                SearchHit {
+                    index: 2,
+                    id: "kaguya-sama-love-is-war-123".into(),
+                    title: "Kaguya-sama: Love is War '&\"".into(),
+                    jname: None,
+                    kind: None,
+                    episodes: None,
+                    anilist_id: None,
+                    mal_id: None,
+                    year: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_search_meta() {
+        let page = r#"<div class="flw-item flw-item-big"> <div class="film-poster"> <div class="tick ltr">
+<div class="tick-item tick-eps">62</div> </div>
+<a href="https://x/watch/hunter-x-hunter-1229" class="film-poster-ahref" title="Hunter x Hunter"></a></div>
+<div class="film-detail"> <h3 class="film-name"> <a href="https://x/hunter-x-hunter-1229" title="Hunter x Hunter"
+ class="dynamic-name" data-jname="Hunter x Hunter (1999)"> Hunter x Hunter </a> </h3>
+<div class="fd-infor"> <span class="fdi-item">TV</span> <span class="dot"></span> <span class="fdi-item fdi-duration">23m</span> </div></div></div>
+<div id="main-sidebar"></div>"#;
+        let hits = parse_search(page);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "hunter-x-hunter-1229");
+        assert_eq!(hits[0].jname.as_deref(), Some("Hunter x Hunter (1999)"));
+        assert_eq!(hits[0].kind.as_deref(), Some("TV"));
+        assert_eq!(hits[0].episodes, Some(62));
+    }
+
+    #[test]
+    fn parse_season_strip() {
+        let page = r#"<h2 class="cat-heading">More Seasons</h2> </div> <div class="clearfix"></div> </div>
+<div class="os-list"> <a href="https://x/oshi-no-ko-675" class="os-item " title="My Star"> <div class="title">Season 1</div>
+<div class="season-poster"></div> </a> <a href="https://x/oshi-no-ko-season-2-682" class="os-item active" title="My Star: Season 2">
+<div class="title">Season 2</div></a> </div> <div class="clearfix"></div>"#;
+        assert_eq!(
+            parse_seasons(page),
+            vec![
+                SeasonLink { id: "oshi-no-ko-675".into(), title: "My Star".into(), label: "Season 1".into() },
+                SeasonLink {
+                    id: "oshi-no-ko-season-2-682".into(),
+                    title: "My Star: Season 2".into(),
+                    label: "Season 2".into()
+                },
+            ]
+        );
+        assert!(parse_seasons("<html>no strip</html>").is_empty());
+    }
+
+    #[test]
+    fn parses_listing_episodes() {
+        let list = r#"{"html":"<a class=\"ssl-item ep-item\"\n data-number=\"1\" data-id=\"9\" href=\"https://x/watch/show-1?ep=9\"><div class=\"ep-name dynamic-name\" data-jname=\"J\" title=\"Myst\u00e9rique Sign\">M</div></a><a class=\"ep-item\" data-number=\"2\" href=\"/watch/show-1?ep=10\"><div class=\"ep-name\" title=\"Live Alive\"></div></a><a class=\"ep-item\" data-number=\"1\" href=\"/watch/other-2?ep=3\"></a>"}"#;
+        assert_eq!(
+            parse_episode_list(list, "show-1"),
+            vec![
+                EpisodeName { number: "1".into(), title: "Mystérique Sign".into() },
+                EpisodeName { number: "2".into(), title: "Live Alive".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_aired_dates() {
+        let d = |y, m, day| Some(AiredDate { year: y, month: m, day });
+        assert_eq!(
+            parse_aired(r#"<span class="item-head">Aired:</span> <span class="name">Oct 5, 2026 to ?</span>"#),
+            d(2026, 10, Some(5))
+        );
+        assert_eq!(parse_aired("Aired: <b>Apr 2009</b>"), d(2009, 4, None));
+        assert_eq!(parse_aired("Aired: ?"), None);
+        assert_eq!(parse_aired("no date here"), None);
+    }
+
+    /// Live: `cargo test -- --ignored live_search`.
+    #[test]
+    #[ignore]
+    fn live_search() {
+        let hits = player_search(SearchArgs { query: "one piece".into(), ani_cli_path: None }).unwrap();
+        assert!(hits.iter().any(|h| h.title == "One Piece"), "{hits:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_miruro_parity() {
+        let script = std::fs::read_to_string(resolve_ani_cli(None).unwrap()).unwrap();
+        let func = |name: &str| {
+            let at = script.find(&format!("{name}() {{")).unwrap();
+            let end = script[at..].find("\n}\n").unwrap();
+            script[at..at + end + 3].to_string()
+        };
+        let p = provider_from_script(&script).unwrap();
+        assert_eq!(p.kind, ProviderKind::Miruro);
+        let lib = format!(
+            "die() {{ printf '%s\\n' \"$*\" >&2; exit 1; }}\ncurl_exe=curl\nagent='{}'\nmiruro_base='{}'\n{}\n{}\n",
+            p.agent,
+            p.base,
+            func("miruro_curl"),
+            func("miruro_search")
+        );
+        for q in ["frieren", "one piece", "attack on titan", "steins;gate", "re:zero", "kaguya-sama love is war", "oshi no ko", "gintama", "jojo's bizarre adventure", "86"] {
+            let plus = q.replace(' ', "+");
+            let out = Command::new("sh").arg("-c").arg(format!("{lib}miruro_search \"$1\"")).arg("sh").arg(&plus).output().unwrap();
+            let theirs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| l.split('\t').map(str::to_string).collect::<Vec<_>>().join("\t"))
+                .collect();
+            let ours: Vec<String> = player_search(SearchArgs { query: q.into(), ani_cli_path: None })
+                .unwrap()
+                .iter()
+                .map(|h| format!("{}:{}:{}\t{}", h.anilist_id.unwrap(), h.id, h.mal_id.map(|m| m.to_string()).unwrap_or_default(), h.title))
+                .collect();
+            assert!(!theirs.is_empty(), "{q}: ani-cli found nothing");
+            assert_eq!(ours, theirs, "{q}");
+            let first = player_search(SearchArgs { query: q.into(), ani_cli_path: None }).unwrap().remove(0);
+            let info = player_listing(SeasonsArgs { id: first.id.clone(), ani_cli_path: None }).unwrap();
+            let eps = Command::new("sh")
+                .arg("-c")
+                .arg(format!("{lib}{}\nmiruro_episodes \"$1\"", func("miruro_episodes")))
+                .arg("sh")
+                .arg(format!("{}:{}:", first.anilist_id.unwrap(), first.id))
+                .output()
+                .unwrap();
+            let theirs: Vec<String> = String::from_utf8_lossy(&eps.stdout).lines().map(str::to_string).collect();
+            let ours: Vec<String> = info.episodes.iter().map(|e| e.number.clone()).collect();
+            assert_eq!(ours, theirs, "{q} episodes");
+            eprintln!("{q}: {} hits, ep list {} ({:?}), aired {:?}, seasons {}", String::from_utf8_lossy(&out.stdout).lines().count(), ours.len(), info.episodes.first(), info.aired, info.seasons.len());
+        }
+    }
+
+    #[test]
+    fn classify_blocked_stream_host() {
+        let log = "\x1b[2K\x1b[1;31mConnection error: could not fetch https://hls.example.top/p/x/master.m3u8 (curl exit 60)\x1b[0m\n\x1b[2K\x1b[1;31mNo sources found for sub!\x1b[0m";
+        let msg = classify_ani_cli_failure(log, 1);
+        assert!(msg.contains("hls.example.top"), "{msg}");
+        assert!(msg.contains("DNS filter"), "{msg}");
+        let msg = classify_ani_cli_failure("Connection error: could not fetch https://a.b/ (curl exit 28)", 1);
+        assert!(msg.contains("network error"), "{msg}");
     }
 
     #[test]
@@ -834,15 +1893,46 @@ https://example.com/a.m3u8
 Subtitles:
 https://example.com/a.vtt
 "#;
-        let (url, sub, q) = parse_debug_output(sample).unwrap();
-        assert_eq!(url, "https://example.com/a.m3u8");
-        assert_eq!(sub.as_deref(), Some("https://example.com/a.vtt"));
-        assert_eq!(q.as_deref(), Some("720"));
+        let d = parse_debug_output(sample).unwrap();
+        assert_eq!(d.url, "https://example.com/a.m3u8");
+        assert_eq!(d.subtitle_url.as_deref(), Some("https://example.com/a.vtt"));
+        assert_eq!(d.quality_label.as_deref(), Some("720"));
+        assert!(d.audio_url.is_none());
+    }
+
+    #[test]
+    fn parse_debug_output_5_2() {
+        let sample = r#"
+All links:
+1080p vault-7 >https://v7.example/m/a.m3u8|https://ultracloud.cc/|https://ultracloud.cc|1|https://v7.example/m/aud.m3u8|https://v7.example/a/sub.jpeg
+480p icarus-3-1 >https://ic.example/m/b.m3u8|https://ultracloud.cc/|https://ultracloud.cc|1|https://ic.example/m/aud.m3u8|https://ic.example/a/sub.jpeg
+360p Vid >https://hls.example/c.m3u8|https://k.example/|https://k.example|1||
+Selected link:
+https://ic.example/m/b.m3u8
+Audio:
+https://ic.example/m/aud.m3u8
+Subtitles:
+https://ic.example/a/sub.jpeg
+"#;
+        let d = parse_debug_output(sample).unwrap();
+        assert_eq!(d.url, "https://ic.example/m/b.m3u8");
+        assert_eq!(d.audio_url.as_deref(), Some("https://ic.example/m/aud.m3u8"));
+        assert_eq!(d.subtitle_url.as_deref(), Some("https://ic.example/a/sub.jpeg"));
+        assert_eq!(d.quality_label.as_deref(), Some("480p icarus-3-1"));
+    }
+
+    #[test]
+    fn parse_captured_mpv_argv_5_2() {
+        let sample = "--referrer=https://ultracloud.cc/\n--http-header-fields=Origin: https://ultracloud.cc\n--audio-file=https://cdn.example/aud.m3u8\n--sub-file=https://cdn.example/a/s.jpeg\n--force-media-title=Frieren Episode 1\nhttps://cdn.example/vid.m3u8\n";
+        let c = parse_captured_mpv_args(sample);
+        assert_eq!(c.url.as_deref(), Some("https://cdn.example/vid.m3u8"));
+        assert_eq!(c.audio_url.as_deref(), Some("https://cdn.example/aud.m3u8"));
+        assert_eq!(c.referrer.as_deref(), Some("https://ultracloud.cc/"));
     }
 
     #[test]
     fn probe_ready_matches_required_bins() {
-        let p = probe();
+        let p = probe(None);
         assert_eq!(p.ready, p.ani_cli.found && p.mpv.found && p.fzf.found);
         let json = serde_json::to_value(&p).expect("serialize");
         assert!(json.get("aniCli").is_some());

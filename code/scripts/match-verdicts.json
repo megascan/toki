@@ -1,0 +1,224 @@
+{
+  "_about": "Checks the date oracle in match-batch.ts can't settle, verified by hand against hianime.at. Key: <AniList id>:<episode>. Re-check when the provider changes.",
+  "162314:1": {
+    "verdict": "ok",
+    "note": "AoT Final Chapters Special 2: hianime's 'The Final Season Part 3' (Kanketsu-hen) holds both specials; ep 2 is Special 2. Its listing date is Special 1's.",
+    "picked": "Attack on Titan: The Final Season Part 3"
+  },
+  "131083:1": {
+    "verdict": "ok",
+    "note": "Mieruko-chan: the only TV listing, 12 eps like AniList; hianime's 'Aired' is a Jan 1 placeholder.",
+    "picked": "Mieruko-chan"
+  },
+  "131083:12": {
+    "verdict": "ok",
+    "note": "Mieruko-chan: see ep 1.",
+    "picked": "Mieruko-chan"
+  },
+  "9656:1": {
+    "verdict": "ok",
+    "note": "Kimi ni Todoke S2: AniList counts 13 = the 'Kataomoi' recap special (aired a week before) + 12; hianime lists the special apart. Best available reading.",
+    "picked": "Kimi ni Todoke - From Me To You Season 2 – A Crush"
+  },
+  "9656:13": {
+    "verdict": "ok",
+    "note": "Kimi ni Todoke S2: AniList ep 13 = hianime's ep 12 (see ep 1).",
+    "picked": "Kimi ni Todoke: From Me To You 2"
+  },
+  "4382:1": {
+    "verdict": "ok",
+    "note": "Haruhi (2009), placed by episode title: AniList ep 1 'The Melancholy of Haruhi Suzumiya I' is hianime's 2006 listing ep 2 'The Melancholy of Haruhi Suzumiya Part One' (its ep 1 is 'Mikuru Asahina Episode 00').",
+    "picked": "The Melancholy of Haruhi Suzumiya"
+  },
+  "4382:28": {
+    "verdict": "ok",
+    "note": "Haruhi (2009), placed by episode title: AniList ep 28 'Someday in the Rain' is hianime's 2006 listing ep 9 'Someday in the Rain'.",
+    "picked": "The Melancholy of Haruhi Suzumiya"
+  },
+  "130050:1": {
+    "verdict": "ok",
+    "note": "Summer Ghost (movie): the only listing; hianime's 'Aired' is a Jan 1 placeholder.",
+    "picked": "Summer Ghost"
+  },
+  "21746:6": {
+    "verdict": "ok",
+    "note": "FLCL Progressive: same listing as ep 1; hianime dates it by the Toonami broadcast (Sep 2018), AniList by the Japanese premiere (Jun 2018).",
+    "picked": "FLCL Progressive"
+  },
+  "119056:1": {
+    "verdict": "ok",
+    "note": "She Professed Herself Pupil of the Wise Man: the only listing; hianime's date has the wrong year (2021-1-12 for 2022-1-12).",
+    "picked": "She professed herself the pupil of the wise man."
+  },
+  "119056:12": {
+    "verdict": "ok",
+    "note": "She Professed Herself Pupil of the Wise Man: see ep 1.",
+    "picked": "She professed herself the pupil of the wise man."
+  },
+  "104243:1": {
+    "verdict": "ok",
+    "note": "Angels of Death (ONA) is episodes 13-16 (AniList: 'Episodes 13-16 originally streamed on Amazon Prime'); hianime's 'Angels of Death' listing holds all 16, so ep 1 → its ep 13.",
+    "picked": "Angels of Death"
+  },
+  "104243:4": {
+    "verdict": "ok",
+    "note": "Angels of Death (ONA): ep 4 → the listing's ep 16 (see ep 1).",
+    "picked": "Angels of Death"
+  },
+  "101:13": {
+    "verdict": "absent",
+    "note": "Air (2005): AniList counts 13 episodes; hianime's 'Air' listing has 12, and no other listing holds the 13th — not found is the right answer."
+  },
+  "170206:1": {
+    "verdict": "absent",
+    "note": "Scott Pilgrim Takes Off (Netflix): hianime returns nothing for 'Scott Pilgrim' — not on the provider."
+  },
+  "170206:8": {
+    "verdict": "absent",
+    "note": "Scott Pilgrim Takes Off: see ep 1."
+  },
+  "21348:1": {
+    "verdict": "ok",
+    "note": "'Haikyuu!!: vs. \"Akaten\"' is the same OVA; AniList dates its Jump Festa screening, hianime the bundled release.",
+    "picked": "Haikyuu!!: vs. \"Akaten\""
+  },
+  "179999:1": {
+    "verdict": "ok",
+    "note": "Same special; AniList dates its theatrical run with the Kaiju No. 8 movie (2025-3-28), hianime its broadcast (2025-7-4).",
+    "picked": "Hoshina's Day Off"
+  },
+  "10389:1": {
+    "verdict": "ok",
+    "note": "Same film; AniList dates the festival premiere (2011-9), hianime the Japanese release (2012-4).",
+    "picked": "A Letter to Momo"
+  },
+  "731:1": {
+    "verdict": "ok",
+    "note": "Same film ('Interstella5555'); premiere vs release date.",
+    "picked": "Interstella5555: The 5tory of The 5ecret 5tar 5ystem"
+  },
+  "125869:1": {
+    "verdict": "ok",
+    "note": "The only listing; hianime's date has the wrong year (2021-1-14 for 2023-1-14).",
+    "picked": "The Fire Hunter"
+  },
+  "125869:10": {
+    "verdict": "ok",
+    "note": "The Fire Hunter: see ep 1.",
+    "picked": "The Fire Hunter"
+  },
+  "121467:1": {
+    "verdict": "ok",
+    "note": "'Mo Dao Zu Shi 3rd Season' is the final season; hianime's date is a Jan 1 placeholder.",
+    "picked": "Mo Dao Zu Shi 3rd Season"
+  },
+  "121467:12": {
+    "verdict": "ok",
+    "note": "See ep 1.",
+    "picked": "Mo Dao Zu Shi 3rd Season"
+  },
+  "109928:1": {
+    "verdict": "ok",
+    "note": "'Inu-Ou' is the film; hianime's date is a Jan 1 placeholder.",
+    "picked": "Inu-Ou"
+  },
+  "1004:1": {
+    "verdict": "ok",
+    "note": "The only listing; hianime's date is a 1970-1-1 placeholder.",
+    "picked": "She and Her Cat: Their Standing Points"
+  },
+  "127149:1": {
+    "verdict": "ok",
+    "note": "hianime has the first 2 of AniList's 4 OVA episodes (the 1st Season, Dec 2020); ep 1 is the same.",
+    "picked": "Fate/Grand Carnival"
+  },
+  "127149:4": {
+    "verdict": "absent",
+    "note": "hianime has only the 1st Season (2 episodes); AniList's ep 4 is in the 2nd Season, not on the provider."
+  },
+  "132096:1": {
+    "verdict": "ok",
+    "note": "hianime's 'Short Animation Series' compiles the Mini Dra shorts (8 episodes for AniList's 16); its ep 1 opens with short 1.",
+    "picked": "Miss Kobayashi's Dragon Maid S Short Animation Series"
+  },
+  "132096:16": {
+    "verdict": "absent",
+    "note": "hianime compiles the 16 shorts into 8 episodes; there is no 16th episode to play."
+  },
+  "174654:24": {
+    "verdict": "absent",
+    "note": "AniList counts 24 (the split streaming release); hianime's listing is the 13-episode broadcast — no 24th episode."
+  },
+  "102352:56": {
+    "verdict": "absent",
+    "note": "hianime's listing has 20 of AniList's 56 episodes."
+  },
+  "966:1356": {
+    "verdict": "absent",
+    "note": "hianime's listing has 78 of AniList's 1,356 episodes."
+  },
+  "158871:153": {
+    "verdict": "absent",
+    "note": "hianime is one upload behind (152 of 153) at test time."
+  },
+  "98656:1": {
+    "verdict": "absent",
+    "note": "Never released; not on hianime."
+  },
+  "1639:1": {
+    "verdict": "absent",
+    "note": "Adult title; hianime doesn't carry it."
+  },
+  "97637:1": {
+    "verdict": "absent",
+    "note": "hianime has New Game! and New Game!! but not this OVA."
+  },
+  "21376:1": {
+    "verdict": "absent",
+    "note": "hianime's 'Sound! Euphonium Specials' holds the 7 BD shorts, not this OVA."
+  },
+  "10937:1": {
+    "verdict": "absent",
+    "note": "hianime has only the TV re-edit 'The Origin - Advent of the Red Comet' (another AniList entry), not the OVA."
+  },
+  "10937:6": {
+    "verdict": "absent",
+    "note": "See ep 1."
+  },
+  "710:1": {
+    "verdict": "absent",
+    "note": "Rec (2006) isn't on hianime."
+  },
+  "710:9": {
+    "verdict": "absent",
+    "note": "See ep 1."
+  },
+  "8876:1": {
+    "verdict": "absent",
+    "note": "Adult title; hianime doesn't carry it."
+  },
+  "8876:2": {
+    "verdict": "absent",
+    "note": "See ep 1."
+  },
+  "20497:1": {
+    "verdict": "absent",
+    "note": "hianime has the TV seasons, movie and 'Nonstop OVA', not this 2014 OVA."
+  },
+  "4884:1": {
+    "verdict": "absent",
+    "note": "Tales of the Abyss isn't on hianime (other Tales titles are)."
+  },
+  "4884:26": {
+    "verdict": "absent",
+    "note": "See ep 1."
+  },
+  "10851:1": {
+    "verdict": "absent",
+    "note": "Adult title; hianime doesn't carry it."
+  },
+  "10851:6": {
+    "verdict": "absent",
+    "note": "See ep 1."
+  }
+}

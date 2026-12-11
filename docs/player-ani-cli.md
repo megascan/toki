@@ -17,6 +17,12 @@ Update when flags, env vars, or the invoke strategy change. Re-verify against [p
 
 **Architecture (updated 2026-09-15):** ani-cli **resolves** streams. **Default play is in-app:** a loopback HLS proxy injects the CDN `Referer` (WebView cannot set it), then **hls.js** plays in the media stage. **Open in mpv** remains the external IPC fallback. Scrapers stay outside the binary. Never persist stream URLs.
 
+**In-app player (2026-10-12):** `EmbeddedPlayer` draws its own controls over a bare `<video>` (keyboard shortcuts, speed, subs, fullscreen, up-next → progress writeback). OP/ED/recap skip comes straight from the AniSkip API by AniList `idMal`, not via ani-skip; it picks the submission whose `episodeLength` is within 20s of the real duration. On Linux, WebKitGTK needs `gst-libav` + `gst-plugins-good` + `gst-plugins-bad` for H.264/AAC; without them the player says so instead of retrying. At launch `CodecSetupModal` checks the WebView (`MediaSource.isTypeSupported`); if it can't decode, the modal shows the distro install command and polls `codec_probe` (`gst-inspect-1.0`, live) until every component is present, then offers `app_restart`, because WebKit only reads the GStreamer registry when it starts.
+
+**Phones and tablets (server mode):** with a coarse pointer the player switches to touch controls. A tap shows or hides them; double-tapping a side third seeks ±10s (more taps add up). Center play/pause and ±10s replace the bar's buttons, the ±10s step aside while skip or up-next shows, the seek bar is 32px and `touch-none`, and there's no volume slider. The settings menu becomes a bottom sheet. Players narrower than 520px get a one-row up-next. Fullscreen locks Android to landscape and drops the overlay on `fullscreenchange` (back gesture). iOS/iPadOS use native HLS instead of hls.js, and iPhone fullscreen is the native player. Media Session drives lock-screen and notification controls (MPRIS on Linux); Picture-in-Picture appears in browsers only. Verified in Chromium's Android emulation (390×844 and landscape); not yet tried on a real phone or in iOS Safari.
+
+Install commands (`codecs.rs`) list only the packages for **missing** components, and exist only for distros where each plugin → package mapping was checked against the official file lists (archlinux.org, packages.debian.org; Debian derivatives match ID_LIKE). On Arch, `h264parse` ships in `gst-plugins-bad-libs`, not `gst-plugins-bad`. Fedora and openSUSE get their codec guide instead of a command: H.264/AAC there depend on extra repos (Cisco OpenH264, RPM Fusion, Packman) that vary by release. Any other distro gets a description plus the GStreamer element names. Re-check the mapping when adding a distro; never add one from memory.
+
 Toki does **not** vendor scrapers in v1. Prefer a **system** `ani-cli` on `PATH` (or a user-configured absolute path). That keeps GPL scrapers outside a permissive Toki core.
 
 ## Constraints (facts)
@@ -43,7 +49,7 @@ Toki does **not** vendor scrapers in v1. Prefer a **system** `ani-cli` on `PATH`
 - ani-cli Syncplay (`-s`)
 - Toki Watch together (P2P) — **low priority**; product spec in `features.md`, not on the Player critical path
 - Chromecast / `catt`
-- Dub toggle as a polished path (flag exists; UI can wait)
+- ~~Dub toggle~~ — shipped: global default (Settings → Watching preferences) + per-show Sub/Dub override; resolve passes `--dub`, and if no dub listing resolves Toki retries sub and says so
 - Re-implementing scrapers inside Toki
 
 ## Data Toki must store (local)
@@ -54,6 +60,7 @@ Toki does **not** vendor scrapers in v1. Prefer a **system** `ani-cli` on `PATH`
 | `ani_cli_query` | Search string that worked (usually romanized title) |
 | `ani_cli_select_nth` | Optional `-S` index when search is ambiguous |
 | `preferred_quality` | Per-title or global: `best` / `worst` / `360` / `480` / `720` / `1080` |
+| `dub` | Per-title audio override (unset = global preference); passed as `--dub` |
 | `skip_intro` | bool |
 | `last_played_episode` | Local convenience (AniList progress remains SoT when linked) |
 | `ani_cli_path` | Optional override; else `PATH` |
@@ -74,11 +81,12 @@ ani-cli \
   --skip \                    # if skip_intro
   --no-detach \
   --exit-after-play \
-  -- "$QUERY"
+  "$QUERY"
 ```
 
 Notes:
 
+- **No `--` before the query.** ani-cli (verified 5.1.0) has no end-of-options handling: `--` is appended to the search text (`--+Frieren`), the site falls back to its popular list, and `-S 1` silently plays the wrong show (Attack on Titan). `player.rs` passes the query bare.
 - Omit `-S` when the mapping has no nth (only if the query is unique enough that ani-cli won’t open a menu — if it still menus, the mapping is incomplete; force a confirm UI).
 - `--no-detach` + `--exit-after-play` (mpv) keep the process in the foreground so Toki can wait on exit code.
 - Set env as backup/defaults, flags win:
@@ -91,7 +99,7 @@ Notes:
 | `ANI_CLI_PLAYER_FLAGS` | Extra mpv flags (IPC socket path later) |
 | `ANI_CLI_NO_DETACH=1` | Same family as `--no-detach` |
 | `ANI_CLI_EXIT_AFTER_PLAY=1` | Same family as `--exit-after-play` |
-| `ANI_CLI_MODE=sub` | Explicit sub (dub later) |
+| `ANI_CLI_MODE=sub` | Not set by Toki — audio is chosen per resolve via the `--dub` flag |
 
 ### Probe (onboarding / Settings)
 
@@ -109,7 +117,7 @@ On Windows, document Git Bash / scoop / PATH expectations. Prefer resolving `ani
 ### Debug / resolve-only (spike & “watchable” checks)
 
 ```bash
-ANI_CLI_PLAYER=debug ani-cli -q "$QUALITY" -e "$EPISODE" -S "$N" -- "$QUERY"
+ANI_CLI_PLAYER=debug ani-cli -q "$QUALITY" -e "$EPISODE" -S "$N" "$QUERY"
 ```
 
 Use to verify a stream URL exists without opening a window. Do not log full URLs to disk in production builds.
@@ -132,6 +140,18 @@ Practical options, pick one in implementation order:
 3. **Remember last good pair** — after one successful play, never re-ask until failure.
 
 v1 should ship (1) + (3). Do not pretend AniList → ani-cli is automatic and perfect.
+
+**Shipped: ranked search.** `player_search` (`player.rs`) runs the installed ani-cli's own provider search and returns every listing with its `-S` number. The provider is read from the script: `miruro_search()` (ani-cli 5.2+, base from `miruro_base=`) or `hianime_search()` (5.1, base from `base_api=`); `agent=` is read either way. `resolveRanked` (`lib/player/matching.ts`) searches each AniList title variant once, scores every listing with `matchScore` (plus a small bonus for the provider's top 3), drops sure wrong-season listings, and runs ani-cli only for the best 3 at once (a second wave of 3 if none plays). If the script has neither function, or the search fails or finds nothing, it falls back to blind `-S 1..3` runs per query. Search results are cached for 10 minutes, so the dub → sub retry doesn't search again. `scripts/match-batch.ts` replays this flow against the live provider (`TOKI_PROVIDER=hianime` for the old one, `--blind` for the `-S 1..3` fallback).
+
+**Miruro (ani-cli 5.2).** `parse_miruro_search` ports `miruro_search`'s sed pipeline with string ops: last `items:[` on the line, cut at `],entityItems:`, split on `},{id:"`, greedy `external_ids`/`title`/`format` groups, English title if non-empty else romaji, MAL id only if `mal:["<one id>"]`, and rows without a single `anilist:["…"]` dropped (they take no `-S` number). The query goes out as ani-cli sends it: spaces → `+`, then URL-encoded (`q=a%2Bb`). `cargo test --lib live_miruro_parity -- --ignored` runs ani-cli's own `miruro_search`/`miruro_episodes` from the installed script on 10 queries and asserts the same rows in the same order, and the same episode list. Each hit carries `anilistId`, `malId`, `kind` (AniList format), `episodes` (`episode_counts.sub`, else `episode_count`) and `year` (`season_year`). `player_listing` reads `/watch/<id>/x?ep=1`: episode numbers by ani-cli's own grep (`[,{;]number:` / `.number=`, numeric sort, unique), titles from the `episodesData` deferred block, `aired` from `media.startDate`, and the season strip from `seasonsData` (label `Season N[ Part P]`; entries without a season number get an empty label).
+
+**AniList id match.** `MatchTarget.anilistId` (MediaPage passes `media.id`) is compared with each listing's `anilistId`. A match is `exact` and gets `ID_MATCH_BONUS` (1000), so it outranks any title, and `resolveRanked` takes a shortcut: no keyword, season-strip or air-date lookups and no episode remapping. It runs that listing (and a pinned match whose AniList id agrees, or that has none) and reports a miss if it doesn't play, instead of falling back to a title-similar sibling. The shortcut is skipped only when the listing's episode list lacks the requested episode; then the full title/date/mapping flow runs. With no id match (the entry isn't in any result set), title scoring runs as before. A pinned `(query, -S)` saved under hianime points at a different listing order on miruro. When an id match exists, a pin that resolves to another AniList entry is ignored.
+
+**Degraded on miruro:** no Japanese name with a year (the romaji is used as `jname`, which `exactName` still compares), no per-listing slug (`slugTitle` only reads hianime-style `name-123` ids), and air dates are AniList's own, so `dateFit` confirms rather than tests. Episode-0 and split-cour mappings rarely apply, because miruro lists AniList entries one-to-one.
+
+**Batch (2026-11-29, top 300 by popularity, ep 1 + last, 576 checks):** hianime ranked 564 ok + 11 date-fuzzy, 1 absent (date oracle). Miruro blind `-S 1..3` (what shipped once 5.2 broke the hianime search): 570 ok, 4 wrong, 2 none, 7.85 ani-cli runs per check. Miruro ranked: 574 ok (all through the id shortcut; the oracle is `anilistId === media.id`), 1 run per check. The other two: Saiki K. ep 120 isn't in the listing's episode list (AniList counts 120 shorts, miruro numbers them differently), and Mushoku Tensei S2 ep 13 was mapped to the separate "Part 2" entry's ep 1.
+
+**ani-cli 5.2 (2026-11-29):** the miruro provider hands mpv `--referrer`, `--http-header-fields=Origin: …`, `--audio-file=<audio m3u8>` and an ASS `--sub-file` (URL ends `.jpeg`; segments are MPEG-TS behind `.jpg` URLs). Toki captures `--audio-file` as `audioUrl`. In-app, the proxy serves a synthesized master at `/<token>/m/<video>/<audio>` (one `EXT-X-MEDIA TYPE=AUDIO` group) so hls.js plays both; it sniffs TS bodies as `video/mp2t` and converts ASS to WebVTT, dropping typesetting events (`\pos`, `\move`, `\clip`, `\org`, `\pN` drawings), so signs and OP/ED lyrics are lost in-app. External mpv gets `--audio-file` plus an `Origin` header derived from the referrer. Debug output lines are now `label >url|referer|origin|hls|audio|sub` with an `Audio:` section. Live check: `cargo test --lib split_audio_live -- --ignored`.
 
 ## Playback lifecycle
 

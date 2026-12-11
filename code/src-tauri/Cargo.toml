@@ -1,8 +1,8 @@
 [package]
-name = "code"
+name = "toki"
 version = "0.1.0"
 description = "Toki — anime tracker with system ani-cli player"
-authors = ["you"]
+license = "MIT"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -11,7 +11,7 @@ edition = "2021"
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "code_lib"
+name = "toki_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -26,8 +26,20 @@ tauri-plugin-deep-link = "2"
 tauri-plugin-store = "2"
 tiny_http = "0.12"
 url = "2"
+percent-encoding = "2"
 ureq = { version = "2.12", features = ["tls"] }
 base64 = "0.22"
+getrandom = "0.3"
+# AniList token lives in the OS credential store (Secret Service / Keychain / Credential Manager).
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+# On-device taste model (embedder.rs). ONNX Runtime is downloaded at setup and
+# loaded at runtime, so nothing heavy is bundled; flate2/tar/zip unpack it.
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-27"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+sha2 = "0.11.0"
+flate2 = "1.1.10"
+tar = "0.4.46"
+zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }

@@ -201,12 +201,9 @@ Do not permanently darken normal card artwork unless necessary.
 
 Use a modern sans-serif.
 
-Recommended:
+**Toki uses Inter** (variable, with the optical-size axis so large titles get the tighter display cut automatically). It is bundled with the app via `@fontsource-variable/inter` — never loaded from a font CDN, so the app works offline and makes no third-party request on launch.
 
-* Inter
-* Geist
-* Manrope
-* Plus Jakarta Sans
+Chosen 2026-10-12 over Geist, Manrope, Plus Jakarta Sans, and an Inter + Bricolage Grotesque pairing, after comparing them on the real Home screen.
 
 Typography should prioritize:
 

@@ -19,7 +19,11 @@
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 10px;
-  --font-sans: "Manrope", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  /* Inter has no CJK; Japanese fonts first so native titles get Japanese glyph
+     shapes (not the Chinese/Korean variants Han unification would pick). */
+  --font-sans: "Inter Variable", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic UI", ui-sans-serif, system-ui,
+    sans-serif;
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @layer base {
@@ -94,6 +98,90 @@
     outline-offset: 2px;
   }
 
+  /* Artwork and cards aren't drag sources: dragging a poster (or the link
+     around it) shouldn't pick up a ghost image or URL. */
+  img,
+  a {
+    -webkit-user-drag: none;
+    user-drag: none;
+  }
+
+  /* ── Touch (mobile-native-ui: gestures-native-feel.md, site-to-mobile.md) ──
+     No grey tap flash; no double-tap-zoom delay on controls; a pressed state
+     inside the 100 ms feedback window (touch has no hover). */
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+  a,
+  button,
+  [role="button"],
+  [role="tab"],
+  [role="option"],
+  [role="menuitem"],
+  [role="menuitemradio"],
+  select,
+  summary {
+    touch-action: manipulation;
+  }
+  @media (hover: none) {
+    a:active,
+    button:not(:disabled):active,
+    [role="button"]:active,
+    [role="tab"]:active,
+    [role="option"]:active,
+    [role="menuitem"]:active,
+    [role="menuitemradio"]:active,
+    summary:active {
+      opacity: 0.72;
+      transition: opacity 0ms;
+    }
+  }
+  /* Invisible hit-slop on touch screens: the tappable area grows, the visual doesn't
+     (mobile-native-ui touch-targets.md: "visual size != hit size"). */
+  @media (pointer: coarse) {
+    .toki-hit {
+      position: relative;
+    }
+    .toki-hit::after {
+      content: "";
+      position: absolute;
+      inset: -6px -2px;
+    }
+    .toki-hit-lg::after {
+      inset: -12px -4px;
+    }
+  }
+  /* iOS Safari zooms into any field under 16px on focus. */
+  @media (pointer: coarse) {
+    input,
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+  }
+
+  /* Thin, quiet scrollbars — the native GTK ones read as "web page". */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-surface-active) transparent;
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 999px;
+    background-clip: padding-box;
+    background-color: var(--color-surface-active);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--color-border);
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,
@@ -105,7 +193,84 @@
   }
 }
 
+@keyframes toki-step-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 @layer components {
+  /* Onboarding step / reveal entrance (~200ms, "normal transition" in design.md §29). */
+  .toki-step-in {
+    animation: toki-step-in 200ms ease-out both;
+  }
+
+  /* Route change: the new page settles in rather than snapping. */
+  .toki-page-in {
+    animation: toki-step-in 240ms var(--ease-fluid) both;
+  }
+
+  /* Staggered section entrance; set `--i` on each section for its slot. */
+  .toki-rise {
+    animation: toki-step-in 320ms var(--ease-fluid) both;
+    animation-delay: calc(var(--i, 0) * 45ms);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .toki-step-in,
+    .toki-page-in,
+    .toki-rise {
+      animation-name: none;
+    }
+  }
+
+  /* Anime cards own press-and-hold (AnimeMenu): no iOS link/image callout, no
+     text selection starting under the finger on touch screens. */
+  [data-anime-id] {
+    -webkit-touch-callout: none;
+  }
+  @media (pointer: coarse) {
+    [data-anime-id] {
+      user-select: none;
+      -webkit-user-select: none;
+    }
+  }
+
+  /* App chrome (sidebar, toolbar) isn't a document: no text selection, no I-beam. */
+  .toki-chrome {
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
+  }
+
+  /* Horizontal shelf: snap per card, no visible scrollbar, soft fade at the clipped edges. */
+  /* Remote images fade in once decoded instead of painting top-down (see <Cover>). */
+  .toki-img {
+    opacity: 0;
+    transition: opacity 260ms ease-out;
+  }
+  .toki-img[data-loaded] {
+    opacity: 1;
+  }
+
+  .toki-shelf {
+    scroll-snap-type: x mandatory;
+    scroll-padding-inline: 0;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+  .toki-shelf::-webkit-scrollbar {
+    display: none;
+  }
+  .toki-shelf > * {
+    scroll-snap-align: start;
+  }
+
   .toki-field {
     @apply w-full rounded-md border border-border bg-bg px-3 py-1.5 text-sm text-text;
   }
@@ -120,6 +285,60 @@
 
   .toki-btn-primary {
     @apply rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-50;
+  }
+
+  /* Player subtitles: readable on bright frames without the boxy default. */
+  .toki-video::cue {
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-family: var(--font-sans);
+    font-size: 1.15em;
+    line-height: 1.35;
+  }
+
+  /* Keep subtitles clear of the control bar while it's showing. */
+  .toki-video::-webkit-media-text-track-container {
+    transition: transform 200ms var(--ease-fluid);
+  }
+  [data-chrome="on"] > .toki-video::-webkit-media-text-track-container {
+    transform: translateY(-72px);
+  }
+  /* Touch bars are taller (finger-sized seek bar). */
+  [data-chrome="on"][data-touch="on"] > .toki-video::-webkit-media-text-track-container {
+    transform: translateY(-88px);
+  }
+
+  /* Thin slider (player volume). Set `--fill` to the filled percentage. */
+  .toki-range {
+    height: 16px;
+    appearance: none;
+    background: transparent;
+    cursor: pointer;
+  }
+  .toki-range::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(to right, var(--color-text) var(--fill, 0%), rgb(255 255 255 / 0.25) var(--fill, 0%));
+  }
+  .toki-range::-webkit-slider-thumb {
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    appearance: none;
+    border-radius: 999px;
+    background: var(--color-text);
+  }
+  .toki-range::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(to right, var(--color-text) var(--fill, 0%), rgb(255 255 255 / 0.25) var(--fill, 0%));
+  }
+  .toki-range::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--color-text);
   }
 
   .toki-label {

@@ -1,9 +1,21 @@
+mod codecs;
+mod discord;
+mod dns;
+mod embedder;
+mod export;
+mod image_cache;
 mod player;
+mod secrets;
+mod server;
 mod stream_proxy;
 
-/// WebKitGTK on Wayland (esp. NVIDIA) can die at startup with:
+/// WebKitGTK on Wayland with NVIDIA dies at startup with:
 /// `Gdk-Message: Error 71 (Protocol error) dispatching to Wayland display.`
-/// Apply the least invasive env workarounds before the webview is created.
+/// Disabling NVIDIA explicit sync is enough to fix it and keeps GPU
+/// compositing. Don't also set `WEBKIT_DISABLE_DMABUF_RENDERER`: on WebKitGTK
+/// 2.52 that drops the hardware acceleration policy to "never", so every frame
+/// is painted on the CPU (janky scrolling, CSS animations skipped). If a setup
+/// still hits Error 71, launch with `WEBKIT_DISABLE_DMABUF_RENDERER=1` by hand.
 /// See https://v2.tauri.app/develop/debug/linux-graphics/
 #[cfg(target_os = "linux")]
 fn apply_linux_webview_graphics_workarounds() {
@@ -15,7 +27,6 @@ fn apply_linux_webview_graphics_workarounds() {
         return;
     }
 
-    // Prefer keeping acceleration: disable NVIDIA explicit sync first.
     if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
         // SAFETY: single-threaded startup, before any other threads / webview.
         unsafe {
@@ -23,20 +34,28 @@ fn apply_linux_webview_graphics_workarounds() {
         }
         eprintln!("toki: Wayland — set __NV_DISABLE_EXPLICIT_SYNC=1");
     }
-
-    // DMA-BUF renderer is the common Error 71 trigger with WebKitGTK.
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        unsafe {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-        eprintln!("toki: Wayland — set WEBKIT_DISABLE_DMABUF_RENDERER=1");
-    }
 }
 
 /// Point GStreamer at Toki's fallback autoaudiosink plugin when the system
 /// gst-plugins-good package is missing (WebKit aborts without autoaudiosink).
 #[cfg(target_os = "linux")]
 fn apply_gstreamer_embed_workarounds() {
+    // A restart (codecs::app_restart) inherits the env set below on the last
+    // launch. Undo it first, so freshly installed system plugins aren't
+    // shadowed by the fallback and its private registry.
+    if let Some(orig) = std::env::var_os("TOKI_GST_FALLBACK") {
+        unsafe {
+            if orig.is_empty() {
+                std::env::remove_var("GST_PLUGIN_PATH");
+            } else {
+                std::env::set_var("GST_PLUGIN_PATH", &orig);
+            }
+            for k in ["GST_REGISTRY_FORK", "GST_REGISTRY", "GST_REGISTRY_1_0", "TOKI_GST_FALLBACK"] {
+                std::env::remove_var(k);
+            }
+        }
+    }
+
     // Real system check: ignore any GST_PLUGIN_PATH (may already point at Toki).
     let has_real = {
         let out = std::process::Command::new("gst-inspect-1.0")
@@ -99,7 +118,8 @@ fn apply_gstreamer_embed_workarounds() {
     };
 
     let dir_str = plugin_dir.to_string_lossy().into_owned();
-    let merged = match std::env::var_os("GST_PLUGIN_PATH") {
+    let original = std::env::var_os("GST_PLUGIN_PATH");
+    let merged = match original.clone() {
         Some(existing) => {
             let mut v = dir_str.clone();
             v.push(':');
@@ -121,6 +141,8 @@ fn apply_gstreamer_embed_workarounds() {
         std::env::set_var("GST_REGISTRY_FORK", "no");
         std::env::set_var("GST_REGISTRY", &reg);
         std::env::set_var("GST_REGISTRY_1_0", &reg);
+        // Marks the vars above as ours (value = the user's own GST_PLUGIN_PATH).
+        std::env::set_var("TOKI_GST_FALLBACK", original.unwrap_or_default());
     }
     eprintln!("toki: GStreamer fallback autoaudiosink from {dir_str}");
 }
@@ -147,6 +169,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_deep_link::init())
+        .register_asynchronous_uri_scheme_protocol(image_cache::SCHEME, image_cache::handle)
         .setup(|app| {
             // Bundled installs register schemes from tauri.conf.json.
             // Dev / unpackaged builds need an explicit runtime register on Linux/Windows.
@@ -159,16 +182,39 @@ pub fn run() {
                     println!("toki: registered deep link scheme toki://");
                 }
             }
+            server::init(app.handle());
+            image_cache::init(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             player::player_probe,
             player::player_resolve,
+            player::player_search,
+            player::player_listing,
             player::player_play,
             player::player_play_embedded,
             player::player_stop,
             player::player_ipc,
             player::player_session_active,
+            secrets::secret_get,
+            secrets::secret_set,
+            secrets::secret_delete,
+            discord::discord_post,
+            codecs::codec_probe,
+            codecs::app_restart,
+            embedder::embedder_status,
+            embedder::embedder_install,
+            embedder::embedder_cancel,
+            embedder::embedder_remove,
+            embedder::embedder_embed,
+            server::server_status,
+            server::server_configure,
+            server::server_pair,
+            server::server_unpair,
+            server::server_set_profiles,
+            image_cache::image_cache_stats,
+            image_cache::image_cache_clear,
+            export::export_save,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
