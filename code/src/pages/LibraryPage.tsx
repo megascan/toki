@@ -1,4 +1,14 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
@@ -157,9 +167,10 @@ export function LibraryPage() {
   const { all, byStatus, isLoading, data, isFetching, refetch, fromCache, cachedAt, dataUpdatedAt, isError, error } =
     useAllEntries();
   const [filter, setFilter] = useState("");
+  const deferredFilter = useDeferredValue(filter);
   const [sort, setSort] = useStored<SortKey>("toki:library:sort", "updated", SORTS.map((s) => s.key));
   const [view, setView] = useStored<View>("toki:library:view", "grid", ["grid", "list"]);
-  const q = filter.trim().toLowerCase();
+  const q = deferredFilter.trim().toLowerCase();
 
   const counts = new Map<MediaListStatus, number>(LIBRARY_STATUSES.map((s) => [s, byStatus.get(s)?.length ?? 0]));
   const stats = useMemo(() => listStats(all), [all]);
@@ -184,7 +195,10 @@ export function LibraryPage() {
     [sections, status],
   );
 
-  const setStatus = (next?: MediaListStatus) => void navigate({ search: next ? { status: next } : {} });
+  const setStatus = useCallback(
+    (next?: MediaListStatus) => void navigate({ search: next ? { status: next } : {} }),
+    [navigate],
+  );
   const loading = isLoading && !data;
 
   return (
@@ -225,7 +239,7 @@ export function LibraryPage() {
         {loading ? (
           <PosterSkeletonGrid count={18} />
         ) : shown === 0 ? (
-          <EmptyLibrary query={filter.trim()} status={status} libraryEmpty={!all.length} onClear={() => setFilter("")} />
+          <EmptyLibrary query={deferredFilter.trim()} status={status} libraryEmpty={!all.length} onClear={() => setFilter("")} />
         ) : view === "list" ? (
           <div className="space-y-8">
             {sections.map((sec, i) => (
@@ -476,26 +490,87 @@ function StatusTab({
   );
 }
 
+// ─── Progressive batching ───────────────────────────────────────────────────
+
+const POSTER_BATCH = 48;
+const LIST_BATCH = 50;
+
+function findScrollRoot(el: Element): Element | null {
+  let cur = el.parentElement;
+  while (cur) {
+    const { overflowY } = getComputedStyle(cur);
+    if (overflowY === "auto" || overflowY === "scroll") return cur;
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+/**
+ * Incrementally reveals entries in fixed-size batches as a bottom sentinel
+ * nears the scroll container (or viewport). Resets synchronously to the initial
+ * batch whenever `entries` changes so tab switches, sorts, and filters stay O(1).
+ */
+function useProgressiveBatch<T>(entries: readonly T[], batchSize: number) {
+  const [batch, setBatch] = useState(() => ({ entries, count: batchSize }));
+  const visibleCount = batch.entries === entries ? batch.count : batchSize;
+  if (batch.entries !== entries) {
+    setBatch({ entries, count: batchSize });
+  }
+
+  const hasMore = visibleCount < entries.length;
+  const sentinelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!hasMore) return;
+    const el = sentinelRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setBatch({ entries, count: entries.length });
+      return;
+    }
+    const io = new IntersectionObserver(
+      (es) => {
+        if (es.some((e) => e.isIntersecting)) {
+          setBatch((prev) => ({
+            entries,
+            count: Math.min(entries.length, (prev.entries === entries ? prev.count : batchSize) + batchSize),
+          }));
+        }
+      },
+      { root: findScrollRoot(el), rootMargin: "600px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasMore, entries, batchSize, visibleCount]);
+
+  const visibleEntries = useMemo(() => entries.slice(0, visibleCount), [entries, visibleCount]);
+  return { visibleEntries, hasMore, sentinelRef };
+}
+
 // ─── Grid ───────────────────────────────────────────────────────────────────
 
-function PosterGrid({
+const PosterGrid = memo(function PosterGrid({
   entries,
   hideStatus,
 }: {
   entries: MediaListEntry[];
   hideStatus?: boolean;
 }) {
+  const { visibleEntries, hasMore, sentinelRef } = useProgressiveBatch(entries, POSTER_BATCH);
   return (
-    <div className="grid grid-cols-[repeat(auto-fill,minmax(148px,1fr))] gap-x-4 gap-y-7">
-      {entries.map((e) => (
-        <PosterCard key={e.id} entry={e} hideStatus={hideStatus} quickMark />
-      ))}
-    </div>
+    <>
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(148px,1fr))] gap-x-4 gap-y-7">
+        {visibleEntries.map((e) => (
+          <PosterCard key={e.id} entry={e} hideStatus={hideStatus} quickMark />
+        ))}
+      </div>
+      {hasMore ? <div ref={sentinelRef} aria-hidden className="h-px" /> : null}
+    </>
   );
-}
+});
 
 /** "All": one shelf per status, each linking to its full tab. */
-function Overview({
+const Overview = memo(function Overview({
   sections,
   onSeeAll,
 }: {
@@ -530,7 +605,7 @@ function Overview({
       ))}
     </div>
   );
-}
+});
 
 // ─── List (§36: dense, scannable) ───────────────────────────────────────────
 
@@ -543,7 +618,7 @@ const COLUMNS: { label: string; sort?: SortKey; className: string }[] = [
   { label: "Updated", sort: "updated", className: "hidden w-[84px] shrink-0 text-right @3xl:block" },
 ];
 
-function ListView({
+const ListView = memo(function ListView({
   entries,
   hideStatus,
   sort,
@@ -554,37 +629,41 @@ function ListView({
   sort: SortKey;
   onSort: (s: SortKey) => void;
 }) {
+  const { visibleEntries, hasMore, sentinelRef } = useProgressiveBatch(entries, LIST_BATCH);
   return (
-    <div className="overflow-hidden rounded-lg border border-border bg-surface" role="table">
-      <div className="flex items-center gap-4 border-b border-border px-3 py-2" role="row">
-        {COLUMNS.map((c) => (
-          <div key={c.label} className={c.className} role="columnheader" aria-sort={c.sort === sort ? "descending" : undefined}>
-            {c.sort ? (
-              <button
-                type="button"
-                onClick={() => onSort(c.sort!)}
-                className={cn(
-                  "inline-flex items-center gap-0.5 text-[11px] font-semibold uppercase tracking-wide transition-colors",
-                  c.sort === sort ? "text-text" : "text-text-muted hover:text-text-secondary",
-                )}
-              >
-                {c.label}
-                {c.sort === sort ? <ChevronUp className="size-3 rotate-180" aria-hidden /> : null}
-              </button>
-            ) : (
-              <span className="toki-section-title">{c.label}</span>
-            )}
-          </div>
-        ))}
+    <>
+      <div className="overflow-hidden rounded-lg border border-border bg-surface" role="table">
+        <div className="flex items-center gap-4 border-b border-border px-3 py-2" role="row">
+          {COLUMNS.map((c) => (
+            <div key={c.label} className={c.className} role="columnheader" aria-sort={c.sort === sort ? "descending" : undefined}>
+              {c.sort ? (
+                <button
+                  type="button"
+                  onClick={() => onSort(c.sort!)}
+                  className={cn(
+                    "inline-flex items-center gap-0.5 text-[11px] font-semibold uppercase tracking-wide transition-colors",
+                    c.sort === sort ? "text-text" : "text-text-muted hover:text-text-secondary",
+                  )}
+                >
+                  {c.label}
+                  {c.sort === sort ? <ChevronUp className="size-3 rotate-180" aria-hidden /> : null}
+                </button>
+              ) : (
+                <span className="toki-section-title">{c.label}</span>
+              )}
+            </div>
+          ))}
+        </div>
+        <div role="rowgroup">
+          {visibleEntries.map((e) => (
+            <ListRow key={e.id} entry={e} hideStatus={hideStatus} />
+          ))}
+        </div>
       </div>
-      <div role="rowgroup">
-        {entries.map((e) => (
-          <ListRow key={e.id} entry={e} hideStatus={hideStatus} />
-        ))}
-      </div>
-    </div>
+      {hasMore ? <div ref={sentinelRef} aria-hidden className="h-px" /> : null}
+    </>
   );
-}
+});
 
 function ListRow({
   entry,
