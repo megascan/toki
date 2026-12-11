@@ -356,9 +356,16 @@ impl Reply {
     fn vtt(body: Vec<u8>) -> Self {
         Reply { status: 200, content_type: Some("text/vtt; charset=utf-8".into()), body }
     }
+
+    fn ass(body: Vec<u8>) -> Self {
+        Reply { status: 200, content_type: Some("text/x-ssa; charset=utf-8".into()), body }
+    }
 }
 
-fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
+fn subtitle_reply(content_type: String, body: Vec<u8>, raw: bool) -> Reply {
+    if raw && is_ass(&body) {
+        return Reply::ass(body);
+    }
     let text = String::from_utf8_lossy(&body);
     let signature = text.trim_start_matches('\u{feff}').lines().next().unwrap_or_default();
     if signature == "WEBVTT" || signature.starts_with("WEBVTT ") || signature.starts_with("WEBVTT\t") {
@@ -374,7 +381,7 @@ fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
 }
 
 /// Answer one proxied GET. Media uses `/<token>/v/<target>`, subtitles use
-/// `/<token>/s/<target>`, and rewritten playlist
+/// `/<token>/s/<target>` (pass `?format=raw` for raw ASS), and rewritten playlist
 /// URIs hang off `base` (`http://127.0.0.1:<port>`, or the LAN server's `/p`).
 fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
     let target_prefix = format!("/{token}/v/");
@@ -399,12 +406,14 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
     let Some(enc) = subtitle.or_else(|| path.strip_prefix(&target_prefix)) else {
         return Reply::text(404, "not found");
     };
-    let target = match decode_target(enc.split('?').next().unwrap_or(enc)) {
+    let (enc, query) = enc.split_once('?').unwrap_or((enc, ""));
+    let raw_format = url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "format" && v == "raw");
+    let target = match decode_target(enc) {
         Ok(t) => t,
         Err(e) => return Reply::text(400, e),
     };
     match fetch_upstream(&target, referrer) {
-        Ok((ct, body)) if subtitle.is_some() => subtitle_reply(ct, body),
+        Ok((ct, body)) if subtitle.is_some() => subtitle_reply(ct, body, raw_format),
         Ok((ct, body)) if is_m3u8(&ct, &target, &body) => {
             let text = String::from_utf8_lossy(&body);
             let rewritten = match Url::parse(&target) {
@@ -608,13 +617,47 @@ mod tests {
     fn subtitle_response_serves_srt_and_mislabeled_vtt_as_webvtt() {
         let srt = "\u{feff}1\r\n00:00:01,123 --> 00:00:02,456\r\n<i>First</i>\r\nSecond line\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000 X1:100 X2:200\r\nLast";
         let expected = b"WEBVTT\n\n00:00:01.123 --> 00:00:02.456\n<i>First</i>\nSecond line\n\n00:00:03.000 --> 00:00:04.000\nLast\n\n";
-        let converted = subtitle_reply("application/x-subrip".into(), srt.as_bytes().to_vec());
+        let converted = subtitle_reply("application/x-subrip".into(), srt.as_bytes().to_vec(), false);
         assert_eq!(converted.content_type.as_deref(), Some("text/vtt; charset=utf-8"));
         assert_eq!(converted.body, expected);
 
-        let supplied = subtitle_reply("application/octet-stream".into(), expected.to_vec());
+        let supplied = subtitle_reply("application/octet-stream".into(), expected.to_vec(), false);
         assert_eq!(supplied.content_type, converted.content_type);
         assert_eq!(supplied.body, expected);
+    }
+
+    #[test]
+    fn subtitle_route_serves_raw_ass_when_requested_and_vtt_by_default() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let ass = "\u{feff}[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Signs,,0,0,0,,{\\pos(100,200)}Sign\nDialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,Hello\n";
+        let cdn = Server::http("127.0.0.1:0").unwrap();
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let ass_bytes = ass.as_bytes().to_vec();
+        thread::spawn(move || {
+            for req in cdn.incoming_requests().take(2) {
+                let _ = req.respond(Response::from_data(ass_bytes.clone()));
+            }
+        });
+
+        let sub_target = format!("http://127.0.0.1:{cdn_port}/sub.ass");
+        let (_, sub_url, _) = start_proxy("http://127.0.0.1:1/index.m3u8", None, None, Some(&sub_target)).expect("start");
+        let sub_url = sub_url.expect("subtitle url");
+
+        // Default route converts ASS to WebVTT.
+        let vtt_resp = ureq::get(&sub_url).call().expect("vtt fetch");
+        assert_eq!(vtt_resp.header("content-type"), Some("text/vtt; charset=utf-8"));
+        let vtt_body = vtt_resp.into_string().unwrap();
+        assert!(vtt_body.starts_with("WEBVTT\n\n"), "{vtt_body}");
+        assert!(vtt_body.contains("Hello"), "{vtt_body}");
+        assert!(!vtt_body.contains("Sign"), "typesetting dropped in VTT fallback: {vtt_body}");
+
+        // ?format=raw returns raw ASS bytes with text/x-ssa; charset=utf-8.
+        let raw_resp = ureq::get(&format!("{sub_url}?format=raw")).call().expect("raw ass fetch");
+        assert_eq!(raw_resp.header("content-type"), Some("text/x-ssa; charset=utf-8"));
+        let raw_body = raw_resp.into_string().unwrap();
+        assert_eq!(raw_body, ass);
+
+        stop_proxy();
     }
 
     #[test]

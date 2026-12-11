@@ -15,6 +15,15 @@ export default defineConfig(() => ({
       "@": resolve(rootDir, "./src"),
     },
   },
+  // JASSUB loads its module worker, WASM binaries, and fallback font via
+  // relative asset URLs; pre-bundling breaks those paths in dev.
+  optimizeDeps: {
+    exclude: ["jassub"],
+  },
+  worker: {
+    format: "es",
+  },
+  assetsInclude: ["**/*.wasm", "**/*.woff2"],
   clearScreen: false,
   server: {
     port: 1420,
