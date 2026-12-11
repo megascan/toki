@@ -96,28 +96,3 @@ export async function clearListCache(userId: number): Promise<void> {
     // ignore
   }
 }
-
-/** Clear every stored list snapshot (e.g. on logout). */
-export async function clearAllListCache(): Promise<void> {
-  try {
-    const store = await getStore();
-    if (!store) {
-      const toRemove: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k?.startsWith(LS_PREFIX)) toRemove.push(k);
-      }
-      for (const k of toRemove) localStorage.removeItem(k);
-      return;
-    }
-    const keys = await store.keys();
-    for (const k of keys) {
-      if (typeof k === "string" && k.startsWith(KEY_PREFIX)) {
-        await store.delete(k);
-      }
-    }
-    await store.save();
-  } catch {
-    // ignore
-  }
-}

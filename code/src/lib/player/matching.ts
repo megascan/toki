@@ -550,11 +550,6 @@ function tokenDice(a: string[], b: string[]): number {
   return (2 * common) / (A.size + B.size);
 }
 
-/** Same episode, judged by title; 1 = the same words. */
-export function episodeTitleFit(want: string, have: string): number {
-  return tokenDice(episodeTitleTokens(want), episodeTitleTokens(have));
-}
-
 /** AniList's title for episode `ep` ("Episode 3 - Remote Island Syndrome"), from its streaming listing. */
 export function episodeTitleFor(
   streaming: { title: string | null }[] | null | undefined,
