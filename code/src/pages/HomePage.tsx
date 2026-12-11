@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties, type ReactNode } from "react";
+import { useMemo } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link } from "@tanstack/react-router";
 import {
@@ -49,6 +49,7 @@ import { ForYouSection, OutsideUsualSection } from "@/components/ForYou";
 import { HotHero } from "@/components/HotHero";
 import { InstallHint } from "@/components/InstallHint";
 import { OfflineNotice } from "@/components/OfflineNotice";
+import { Rise } from "@/components/Rise";
 import { SetupBanner } from "@/components/SetupBanner";
 import type { MediaListEntry, Viewer } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
@@ -166,15 +167,6 @@ export function HomePage() {
           )}
         </div>
       )}
-    </div>
-  );
-}
-
-/** Staggered entrance slot — sections settle in top to bottom on first paint. */
-function Rise({ i, className, children }: { i: number; className?: string; children: ReactNode }) {
-  return (
-    <div className={cn("toki-rise", className)} style={{ "--i": i } as CSSProperties}>
-      {children}
     </div>
   );
 }

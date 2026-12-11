@@ -1,4 +1,5 @@
 import { Store } from "@tauri-apps/plugin-store";
+import { inTauri } from "@/lib/secrets";
 import type { MediaListCollection } from "./types";
 
 const STORE_FILE = "toki-lists.json";
@@ -11,12 +12,8 @@ export type ListCacheSnapshot = {
   collection: MediaListCollection;
 };
 
-async function inTauri(): Promise<boolean> {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
 async function getStore(): Promise<Store | null> {
-  if (!(await inTauri())) return null;
+  if (!inTauri()) return null;
   return Store.load(STORE_FILE);
 }
 

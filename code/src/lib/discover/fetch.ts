@@ -5,6 +5,7 @@
  */
 import { anilistRequest } from "@/lib/anilist/client";
 import type { CoverImage, FuzzyDate, MediaTitle, NextAiringEpisode } from "@/lib/anilist/types";
+import { sleep } from "@/lib/utils";
 import {
   CANDIDATES_PER_PAGE,
   MAX_PAGES_PER_STATUS,
@@ -38,6 +39,15 @@ export type CandidateMedia = {
   lineage?: { edges: Array<{ relationType: string | null; node: { type: string | null } | null }> } | null;
 };
 
+const TASTE_MEDIA_FIELDS = `
+  id
+  episodes
+  genres
+  tags { name rank isMediaSpoiler category }
+  title { romaji english userPreferred }
+  description(asHtml: false)
+`;
+
 const TASTE_QUERY = `
 query DiscoverTaste($userId: Int!, $status: MediaListStatus) {
   MediaListCollection(userId: $userId, type: ANIME, status: $status) {
@@ -48,12 +58,7 @@ query DiscoverTaste($userId: Int!, $status: MediaListStatus) {
         progress
         score(format: POINT_10_DECIMAL)
         media {
-          id
-          episodes
-          genres
-          tags { name rank isMediaSpoiler category }
-          title { romaji english userPreferred }
-          description(asHtml: false)
+          ${TASTE_MEDIA_FIELDS}
         }
       }
     }
@@ -95,12 +100,7 @@ const TASTE_MEDIA_QUERY = `
 query DiscoverTasteMedia($ids: [Int]) {
   Page(perPage: 50) {
     media(id_in: $ids) {
-      id
-      episodes
-      genres
-      tags { name rank isMediaSpoiler category }
-      title { romaji english userPreferred }
-      description(asHtml: false)
+      ${TASTE_MEDIA_FIELDS}
     }
   }
 }
@@ -134,35 +134,37 @@ export async function localTasteList(
   }));
 }
 
+const CANDIDATE_MEDIA_FIELDS = `
+  id
+  title { romaji english native userPreferred }
+  synonyms
+  coverImage { large medium color }
+  bannerImage
+  siteUrl
+  status
+  format
+  episodes
+  averageScore
+  popularity
+  season
+  seasonYear
+  startDate { year month day }
+  genres
+  tags { name rank isMediaSpoiler category }
+  nextAiringEpisode { airingAt timeUntilAiring episode }
+  description(asHtml: false)
+`;
+
 const CANDIDATES_QUERY = `
 query DiscoverCandidates($page: Int, $perPage: Int, $status: MediaStatus, $isAdult: Boolean, $sort: [MediaSort]) {
   Page(page: $page, perPage: $perPage) {
     pageInfo { hasNextPage }
     media(type: ANIME, status: $status, isAdult: $isAdult, sort: $sort) {
-      id
-      title { romaji english native userPreferred }
-      synonyms
-      coverImage { large medium color }
-      bannerImage
-      siteUrl
-      status
-      format
-      episodes
-      averageScore
-      popularity
-      season
-      seasonYear
-      startDate { year month day }
-      genres
-      tags { name rank isMediaSpoiler category }
-      nextAiringEpisode { airingAt timeUntilAiring episode }
-      description(asHtml: false)
+      ${CANDIDATE_MEDIA_FIELDS}
     }
   }
 }
 `;
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** One status stream: pages sequential (paced), filtered by lookback for airing shows. */
 async function collectStatus(
@@ -209,24 +211,7 @@ query DiscoverGenreStandouts($genre: String, $perPage: Int, $isAdult: Boolean) {
       popularity_greater: 15000
       sort: [SCORE_DESC]
     ) {
-      id
-      title { romaji english native userPreferred }
-      synonyms
-      coverImage { large medium color }
-      bannerImage
-      siteUrl
-      status
-      format
-      episodes
-      averageScore
-      popularity
-      season
-      seasonYear
-      startDate { year month day }
-      genres
-      tags { name rank isMediaSpoiler category }
-      nextAiringEpisode { airingAt timeUntilAiring episode }
-      description(asHtml: false)
+      ${CANDIDATE_MEDIA_FIELDS}
     }
   }
 }
@@ -288,24 +273,7 @@ query DeepDive($page: Int, $perPage: Int, $tags: [String], $isAdult: Boolean, $p
       popularity_lesser: $popularityBelow
       sort: [SCORE_DESC, POPULARITY_DESC]
     ) {
-      id
-      title { romaji english native userPreferred }
-      synonyms
-      coverImage { large medium color }
-      bannerImage
-      siteUrl
-      status
-      format
-      episodes
-      averageScore
-      popularity
-      season
-      seasonYear
-      startDate { year month day }
-      genres
-      tags { name rank isMediaSpoiler category }
-      nextAiringEpisode { airingAt timeUntilAiring episode }
-      description(asHtml: false)
+      ${CANDIDATE_MEDIA_FIELDS}
       lineage: relations { edges { relationType(version: 2) node { type } } }
     }
   }
