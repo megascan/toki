@@ -420,10 +420,6 @@ export async function playerSessionActive(): Promise<boolean> {
 }
 
 /** Convenience helpers over IPC. */
-export async function playerTogglePause(): Promise<void> {
-  await playerIpc(["cycle", "pause"]);
-}
-
 export async function playerGetTimePos(): Promise<number | null> {
   try {
     const res = (await playerIpc(["get_property", "time-pos"])) as {
@@ -443,17 +439,6 @@ export async function playerGetDuration(): Promise<number | null> {
       error?: string;
     };
     return typeof res?.data === "number" ? res.data : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function playerGetPaused(): Promise<boolean | null> {
-  try {
-    const res = (await playerIpc(["get_property", "pause"])) as {
-      data?: boolean;
-    };
-    return typeof res?.data === "boolean" ? res.data : null;
   } catch {
     return null;
   }
