@@ -100,6 +100,7 @@ const CODEC_HINT =
 // Without caps, a decode or CDN failure makes hls.js recover → fail → recover forever.
 const MAX_MEDIA_RECOVERIES = 2;
 const MAX_NETWORK_RETRIES = 3;
+const MAX_STALL_RETRIES = 3;
 
 const IDLE_MS = 2500;
 /** Second tap within this window on the same side = double-tap seek. */
@@ -189,6 +190,7 @@ export function EmbeddedPlayer({
   const onErrorRef = useRef(onError);
   const [ready, setReady] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const [paused, setPaused] = useState(true);
   const [ended, setEnded] = useState(false);
@@ -273,7 +275,12 @@ export function EmbeddedPlayer({
       if (msg === CODEC_HINT) window.dispatchEvent(new Event(CODEC_HELP_EVENT));
     };
 
+    const nativeHls = video.canPlayType("application/vnd.apple.mpegurl") !== "";
+    const useHlsJs = Hls.isSupported() && !(PREFER_NATIVE_HLS && nativeHls);
+
     const onVidError = () => {
+      // Let hls.js own recoverable playback errors when it drives the <video>.
+      if (useHlsJs) return;
       // MediaError code 1 = MEDIA_ERR_ABORTED — ignore (cleanup / source swap).
       const code = video.error?.code;
       if (code === 1 /* MEDIA_ERR_ABORTED */) return;
@@ -295,9 +302,14 @@ export function EmbeddedPlayer({
     };
 
     let hls: Hls | null = null;
-
-    const nativeHls = video.canPlayType("application/vnd.apple.mpegurl") !== "";
-    const useHlsJs = Hls.isSupported() && !(PREFER_NATIVE_HLS && nativeHls);
+    let retryTimer: number | undefined;
+    let resetRecovery: (() => void) | null = null;
+    const clearRetryTimer = () => {
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+    };
     // Native HLS: currentTime set before metadata is dropped on iOS, so seek once it's known.
     const startNative = () => {
       if (startAtRef.current) video.currentTime = startAtRef.current;
@@ -309,6 +321,12 @@ export function EmbeddedPlayer({
     } else if (useHlsJs) {
       let mediaRecoveries = 0;
       let networkRetries = 0;
+      let stallRetries = 0;
+      resetRecovery = () => {
+        mediaRecoveries = 0;
+        networkRetries = 0;
+        stallRetries = 0;
+      };
       hls = new Hls({
         enableWorker: true,
         startPosition: startAtRef.current ?? -1,
@@ -324,6 +342,8 @@ export function EmbeddedPlayer({
       hls.loadSource(playlistUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, start);
+      hls.on(Hls.Events.FRAG_BUFFERED, resetRecovery);
+      video.addEventListener("playing", resetRecovery);
 
       // Master playlists (several qualities; audio as separate renditions):
       // keep the quality that was picked rather than hls.js's adaptive guess…
@@ -350,13 +370,32 @@ export function EmbeddedPlayer({
       hls.on(Hls.Events.ERROR, (_e, data) => {
         if (cancelled || !data.fatal) return;
         // Buffer/append aborts during destroy
-        if (
-          data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
-          String(data.details).toLowerCase().includes("abort")
-        ) {
+        if (String(data.details).toLowerCase().includes("abort")) {
           return;
         }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < MAX_MEDIA_RECOVERIES) {
+        if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
+          if (stallRetries < MAX_STALL_RETRIES) {
+            stallRetries += 1;
+            const delay = 500 * 2 ** (stallRetries - 1);
+            clearRetryTimer();
+            retryTimer = window.setTimeout(() => {
+              retryTimer = undefined;
+              if (cancelled || !hls) return;
+              try {
+                hls.recoverMediaError();
+                hls.startLoad();
+              } catch {
+                reportError("Playback stalled. Try retrying or use Open in mpv.");
+                try {
+                  hls.destroy();
+                } catch {
+                  /* ignore */
+                }
+              }
+            }, delay);
+            return;
+          }
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < MAX_MEDIA_RECOVERIES) {
           mediaRecoveries += 1;
           try {
             hls?.recoverMediaError();
@@ -376,8 +415,17 @@ export function EmbeddedPlayer({
             /* fall through to fatal */
           }
         }
+        clearRetryTimer();
+        const isCodecError =
+          !webviewCanPlayStreams() ||
+          data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR ||
+          data.details === Hls.ErrorDetails.BUFFER_ADD_CODEC_ERROR;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          reportError(CODEC_HINT);
+          reportError(
+            isCodecError
+              ? CODEC_HINT
+              : "Media playback error. Try retrying or use Open in mpv.",
+          );
         } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
           reportError("Network error loading stream (proxy/CDN). Try again or use Open in mpv.");
         } else {
@@ -398,9 +446,11 @@ export function EmbeddedPlayer({
 
     return () => {
       cancelled = true;
+      clearRetryTimer();
       video.removeEventListener("error", onVidError);
       video.removeEventListener("ended", onVidEnded);
       video.removeEventListener("loadedmetadata", startNative);
+      if (resetRecovery) video.removeEventListener("playing", resetRecovery);
       try {
         video.pause();
       } catch {
@@ -421,7 +471,7 @@ export function EmbeddedPlayer({
         /* ignore */
       }
     };
-  }, [playlistUrl]); // only re-init when the stream URL changes
+  }, [playlistUrl, retryNonce]); // re-init when the stream URL changes or user retries
 
   // ── Element state → React ─────────────────────────────────────────────────
   useEffect(() => {
@@ -975,6 +1025,15 @@ export function EmbeddedPlayer({
     setMarked(true);
   }
 
+  const handleRetry = useCallback(() => {
+    const resumeAt = knownPos.current?.at ?? startAtRef.current;
+    if (resumeAt !== undefined && Number.isFinite(resumeAt) && resumeAt > 0) {
+      startAtRef.current = resumeAt;
+    }
+    setErr(null);
+    setRetryNonce((n) => n + 1);
+  }, []);
+
   const chromeVisible = active || paused || menuOpen || scrub !== null || !ready || Boolean(err);
   const at = () => videoRef.current?.currentTime ?? time;
   const skipStatus =
@@ -1431,10 +1490,20 @@ export function EmbeddedPlayer({
 
       {err ? (
         <div
-          className="absolute inset-x-0 top-0 bg-error/90 px-3 py-2 text-center text-xs text-white"
+          className={cn(
+            "absolute inset-x-4 top-14 flex items-center justify-between gap-3 rounded-md bg-error/90 px-3 py-2 text-xs text-white shadow-md",
+            fullscreen && "top-[calc(3.5rem+env(safe-area-inset-top))]",
+          )}
           role="alert"
         >
-          {err}
+          <span className="min-w-0 flex-1 text-left">{err}</span>
+          <button
+            type="button"
+            onClick={handleRetry}
+            className="shrink-0 rounded bg-white/15 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-white/25"
+          >
+            Retry
+          </button>
         </div>
       ) : null}
     </div>

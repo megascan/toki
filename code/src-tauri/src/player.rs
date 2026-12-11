@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -1328,10 +1329,12 @@ struct LiveSession {
 }
 
 static SESSION: Mutex<Option<LiveSession>> = Mutex::new(None);
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+static IPC_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
-fn default_ipc_path() -> PathBuf {
+fn default_ipc_path(gen: u64) -> PathBuf {
     let mut p = std::env::temp_dir();
-    p.push(format!("toki-mpv-{}.sock", std::process::id()));
+    p.push(format!("toki-mpv-{}-{gen}.sock", std::process::id()));
     p
 }
 
@@ -1347,6 +1350,7 @@ fn kill_session_locked(slot: &mut Option<LiveSession>) {
 pub fn player_stop() -> Result<(), String> {
     crate::stream_proxy::stop_proxy();
     let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
     kill_session_locked(&mut slot);
     Ok(())
 }
@@ -1359,11 +1363,16 @@ pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
     }
 
     let mpv = find_on_path("mpv").ok_or_else(|| "mpv not found on PATH".to_string())?;
-    let ipc = default_ipc_path();
-    let _ = std::fs::remove_file(&ipc);
 
-    let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
-    kill_session_locked(&mut slot);
+    let my_gen = {
+        let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
+        let gen = SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        kill_session_locked(&mut slot);
+        gen
+    };
+
+    let ipc = default_ipc_path(my_gen);
+    let _ = std::fs::remove_file(&ipc);
 
     let mut cmd = Command::new(&mpv);
     cmd.arg(format!("--input-ipc-server={}", ipc.display()))
@@ -1409,27 +1418,44 @@ pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let child = cmd.spawn().map_err(|e| format!("failed to spawn mpv: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn mpv: {e}"))?;
     let pid = child.id();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("failed to check mpv process status: {e}"))?
+        {
+            let _ = std::fs::remove_file(&ipc);
+            return Err(format!("mpv exited before IPC socket appeared ({status})"));
+        }
         if ipc.exists() {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     if !ipc.exists() {
-        let mut c = child;
-        let _ = c.kill();
-        let _ = c.wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&ipc);
         return Err("mpv started but IPC socket never appeared".into());
     }
 
-    *slot = Some(LiveSession {
-        child,
-        ipc_path: ipc.clone(),
-    });
+    {
+        let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
+        if SESSION_GEN.load(Ordering::SeqCst) != my_gen || slot.is_some() {
+            drop(slot);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&ipc);
+            return Err("mpv startup superseded by a newer playback session".into());
+        }
+        *slot = Some(LiveSession {
+            child,
+            ipc_path: ipc.clone(),
+        });
+    }
 
     Ok(PlaySession {
         ipc_path: ipc.display().to_string(),
@@ -1459,6 +1485,7 @@ pub fn player_play_embedded(args: PlayArgs) -> Result<EmbeddedPlaySession, Strin
     // Stop any external mpv session — embedded takes over.
     {
         let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
+        SESSION_GEN.fetch_add(1, Ordering::SeqCst);
         kill_session_locked(&mut slot);
     }
 
@@ -1489,27 +1516,61 @@ pub struct IpcResult {
 }
 
 fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Value, String> {
+    ipc_send_with_timeout(path, command, Duration::from_secs(2))
+}
+
+fn ipc_send_with_timeout(
+    path: &Path,
+    command: &[serde_json::Value],
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     #[cfg(unix)]
     {
+        use std::io::ErrorKind;
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(path).map_err(|e| format!("ipc connect: {e}"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
-        let payload = serde_json::json!({ "command": command });
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
+        let req_id = IPC_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        let payload = serde_json::json!({ "command": command, "request_id": req_id });
         let line = format!("{payload}\n");
         stream
             .write_all(line.as_bytes())
             .map_err(|e| format!("ipc write: {e}"))?;
         let mut reader = BufReader::new(stream);
+        let deadline = Instant::now() + timeout;
         let mut response = String::new();
-        reader
-            .read_line(&mut response)
-            .map_err(|e| format!("ipc read: {e}"))?;
-        serde_json::from_str(response.trim()).map_err(|e| format!("ipc parse: {e} ({response})"))
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("ipc read: timed out waiting for reply".into());
+            };
+            if remaining.is_zero() {
+                return Err("ipc read: timed out waiting for reply".into());
+            }
+            reader.get_ref().set_read_timeout(Some(remaining)).ok();
+            response.clear();
+            let n = match reader.read_line(&mut response) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("ipc read: {e}")),
+            };
+            if n == 0 {
+                return Err("ipc read: connection closed before reply".into());
+            }
+            let trimmed = response.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value =
+                serde_json::from_str(trimmed).map_err(|e| format!("ipc parse: {e} ({response})"))?;
+            if val.get("request_id").and_then(|v| v.as_u64()) == Some(req_id) {
+                return Ok(val);
+            }
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, command);
+        let _ = (path, command, timeout);
         Err("mpv IPC on Windows is not wired yet".into())
     }
 }
@@ -1565,6 +1626,135 @@ mod tests {
         let s = probe_bin("toki-definitely-missing-bin-xyz", &[]);
         assert!(!s.found);
         assert!(s.path.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_send_skips_interleaved_events_and_matches_request_id() {
+        use std::os::unix::net::UnixListener;
+
+        let sock = std::env::temp_dir().join(format!(
+            "toki-ipc-test-events-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let req: serde_json::Value = serde_json::from_str(req_line.trim()).unwrap();
+            let req_id = req["request_id"].as_u64().expect("request_id must be present");
+
+            // Send interleaved async events and a mismatched reply before the matching reply.
+            let lines = [
+                serde_json::json!({ "event": "file-loaded" }),
+                serde_json::json!({ "request_id": req_id + 999, "data": 0.0, "error": "success" }),
+                serde_json::json!({ "event": "playback-restart" }),
+                serde_json::json!({ "request_id": req_id, "data": 42.5, "error": "success" }),
+            ];
+            for msg in lines {
+                writeln!(conn, "{msg}").unwrap();
+            }
+            req_id
+        });
+
+        let reply = ipc_send(
+            &sock,
+            &[
+                serde_json::json!("get_property"),
+                serde_json::json!("time-pos"),
+            ],
+        )
+        .unwrap();
+        let sent_id = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        assert_eq!(reply["request_id"].as_u64(), Some(sent_id));
+        assert_eq!(reply["data"].as_f64(), Some(42.5));
+        assert_eq!(reply["error"].as_str(), Some("success"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_send_uses_monotonic_request_ids() {
+        use std::os::unix::net::UnixListener;
+
+        let sock = std::env::temp_dir().join(format!(
+            "toki-ipc-test-monotonic-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(req_line.trim()).unwrap();
+                let req_id = req["request_id"].as_u64().expect("request_id must be present");
+                ids.push(req_id);
+                let reply = serde_json::json!({
+                    "request_id": req_id,
+                    "data": true,
+                    "error": "success"
+                });
+                writeln!(conn, "{reply}").unwrap();
+            }
+            ids
+        });
+
+        let r1 = ipc_send(&sock, &[serde_json::json!("get_property"), serde_json::json!("pause")]).unwrap();
+        let r2 = ipc_send(&sock, &[serde_json::json!("get_property"), serde_json::json!("pause")]).unwrap();
+        let ids = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        assert_eq!(ids.len(), 2);
+        assert!(ids[1] > ids[0], "expected monotonic request_ids, got {ids:?}");
+        assert_eq!(r1["request_id"].as_u64(), Some(ids[0]));
+        assert_eq!(r2["request_id"].as_u64(), Some(ids[1]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_send_times_out_when_no_matching_reply_arrives() {
+        use std::os::unix::net::UnixListener;
+
+        let sock = std::env::temp_dir().join(format!(
+            "toki-ipc-test-timeout-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            // Send only an unrelated event and keep the socket open past the timeout.
+            let _ = writeln!(conn, "{}", serde_json::json!({ "event": "property-change" }));
+            std::thread::sleep(Duration::from_millis(350));
+        });
+
+        let err = ipc_send_with_timeout(
+            &sock,
+            &[
+                serde_json::json!("get_property"),
+                serde_json::json!("duration"),
+            ],
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock);
+
+        assert!(err.starts_with("ipc read:"), "unexpected error: {err}");
     }
 
     #[test]
