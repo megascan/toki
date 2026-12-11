@@ -119,10 +119,46 @@ static RUNTIME: Option<Runtime> = None;
 
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
-/// One embedding run at a time (they share the cache file).
-static EMBED_LOCK: Mutex<()> = Mutex::new(());
+/// Evict the resident ONNX engine after this idle period to reclaim RAM.
+const ENGINE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+struct EmbedderState {
+    cache: Option<(PathBuf, Cache)>,
+    engine: Option<(PathBuf, Engine)>,
+    engine_gen: u64,
+}
+
+impl EmbedderState {
+    const fn new() -> Self {
+        Self {
+            cache: None,
+            engine: None,
+            engine_gen: 0,
+        }
+    }
+}
+
+/// Serialises embedding runs and keeps the decoded vector cache and ONNX engine resident.
+static EMBED_STATE: Mutex<EmbedderState> = Mutex::new(EmbedderState::new());
 /// ONNX Runtime can only be initialised once per process.
 static ORT_READY: OnceLock<()> = OnceLock::new();
+
+fn clear_engine_if_gen(state: &mut EmbedderState, gen: u64) -> bool {
+    if state.engine_gen == gen {
+        state.engine = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn spawn_engine_eviction(gen: u64, timeout: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        let mut state = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        clear_engine_if_gen(&mut state, gen);
+    });
+}
 
 #[derive(Clone, Serialize)]
 pub struct Progress {
@@ -320,24 +356,32 @@ pub fn embedder_cancel() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
-/// Delete the model, runtime and cached vectors (Settings → Discovery).
-#[tauri::command(async)]
-pub fn embedder_remove(app: AppHandle) -> Result<(), String> {
+fn remove_models(dir: &Path) -> Result<(), String> {
     CANCEL.store(true, Ordering::SeqCst);
-    let _guard = EMBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = models_dir(&app)?;
+    let mut state = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.engine = None;
+    state.cache = None;
+    state.engine_gen = state.engine_gen.wrapping_add(1);
     if dir.join(MODEL_DIR).exists() {
         fs::remove_dir_all(dir.join(MODEL_DIR)).map_err(|e| format!("Couldn't remove the model: {e}"))?;
     }
-    let _ = fs::remove_file(cache_path(&dir));
+    let _ = fs::remove_file(cache_path(dir));
     // Windows can't delete a DLL that's loaded; it's tiny, leave it until next launch.
     let _ = fs::remove_dir_all(dir.join(RUNTIME_DIR));
     Ok(())
 }
 
+/// Delete the model, runtime and cached vectors (Settings → Discovery).
+#[tauri::command(async)]
+pub fn embedder_remove(app: AppHandle) -> Result<(), String> {
+    CANCEL.store(true, Ordering::SeqCst);
+    remove_models(&models_dir(&app)?)
+}
+
 // ─── Vector cache ───────────────────────────────────────────────────────────
 
 const CACHE_MAGIC: &[u8; 8] = b"TOKIEMB1";
+const CACHE_RECORD_BYTES: usize = 16 + DIM * 4;
 type Key = [u8; 16];
 
 fn cache_path(dir: &Path) -> PathBuf {
@@ -361,11 +405,10 @@ struct Cache {
 impl Cache {
     fn decode(bytes: &[u8]) -> Self {
         let mut cache = Cache::default();
-        let record = 16 + DIM * 4;
         if bytes.len() < 8 || &bytes[..8] != CACHE_MAGIC {
             return cache;
         }
-        for chunk in bytes[8..].chunks_exact(record) {
+        for chunk in bytes[8..].as_chunks::<CACHE_RECORD_BYTES>().0 {
             let mut key = [0u8; 16];
             key.copy_from_slice(&chunk[..16]);
             let vec = chunk[16..].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
@@ -376,7 +419,7 @@ impl Cache {
 
     fn encode(&self) -> Vec<u8> {
         let keep = &self.order[self.order.len().saturating_sub(MAX_CACHED)..];
-        let mut out = Vec::with_capacity(8 + keep.len() * (16 + DIM * 4));
+        let mut out = Vec::with_capacity(8 + keep.len() * CACHE_RECORD_BYTES);
         out.extend_from_slice(CACHE_MAGIC);
         for key in keep {
             out.extend_from_slice(key);
@@ -393,6 +436,15 @@ impl Cache {
         }
     }
 
+    fn trim(&mut self) {
+        if self.order.len() > MAX_CACHED {
+            let excess = self.order.len() - MAX_CACHED;
+            for key in self.order.drain(..excess) {
+                self.map.remove(&key);
+            }
+        }
+    }
+
     fn load(path: &Path) -> Self {
         fs::read(path).map(|b| Self::decode(&b)).unwrap_or_default()
     }
@@ -401,6 +453,52 @@ impl Cache {
         let part = PathBuf::from(format!("{}.part", path.display()));
         fs::write(&part, self.encode()).map_err(|e| e.to_string())?;
         fs::rename(&part, path).map_err(|e| e.to_string())
+    }
+
+    /// Append only `keys` to an existing, valid, record-aligned cache file.
+    /// Returns `Ok(true)` if appended, or `Ok(false)` if the file is missing,
+    /// has a bad header, or has an unaligned length.
+    fn append(&self, path: &Path, keys: &[Key]) -> Result<bool, String> {
+        if keys.is_empty() {
+            return Ok(true);
+        }
+        let mut file = match fs::OpenOptions::new().read(true).append(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        if len < CACHE_MAGIC.len() as u64 {
+            return Ok(false);
+        }
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        if &magic != CACHE_MAGIC || (len - 8) % (CACHE_RECORD_BYTES as u64) != 0 {
+            return Ok(false);
+        }
+        let mut buf = Vec::with_capacity(keys.len() * CACHE_RECORD_BYTES);
+        for key in keys {
+            buf.extend_from_slice(key);
+            for v in &self.map[key] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        file.write_all(&buf).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn persist(&mut self, path: &Path, new_keys: &[Key]) -> Result<(), String> {
+        if new_keys.is_empty() {
+            return Ok(());
+        }
+        if self.order.len() <= MAX_CACHED {
+            if self.append(path, new_keys)? {
+                return Ok(());
+            }
+            return self.save(path);
+        }
+        self.trim();
+        self.save(path)
     }
 }
 
@@ -485,46 +583,83 @@ pub fn embedder_embed(app: AppHandle, texts: Vec<String>, on_progress: Channel<P
 }
 
 fn embed(dir: &Path, texts: &[String], on_progress: &mut dyn FnMut(Progress)) -> Result<Vec<u8>, String> {
-    let _guard = EMBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = cache_path(dir);
-    let mut cache = Cache::load(&path);
+    let mut evict_gen: Option<u64> = None;
+    let result = (|| -> Result<Vec<u8>, String> {
+        let mut state = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let EmbedderState {
+            cache: cache_slot,
+            engine: engine_slot,
+            engine_gen,
+        } = &mut *state;
+        let path = cache_path(dir);
+        let cache = match &mut *cache_slot {
+            Some((cached_dir, cache)) if cached_dir == dir => cache,
+            slot => &mut slot.insert((dir.to_path_buf(), Cache::load(&path))).1,
+        };
 
-    let keys: Vec<Key> = texts.iter().map(|t| text_key(t)).collect();
-    let mut seen = std::collections::HashSet::new();
-    let misses: Vec<usize> = (0..texts.len())
-        .filter(|&i| !cache.map.contains_key(&keys[i]) && seen.insert(keys[i]))
-        .collect();
+        let keys: Vec<Key> = texts.iter().map(|t| text_key(t)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let misses: Vec<usize> = (0..texts.len())
+            .filter(|&i| !cache.map.contains_key(&keys[i]) && seen.insert(keys[i]))
+            .collect();
 
-    if !misses.is_empty() {
-        let total = misses.len() as u64;
-        on_progress(Progress { done: 0, total });
-        let mut engine = Engine::load(dir)?;
-        let mut encoded: Vec<(usize, tokenizers::Encoding)> = misses
-            .iter()
-            .map(|&i| engine.tokenizer.encode(texts[i].as_str(), true).map(|e| (i, e)))
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("Couldn't tokenize: {e}"))?;
-        // Similar lengths per batch = less padding = faster.
-        encoded.sort_by_key(|(_, e)| e.get_ids().len());
-        let mut done = 0u64;
-        for chunk in encoded.chunks(BATCH) {
-            let batch: Vec<_> = chunk.iter().map(|(_, e)| e.clone()).collect();
-            for ((i, _), vec) in chunk.iter().zip(engine.run(&batch)?) {
-                cache.insert(keys[*i], vec);
+        let mut new_keys = Vec::with_capacity(misses.len());
+        if !misses.is_empty() {
+            let total = misses.len() as u64;
+            on_progress(Progress { done: 0, total });
+            let engine = match engine_slot {
+                Some((engine_dir, engine)) if engine_dir == dir => engine,
+                slot => {
+                    *slot = None;
+                    let loaded = Engine::load(dir)?;
+                    &mut slot.insert((dir.to_path_buf(), loaded)).1
+                }
+            };
+            *engine_gen = engine_gen.wrapping_add(1);
+            evict_gen = Some(*engine_gen);
+
+            let mut encoded: Vec<(usize, tokenizers::Encoding)> = misses
+                .iter()
+                .map(|&i| engine.tokenizer.encode(texts[i].as_str(), true).map(|e| (i, e)))
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("Couldn't tokenize: {e}"))?;
+            // Similar lengths per batch = less padding = faster.
+            encoded.sort_by_key(|(_, e)| e.get_ids().len());
+            let mut done = 0u64;
+            let mut computed = Vec::with_capacity(misses.len());
+            for chunk in encoded.chunks(BATCH) {
+                let batch: Vec<_> = chunk.iter().map(|(_, e)| e.clone()).collect();
+                for ((i, _), vec) in chunk.iter().zip(engine.run(&batch)?) {
+                    computed.push((keys[*i], vec));
+                }
+                done += chunk.len() as u64;
+                on_progress(Progress { done, total });
             }
-            done += chunk.len() as u64;
-            on_progress(Progress { done, total });
+            for (key, vec) in computed {
+                cache.insert(key, vec);
+                new_keys.push(key);
+            }
         }
-        cache.save(&path)?;
-    }
 
-    let mut out = Vec::with_capacity(texts.len() * DIM * 4);
-    for key in &keys {
-        for v in &cache.map[key] {
-            out.extend_from_slice(&v.to_le_bytes());
+        // Assemble output before trimming so requested keys stay available even if evicted.
+        let mut out = Vec::with_capacity(texts.len() * DIM * 4);
+        for key in &keys {
+            for v in &cache.map[key] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
         }
+
+        if let Err(e) = cache.persist(&path, &new_keys) {
+            *cache_slot = None;
+            return Err(e);
+        }
+        Ok(out)
+    })();
+
+    if let Some(gen) = evict_gen {
+        spawn_engine_eviction(gen, ENGINE_IDLE_TIMEOUT);
     }
-    Ok(out)
+    result
 }
 
 #[cfg(test)]
@@ -571,6 +706,12 @@ mod tests {
             }
         })
         .unwrap();
+        let _ = fs::remove_file(cache_path(&dir));
+        {
+            let mut state = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.cache = None;
+            state.engine = None;
+        }
         let texts: Vec<String> = [
             "title: Steins;Gate | text: A self-proclaimed mad scientist discovers a way to send messages to the past.",
             "title: ERASED | text: A man is sent back in time to his childhood to prevent a string of kidnappings.",
@@ -593,8 +734,26 @@ mod tests {
         assert!(sg > kon && erased > kon);
         // Second call is served from the cache.
         let mut misses = 0;
-        assert_eq!(embed(&dir, &texts, &mut |p| misses = p.total).unwrap(), bytes);
+        let hit_start = std::time::Instant::now();
+        let cached = embed(&dir, &texts, &mut |p| misses = p.total).unwrap();
+        let hit_elapsed = hit_start.elapsed();
+        assert_eq!(cached, bytes);
         assert_eq!(misses, 0);
+        eprintln!("warm cache-hit ({} texts) in {:?}", texts.len(), hit_elapsed);
+        // Single-miss call with a new text.
+        let extra = vec!["title: Madoka Magica | text: A girl makes a wish and uncovers a repeating time loop.".to_string()];
+        let mut miss_count = 0;
+        let miss_start = std::time::Instant::now();
+        let extra_bytes = embed(&dir, &extra, &mut |p| miss_count = p.total).unwrap();
+        let miss_elapsed = miss_start.elapsed();
+        assert_eq!(miss_count, 1);
+        assert_eq!(extra_bytes.len(), DIM * 4);
+        eprintln!(
+            "single-miss in {:?} (bytes sha256={}, extra sha256={})",
+            miss_elapsed,
+            hex(&Sha256::digest(&bytes)),
+            hex(&Sha256::digest(&extra_bytes)),
+        );
     }
 
     #[test]
@@ -603,5 +762,234 @@ mod tests {
             assert!(a.url.contains("/resolve/daa72c5"), "{} must be pinned to a revision", a.name);
             assert_eq!(a.sha256.len(), 64);
         }
+    }
+
+    static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "toki-embedder-unit-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn synth_key(i: u64) -> Key {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&i.to_le_bytes());
+        key
+    }
+
+    #[test]
+    fn cache_append_matches_save_byte_for_byte() {
+        let dir = make_temp_dir("append-parity");
+        let appended_path = dir.join("appended.vectors");
+        let saved_path = dir.join("saved.vectors");
+
+        let mut cache = Cache::default();
+        for i in 0..5u64 {
+            cache.insert(synth_key(i), vec![i as f32; DIM]);
+        }
+        cache.save(&appended_path).unwrap();
+
+        let mut new_keys = Vec::new();
+        for i in 5..9u64 {
+            let k = synth_key(i);
+            cache.insert(k, vec![(i as f32) * 0.5; DIM]);
+            new_keys.push(k);
+        }
+        assert!(cache.append(&appended_path, &new_keys).unwrap());
+        cache.save(&saved_path).unwrap();
+
+        assert_eq!(fs::read(&appended_path).unwrap(), fs::read(&saved_path).unwrap());
+        let reloaded = Cache::load(&appended_path);
+        assert_eq!(reloaded.order.len(), 9);
+        assert_eq!(reloaded.map[&synth_key(8)][0], 4.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_persist_falls_back_on_missing_bad_magic_or_misaligned_file() {
+        let dir = make_temp_dir("append-fallback");
+        let mut cache = Cache::default();
+        let k0 = synth_key(0);
+        let k1 = synth_key(1);
+        cache.insert(k0, vec![1.0; DIM]);
+        cache.insert(k1, vec![2.0; DIM]);
+
+        // Missing file -> append returns Ok(false), persist rewrites full file.
+        let missing = dir.join("missing.vectors");
+        assert!(!cache.append(&missing, &[k1]).unwrap());
+        cache.persist(&missing, &[k1]).unwrap();
+        assert_eq!(fs::read(&missing).unwrap(), cache.encode());
+
+        // Bad magic -> append returns Ok(false), persist rewrites full file.
+        let bad_magic = dir.join("bad_magic.vectors");
+        fs::write(&bad_magic, b"BADMAGIC12345678").unwrap();
+        assert!(!cache.append(&bad_magic, &[k1]).unwrap());
+        cache.persist(&bad_magic, &[k1]).unwrap();
+        assert_eq!(fs::read(&bad_magic).unwrap(), cache.encode());
+
+        // Misaligned length (truncated mid-record) -> append returns Ok(false), persist rewrites.
+        let misaligned = dir.join("misaligned.vectors");
+        let mut bytes = Vec::from(&CACHE_MAGIC[..]);
+        bytes.extend_from_slice(&[0u8; 27]);
+        fs::write(&misaligned, &bytes).unwrap();
+        assert!(!cache.append(&misaligned, &[k1]).unwrap());
+        cache.persist(&misaligned, &[k1]).unwrap();
+        assert_eq!(fs::read(&misaligned).unwrap(), cache.encode());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_trim_and_eviction_safety() {
+        let dir = make_temp_dir("eviction-safety");
+        let path = dir.join("trim.vectors");
+
+        let mut cache = Cache::default();
+        for i in 0..MAX_CACHED as u64 {
+            cache.insert(synth_key(i), vec![i as f32; DIM]);
+        }
+        cache.save(&path).unwrap();
+
+        // Insert 3 more keys to exceed MAX_CACHED.
+        let mut new_keys = Vec::new();
+        for i in MAX_CACHED as u64..(MAX_CACHED as u64 + 3) {
+            let k = synth_key(i);
+            cache.insert(k, vec![i as f32; DIM]);
+            new_keys.push(k);
+        }
+        assert_eq!(cache.order.len(), MAX_CACHED + 3);
+
+        // Reading oldest key (0) and newest key before persist must succeed.
+        let requested = [synth_key(0), synth_key(MAX_CACHED as u64 + 2)];
+        let mut out = Vec::with_capacity(requested.len() * DIM * 4);
+        for key in &requested {
+            for v in &cache.map[key] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        assert_eq!(f32::from_le_bytes(out[0..4].try_into().unwrap()), 0.0);
+        assert_eq!(
+            f32::from_le_bytes(out[DIM * 4..DIM * 4 + 4].try_into().unwrap()),
+            (MAX_CACHED + 2) as f32
+        );
+
+        // Persist trims oldest 3 keys from both order and map and rewrites file.
+        cache.persist(&path, &new_keys).unwrap();
+        assert_eq!(cache.order.len(), MAX_CACHED);
+        assert_eq!(cache.map.len(), MAX_CACHED);
+        assert!(!cache.map.contains_key(&synth_key(0)));
+        assert!(!cache.map.contains_key(&synth_key(2)));
+        assert!(cache.map.contains_key(&synth_key(3)));
+        assert!(cache.map.contains_key(&synth_key(MAX_CACHED as u64 + 2)));
+
+        let reloaded = Cache::load(&path);
+        assert_eq!(reloaded.order.len(), MAX_CACHED);
+        assert_eq!(reloaded.order[0], synth_key(3));
+        assert_eq!(reloaded.order[MAX_CACHED - 1], synth_key(MAX_CACHED as u64 + 2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resident_cache_reuses_same_dir_and_invalidates_on_dir_change() {
+        let _lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir1 = make_temp_dir("dir-change-1");
+        let dir2 = make_temp_dir("dir-change-2");
+
+        let text = "title: Shared | text: Same text in two dirs".to_string();
+        let key = text_key(&text);
+
+        let mut c1 = Cache::default();
+        c1.insert(key, vec![1.25; DIM]);
+        c1.save(&cache_path(&dir1)).unwrap();
+
+        let mut c2 = Cache::default();
+        c2.insert(key, vec![2.5; DIM]);
+        c2.save(&cache_path(&dir2)).unwrap();
+
+        // First call loads dir1 into resident cache.
+        let out1 = embed(&dir1, std::slice::from_ref(&text), &mut |_| {}).unwrap();
+        assert_eq!(f32::from_le_bytes(out1[0..4].try_into().unwrap()), 1.25);
+
+        // Delete dir1's file on disk: second call for dir1 still hits resident memory cache.
+        fs::remove_file(cache_path(&dir1)).unwrap();
+        let out1_cached = embed(&dir1, std::slice::from_ref(&text), &mut |_| {}).unwrap();
+        assert_eq!(out1_cached, out1);
+
+        // Switching to dir2 invalidates resident cache and loads dir2 from disk.
+        let out2 = embed(&dir2, std::slice::from_ref(&text), &mut |_| {}).unwrap();
+        assert_eq!(f32::from_le_bytes(out2[0..4].try_into().unwrap()), 2.5);
+
+        remove_models(&dir1).unwrap();
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn remove_models_clears_resident_state_and_files() {
+        let _lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_dir("remove-clears-state");
+        fs::create_dir_all(dir.join(MODEL_DIR)).unwrap();
+        fs::create_dir_all(dir.join(RUNTIME_DIR)).unwrap();
+
+        let text = "title: Cached | text: Entry".to_string();
+        let mut cache = Cache::default();
+        cache.insert(text_key(&text), vec![3.0; DIM]);
+        cache.save(&cache_path(&dir)).unwrap();
+
+        // Populate resident cache.
+        let _ = embed(&dir, &[text], &mut |_| {}).unwrap();
+        {
+            let state = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(state.cache.is_some());
+        }
+
+        let prev_gen = {
+            let state = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.engine_gen
+        };
+        remove_models(&dir).unwrap();
+
+        {
+            let state = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(state.cache.is_none());
+            assert!(state.engine.is_none());
+            assert_ne!(state.engine_gen, prev_gen);
+        }
+        assert!(!dir.join(MODEL_DIR).exists());
+        assert!(!cache_path(&dir).exists());
+        assert!(!dir.join(RUNTIME_DIR).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_eviction_respects_engine_generation() {
+        let mut state = EmbedderState::new();
+        state.engine_gen = 7;
+        // Stale generation does not clear.
+        assert!(!clear_engine_if_gen(&mut state, 6));
+        assert!(!clear_engine_if_gen(&mut state, 8));
+        // Matching generation clears.
+        assert!(clear_engine_if_gen(&mut state, 7));
+
+        // Verify background eviction thread runs cleanly without deadlocking.
+        let _lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gen = {
+            let mut s = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            s.engine_gen = s.engine_gen.wrapping_add(1);
+            s.engine_gen
+        };
+        spawn_engine_eviction(gen, Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(40));
+        let s = EMBED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(s.engine.is_none());
     }
 }
