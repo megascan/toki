@@ -1,4 +1,5 @@
 import { Store } from "@tauri-apps/plugin-store";
+import { inTauri } from "@/lib/secrets";
 import type { MediaListCollection } from "./types";
 
 const STORE_FILE = "toki-lists.json";
@@ -11,13 +12,19 @@ export type ListCacheSnapshot = {
   collection: MediaListCollection;
 };
 
-async function inTauri(): Promise<boolean> {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
+let storePromise: Promise<Store> | null = null;
+const memoryCache = new Map<number, ListCacheSnapshot | null>();
+const inFlightReads = new Map<number, Promise<ListCacheSnapshot | null>>();
 
 async function getStore(): Promise<Store | null> {
-  if (!(await inTauri())) return null;
-  return Store.load(STORE_FILE);
+  if (!inTauri()) return null;
+  if (!storePromise) {
+    storePromise = Store.load(STORE_FILE).catch((err) => {
+      storePromise = null;
+      throw err;
+    });
+  }
+  return storePromise;
 }
 
 function lsKey(userId: number): string {
@@ -41,20 +48,41 @@ function parseSnapshot(raw: unknown): ListCacheSnapshot | null {
   };
 }
 
+async function readSnapshotFromStorage(userId: number): Promise<ListCacheSnapshot | null> {
+  const store = await getStore();
+  if (!store) {
+    const raw = localStorage.getItem(lsKey(userId));
+    if (!raw) return null;
+    return parseSnapshot(JSON.parse(raw) as unknown);
+  }
+  return parseSnapshot(await store.get<ListCacheSnapshot>(storeKey(userId)));
+}
+
 /** Read a durable snapshot of MediaListCollection for a user (Tauri store or localStorage). */
 export async function getListCache(userId: number): Promise<ListCacheSnapshot | null> {
   if (!Number.isFinite(userId)) return null;
-  try {
-    const store = await getStore();
-    if (!store) {
-      const raw = localStorage.getItem(lsKey(userId));
-      if (!raw) return null;
-      return parseSnapshot(JSON.parse(raw) as unknown);
-    }
-    return parseSnapshot(await store.get<ListCacheSnapshot>(storeKey(userId)));
-  } catch {
-    return null;
-  }
+  if (memoryCache.has(userId)) return memoryCache.get(userId)!;
+  const existing = inFlightReads.get(userId);
+  if (existing) return existing;
+
+  const pending = readSnapshotFromStorage(userId).then(
+    (snap) => {
+      if (inFlightReads.get(userId) === pending) {
+        inFlightReads.delete(userId);
+        memoryCache.set(userId, snap);
+        return snap;
+      }
+      return memoryCache.get(userId) ?? null;
+    },
+    () => {
+      if (inFlightReads.get(userId) === pending) {
+        inFlightReads.delete(userId);
+      }
+      return null;
+    },
+  );
+  inFlightReads.set(userId, pending);
+  return pending;
 }
 
 /** Persist a successful network fetch for offline/fast UI reads. */
@@ -68,6 +96,8 @@ export async function setListCache(
     cachedAt: Date.now(),
     collection,
   };
+  inFlightReads.delete(userId);
+  memoryCache.set(userId, snapshot);
   try {
     const store = await getStore();
     if (!store) {
@@ -84,6 +114,8 @@ export async function setListCache(
 /** Drop one user's list snapshot. */
 export async function clearListCache(userId: number): Promise<void> {
   if (!Number.isFinite(userId)) return;
+  inFlightReads.delete(userId);
+  memoryCache.delete(userId);
   try {
     const store = await getStore();
     if (!store) {
@@ -99,6 +131,8 @@ export async function clearListCache(userId: number): Promise<void> {
 
 /** Clear every stored list snapshot (e.g. on logout). */
 export async function clearAllListCache(): Promise<void> {
+  inFlightReads.clear();
+  memoryCache.clear();
   try {
     const store = await getStore();
     if (!store) {

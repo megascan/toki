@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -58,9 +58,14 @@ export type AnimeListsData = {
 };
 
 type ListsQueryKey = readonly ["anilist", "lists", number | undefined];
+type ListsCacheQueryKey = readonly ["anilist", "lists-cache", number | undefined];
 
 function listsKey(userId: number | undefined): ListsQueryKey {
   return ["anilist", "lists", userId] as const;
+}
+
+function listsCacheKey(userId: number | undefined): ListsCacheQueryKey {
+  return ["anilist", "lists-cache", userId] as const;
 }
 
 function patchCollectionEntry(
@@ -134,7 +139,6 @@ export function useAnimeLists() {
   const { token, viewer, isLocal } = useAuth();
   const userId = viewer?.id;
   const queryClient = useQueryClient();
-  const [cachePlaceholder, setCachePlaceholder] = useState<AnimeListsData | undefined>();
 
   // A local list's show snapshots (airing times, new episodes) refresh in the
   // background from the public catalogue; the list itself never leaves here.
@@ -151,24 +155,22 @@ export function useAnimeLists() {
     };
   }, [isLocal, userId, queryClient]);
 
-  useEffect(() => {
-    if (!userId || isLocal) {
-      setCachePlaceholder(undefined);
-      return;
-    }
-    let cancelled = false;
-    void getListCache(userId).then((snap) => {
-      if (cancelled || !snap) return;
-      setCachePlaceholder({
+  const cacheQuery = useQuery({
+    queryKey: listsCacheKey(userId),
+    queryFn: async (): Promise<AnimeListsData | null> => {
+      const snap = await getListCache(userId!);
+      if (!snap) return null;
+      return {
         collection: snap.collection,
         fromCache: true,
         cachedAt: snap.cachedAt,
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [userId, isLocal]);
+      };
+    },
+    enabled: Boolean(userId) && !isLocal && queryClient.getQueryData(listsKey(userId)) === undefined,
+    staleTime: Infinity,
+    gcTime: Infinity,
+    retry: false,
+  });
 
   return useQuery({
     queryKey: listsKey(userId),
@@ -194,7 +196,7 @@ export function useAnimeLists() {
     },
     enabled: Boolean((token || isLocal) && userId),
     staleTime: 30_000,
-    placeholderData: cachePlaceholder,
+    placeholderData: cacheQuery.data ?? undefined,
   });
 }
 
