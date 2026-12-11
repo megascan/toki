@@ -110,6 +110,7 @@ async function migrateLegacySession(): Promise<void> {
     id,
     name: viewer?.name ?? "You",
     avatar: viewer?.avatar.medium ?? viewer?.avatar.large ?? null,
+    ...(viewer ? { scoreFormat: viewer.mediaListOptions?.scoreFormat ?? null } : {}),
   });
   await clearLegacyToken();
 }
@@ -175,11 +176,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     staleTime: 60_000,
   });
 
-  // Keep the picker's name/avatar fresh (people rename themselves on AniList).
+  // Keep the picker's name/avatar/scoreFormat fresh (people rename themselves on AniList).
   const remoteViewer = viewerQuery.data;
   useEffect(() => {
     if (!remoteViewer || remoteViewer.id !== session?.id) return;
-    upsertProfile({ id: remoteViewer.id, name: remoteViewer.name, avatar: remoteViewer.avatar.medium ?? remoteViewer.avatar.large });
+    upsertProfile({
+      id: remoteViewer.id,
+      name: remoteViewer.name,
+      avatar: remoteViewer.avatar.medium ?? remoteViewer.avatar.large,
+      scoreFormat: remoteViewer.mediaListOptions?.scoreFormat ?? null,
+    });
   }, [remoteViewer, session?.id]);
 
   const leaveProfile = useCallback(() => setSession(null), [setSession]);
@@ -234,7 +240,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         adoptUnscopedLocal(who.id);
         await adoptUnscopedDiscover(who.id).catch(() => undefined);
       }
-      upsertProfile({ id: who.id, name: who.name, avatar: who.avatar.medium ?? who.avatar.large });
+      upsertProfile({
+        id: who.id,
+        name: who.name,
+        avatar: who.avatar.medium ?? who.avatar.large,
+        scoreFormat: who.mediaListOptions?.scoreFormat ?? null,
+      });
       queryClient.setQueryData(["anilist", "viewer", next], who);
       setSession({ id: who.id, token: next });
       return true;
@@ -276,16 +287,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         : null,
     [isLocal, activeProfile],
   );
+  // Offline / initial-launch fallback for AniList profiles until live viewerQuery.data arrives.
+  const fallbackViewer = useMemo<Viewer | null>(
+    () =>
+      !isLocal && activeProfile
+        ? {
+            id: activeProfile.id,
+            name: activeProfile.name,
+            avatar: { large: activeProfile.avatar, medium: activeProfile.avatar },
+            mediaListOptions: { scoreFormat: activeProfile.scoreFormat ?? null },
+          }
+        : null,
+    [isLocal, activeProfile],
+  );
+  const viewer = localViewer ?? viewerQuery.data ?? fallbackViewer;
 
   const value = useMemo<AuthState>(
     () => ({
       token,
       signedIn: session != null,
       isLocal,
-      viewer: localViewer ?? viewerQuery.data ?? null,
+      viewer,
       viewerError: (viewerQuery.error as Error | null) ?? null,
       signInError,
-      ready: bootstrapped && (!token || (!viewerQuery.isLoading && !viewerQuery.isFetching)),
+      ready: bootstrapped && (!token || Boolean(viewer) || !viewerQuery.isLoading),
       profiles,
       activeProfile,
       switchProfile,
@@ -298,11 +323,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       token,
       session,
       isLocal,
-      localViewer,
-      viewerQuery.data,
+      viewer,
       viewerQuery.error,
       viewerQuery.isLoading,
-      viewerQuery.isFetching,
       signInError,
       bootstrapped,
       profiles,

@@ -28,10 +28,22 @@ function storeKey(userId: number): string {
   return `${KEY_PREFIX}${userId}`;
 }
 
-function parseSnapshot(raw: unknown): ListCacheSnapshot | null {
+export function parseSnapshot(raw: unknown): ListCacheSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
   const s = raw as Partial<ListCacheSnapshot>;
   if (typeof s.userId !== "number" || !s.collection || typeof s.collection !== "object") {
+    return null;
+  }
+  const lists = (s.collection as { lists?: unknown }).lists;
+  if (
+    !Array.isArray(lists) ||
+    !lists.every(
+      (g) =>
+        g != null &&
+        typeof g === "object" &&
+        Array.isArray((g as { entries?: unknown }).entries),
+    )
+  ) {
     return null;
   }
   return {

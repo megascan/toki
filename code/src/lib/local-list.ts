@@ -43,11 +43,21 @@ async function store(): Promise<Store | null> {
 
 async function load(profileId: number): Promise<LocalList> {
   const s = await store();
-  const raw = s
-    ? await s.get<LocalList>(storeKey(profileId))
-    : (JSON.parse(localStorage.getItem(LS_PREFIX + profileId) ?? "null") as LocalList | null);
-  if (!raw || !Array.isArray(raw.entries)) return EMPTY();
-  return { version: 1, entries: raw.entries, refreshedAt: raw.refreshedAt ?? 0 };
+  let raw: LocalList | null = null;
+  if (s) {
+    raw = (await s.get<LocalList>(storeKey(profileId))) ?? null;
+  } else {
+    const stored = localStorage.getItem(LS_PREFIX + profileId);
+    if (stored != null) {
+      try {
+        raw = JSON.parse(stored) as LocalList | null;
+      } catch {
+        return EMPTY();
+      }
+    }
+  }
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.entries)) return EMPTY();
+  return { version: 1, entries: raw.entries, refreshedAt: typeof raw.refreshedAt === "number" ? raw.refreshedAt : 0 };
 }
 
 async function save(profileId: number, list: LocalList): Promise<void> {
@@ -223,12 +233,16 @@ export function mergeLocalEntries(
   });
 }
 
-export async function clearLocalList(profileId: number): Promise<void> {
-  const s = await store();
-  if (s) {
-    await s.delete(storeKey(profileId));
-    await s.save();
-  } else localStorage.removeItem(LS_PREFIX + profileId);
+export function clearLocalList(profileId: number): Promise<void> {
+  return withLock(profileId, async () => {
+    const s = await store();
+    if (s) {
+      await s.delete(storeKey(profileId));
+      await s.save();
+    } else {
+      localStorage.removeItem(LS_PREFIX + profileId);
+    }
+  });
 }
 
 // ─── Show snapshots ─────────────────────────────────────────────────────────
@@ -246,15 +260,26 @@ export function refreshLocalMedia(profileId: number, { force = false } = {}): Pr
   const job = (async () => {
     const list = await load(profileId);
     if (!list.entries.length || (!force && Date.now() - list.refreshedAt < REFRESH_MS)) return false;
-    const fresh = new Map((await fetchMediaSummaries(list.entries.map((e) => e.mediaId))).map((m) => [m.id, m]));
+    const requestedIds = [...new Set(list.entries.map((e) => e.mediaId))];
+    const fresh = new Map((await fetchMediaSummaries(requestedIds)).map((m) => [m.id, m]));
+    const allReturned = requestedIds.every((id) => fresh.has(id));
     return withLock(profileId, async () => {
       const current = await load(profileId);
+      if (!current.entries.length) return false;
+      let updated = false;
       const entries = current.entries.map((e) => {
         const m = fresh.get(e.mediaId);
-        return m ? { ...e, media: mediaSummary(m) } : e;
+        if (!m) return e;
+        updated = true;
+        return { ...e, media: mediaSummary(m) };
       });
-      await save(profileId, { ...current, entries, refreshedAt: Date.now() });
-      return true;
+      if (!updated && !allReturned) return false;
+      await save(profileId, {
+        ...current,
+        entries,
+        refreshedAt: allReturned ? Date.now() : current.refreshedAt,
+      });
+      return updated || allReturned;
     });
   })().finally(() => refreshing.delete(profileId));
   refreshing.set(profileId, job);

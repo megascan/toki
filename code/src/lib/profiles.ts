@@ -18,6 +18,7 @@
  * Device-level things (player path, title maps, volume, sidebar) stay shared.
  */
 import { useSyncExternalStore } from "react";
+import type { ScoreFormat } from "@/lib/anilist/types";
 import type { KV } from "@/lib/setup";
 
 export type Profile = {
@@ -27,6 +28,8 @@ export type Profile = {
   kind?: "anilist" | "local";
   name: string;
   avatar: string | null;
+  /** Last known AniList score format so offline launches keep score formatting intact. */
+  scoreFormat?: ScoreFormat | null;
   addedAt: number;
   /** Token expired or was revoked — the profile stays, it just needs a fresh sign-in. */
   signedOut?: boolean;
@@ -82,13 +85,27 @@ export function useProfiles(): Profile[] {
   );
 }
 
-/** Add a profile, or refresh an existing one's name/avatar and mark it signed in. */
-export function upsertProfile(p: { id: number; name: string; avatar: string | null }) {
+/** Add a profile, or refresh an existing one's name/avatar/scoreFormat and mark it signed in. */
+export function upsertProfile(p: { id: number; name: string; avatar: string | null; scoreFormat?: ScoreFormat | null }) {
   const list = read();
   const existing = list.find((x) => x.id === p.id);
   if (existing) {
-    if (existing.name === p.name && existing.avatar === p.avatar && !existing.signedOut) return;
-    write(list.map((x) => (x.id === p.id ? { ...x, name: p.name, avatar: p.avatar, signedOut: false } : x)));
+    const nextScoreFormat = p.scoreFormat !== undefined ? p.scoreFormat : existing.scoreFormat;
+    if (
+      existing.name === p.name &&
+      existing.avatar === p.avatar &&
+      existing.scoreFormat === nextScoreFormat &&
+      !existing.signedOut
+    ) {
+      return;
+    }
+    write(
+      list.map((x) =>
+        x.id === p.id
+          ? { ...x, name: p.name, avatar: p.avatar, scoreFormat: nextScoreFormat, signedOut: false }
+          : x,
+      ),
+    );
   } else {
     write([...list, { ...p, addedAt: Date.now() }]);
   }
