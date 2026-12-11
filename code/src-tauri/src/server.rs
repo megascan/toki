@@ -361,6 +361,7 @@ struct Reply {
     content_type: String,
     body: Vec<u8>,
     cache: &'static str,
+    retry_after: Option<String>,
 }
 
 impl Reply {
@@ -370,6 +371,7 @@ impl Reply {
             content_type: "application/json".into(),
             body: serde_json::to_vec(v).unwrap_or_default(),
             cache: "no-store",
+            retry_after: None,
         }
     }
     fn error(status: u16, msg: impl Into<String>) -> Self {
@@ -405,6 +407,7 @@ fn handle(mut req: Request) {
             content_type: r.content_type.unwrap_or_else(|| "text/plain".into()),
             body: r.body,
             cache: "no-store",
+            retry_after: r.retry_after,
         }
     } else if path == "/api/profiles" {
         Reply::json(200, &host_profiles())
@@ -431,6 +434,11 @@ fn handle(mut req: Request) {
         ("Referrer-Policy", "no-referrer"),
     ] {
         if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            response.add_header(h);
+        }
+    }
+    if let Some(ra) = reply.retry_after {
+        if let Ok(h) = Header::from_bytes(&b"Retry-After"[..], ra.into_bytes()) {
             response.add_header(h);
         }
     }
@@ -687,10 +695,10 @@ fn asset(path: &str) -> Reply {
         // Marks this as the browser-on-another-device build (lib/remote.ts).
         let html = String::from_utf8_lossy(a.bytes())
             .replacen("<head>", "<head><script>window.__TOKI_REMOTE__=1</script>", 1);
-        return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache" };
+        return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache", retry_after: None };
     }
     let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache }
+    Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache, retry_after: None }
 }
 
 #[cfg(test)]

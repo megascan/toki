@@ -22,6 +22,51 @@ const CURL_NAMES: [&str; 5] = ["curl_firefox135", "curl_chrome136", "curl_chrome
 
 static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>> = OnceLock::new();
 
+fn doh_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .build()
+    })
+}
+
+fn doh_query_kind(agent: &ureq::Agent, doh_url: &str, host: &str, kind: &str) -> Result<Vec<IpAddr>, String> {
+    let text = agent
+        .get(doh_url)
+        .query("name", host)
+        .query("type", kind)
+        .set("Accept", "application/dns-json")
+        .call()
+        .map_err(|e| format!("DoH {kind}: {e}"))?
+        .into_string()
+        .map_err(|e| format!("DoH {kind}: {e}"))?;
+    let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("DoH {kind}: {e}"))?;
+    // Answer also carries CNAME records; only addresses parse as IpAddr.
+    Ok(body["Answer"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["data"].as_str()?.parse::<IpAddr>().ok())
+        .collect())
+}
+
+fn doh_lookup_with_url(agent: &ureq::Agent, doh_url: &str, host: &str) -> Result<Vec<IpAddr>, String> {
+    let mut ips = Vec::new();
+    let mut last_err = None;
+    for kind in ["A", "AAAA"] {
+        match doh_query_kind(agent, doh_url, host, kind) {
+            Ok(found) => ips.extend(found),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if ips.is_empty() {
+        return Err(last_err.unwrap_or_else(|| format!("DoH: no address for {host}")));
+    }
+    Ok(ips)
+}
+
 fn doh_lookup(host: &str) -> Result<Vec<IpAddr>, String> {
     let cache = CACHE.get_or_init(Default::default);
     if let Some((at, ips)) = cache.lock().ok().and_then(|c| c.get(host).cloned()) {
@@ -29,31 +74,7 @@ fn doh_lookup(host: &str) -> Result<Vec<IpAddr>, String> {
             return Ok(ips);
         }
     }
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
-    let mut ips = Vec::new();
-    for kind in ["A", "AAAA"] {
-        let text = agent
-            .get(DOH_URL)
-            .query("name", host)
-            .query("type", kind)
-            .set("Accept", "application/dns-json")
-            .call()
-            .map_err(|e| format!("DoH: {e}"))?
-            .into_string()
-            .map_err(|e| format!("DoH: {e}"))?;
-        let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("DoH: {e}"))?;
-        // Answer also carries CNAME records; only addresses parse as IpAddr.
-        ips.extend(
-            body["Answer"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|a| a["data"].as_str()?.parse::<IpAddr>().ok()),
-        );
-    }
-    if ips.is_empty() {
-        return Err(format!("DoH: no address for {host}"));
-    }
+    let ips = doh_lookup_with_url(doh_agent(), DOH_URL, host)?;
     if let Ok(mut c) = cache.lock() {
         c.insert(host.to_string(), (Instant::now(), ips.clone()));
     }
@@ -76,7 +97,13 @@ fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
 /// Agent for stream traffic (playlists, segments).
 pub fn stream_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().resolver(resolve).build())
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .resolver(resolve)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(15))
+            .build()
+    })
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -124,11 +151,80 @@ pub fn ani_cli_path_env() -> Option<std::ffi::OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn spawn_mock_doh(handler: impl Fn(&str) -> (u16, String) + Send + 'static, expected_requests: usize) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock doh");
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = handler(first_line);
+                let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}/dns-query"), handle)
+    }
 
     #[test]
     fn literals_skip_doh() {
         assert_eq!(resolve("127.0.0.1:80").unwrap(), vec!["127.0.0.1:80".parse().unwrap()]);
         assert!(resolve("[::1]:80").unwrap().iter().all(|a| a.ip().is_loopback()));
+    }
+
+    #[test]
+    fn doh_retains_ipv4_when_aaaa_fails() {
+        let (url, handle) = spawn_mock_doh(
+            |line| {
+                if line.contains("type=A&") || line.contains("type=A ") {
+                    (200, r#"{"Answer":[{"data":"1.2.3.4"}]}"#.to_string())
+                } else {
+                    (500, "upstream failure".to_string())
+                }
+            },
+            2,
+        );
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+        let ips = doh_lookup_with_url(&agent, &url, "cdn.example").expect("should keep A record");
+        assert_eq!(ips, vec!["1.2.3.4".parse::<IpAddr>().unwrap()]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn doh_retains_ipv6_when_a_fails() {
+        let (url, handle) = spawn_mock_doh(
+            |line| {
+                if line.contains("type=AAAA") {
+                    (200, r#"{"Answer":[{"data":"2001:db8::1"}]}"#.to_string())
+                } else {
+                    (200, "not-json".to_string())
+                }
+            },
+            2,
+        );
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+        let ips = doh_lookup_with_url(&agent, &url, "cdn.example").expect("should keep AAAA record");
+        assert_eq!(ips, vec!["2001:db8::1".parse::<IpAddr>().unwrap()]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn doh_errors_when_both_a_and_aaaa_fail() {
+        let (url, handle) = spawn_mock_doh(|_| (500, "fail".to_string()), 2);
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+        assert!(doh_lookup_with_url(&agent, &url, "cdn.example").is_err());
+        handle.join().unwrap();
     }
 
     #[test]
