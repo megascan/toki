@@ -40,6 +40,14 @@ function valid(v: unknown): ResumePoint | null {
     : null;
 }
 
+function normalizeIds(mediaIds: readonly number[]): number[] {
+  const unique = new Set<number>();
+  for (const id of mediaIds) {
+    if (Number.isInteger(id) && id > 0) unique.add(id);
+  }
+  return Array.from(unique).sort((a, b) => a - b);
+}
+
 export async function getResume(mediaId: number): Promise<ResumePoint | null> {
   try {
     if (inRemote()) return valid(await remoteInvoke("resume_get", { mediaId }));
@@ -49,6 +57,55 @@ export async function getResume(mediaId: number): Promise<ResumePoint | null> {
     return valid(await (await Store.load(STORE)).get(k));
   } catch {
     return null;
+  }
+}
+
+export async function getResumes(mediaIds: readonly number[]): Promise<Record<number, ResumePoint>> {
+  const ids = normalizeIds(mediaIds);
+  if (!ids.length) return {};
+  try {
+    if (inRemote()) {
+      const raw = await remoteInvoke<Record<string, unknown> | null>("resume_get_many", { mediaIds: ids });
+      const out: Record<number, ResumePoint> = {};
+      if (raw && typeof raw === "object") {
+        for (const id of ids) {
+          const point = valid(raw[String(id)]);
+          if (point) out[id] = point;
+        }
+      }
+      return out;
+    }
+    const profile = getActiveProfileId();
+    if (profile == null) return {};
+    if (!inTauri()) {
+      const out: Record<number, ResumePoint> = {};
+      for (const id of ids) {
+        const raw = localStorage.getItem(`${LS_PREFIX}resume:${profile}:${id}`);
+        if (!raw) continue;
+        try {
+          const point = valid(JSON.parse(raw));
+          if (point) out[id] = point;
+        } catch {
+          // ignore malformed entry
+        }
+      }
+      return out;
+    }
+    const store = await Store.load(STORE);
+    const entries = await store.entries();
+    const prefix = `resume:${profile}:`;
+    const wanted = new Set(ids);
+    const out: Record<number, ResumePoint> = {};
+    for (const [k, v] of entries) {
+      if (!k.startsWith(prefix)) continue;
+      const id = Number(k.slice(prefix.length));
+      if (!Number.isInteger(id) || !wanted.has(id)) continue;
+      const point = valid(v);
+      if (point) out[id] = point;
+    }
+    return out;
+  } catch {
+    return {};
   }
 }
 
@@ -86,6 +143,10 @@ export function resumeQueryKey(mediaId: number) {
   return ["resume", getActiveProfileId(), mediaId] as const;
 }
 
+export function resumesQueryKey(mediaIds: readonly number[]) {
+  return ["resumes", getActiveProfileId(), normalizeIds(mediaIds)] as const;
+}
+
 /** Always refetched on mount/focus, so a phone sees what the computer just saved. */
 export function useResume(mediaId: number | null | undefined) {
   return useQuery({
@@ -98,11 +159,26 @@ export function useResume(mediaId: number | null | undefined) {
   });
 }
 
+/** Batch lookup for shelves — one store/HTTP read instead of one per card. */
+export function useResumes(mediaIds: readonly number[]) {
+  const ids = normalizeIds(mediaIds);
+  const profile = getActiveProfileId();
+  return useQuery({
+    queryKey: ["resumes", profile, ids] as const,
+    queryFn: () => getResumes(ids),
+    enabled: ids.length > 0 && (inRemote() || profile != null),
+    staleTime: 0,
+    refetchOnWindowFocus: "always",
+    gcTime: 5 * 60_000,
+  });
+}
+
 export function useSetResume() {
   const qc = useQueryClient();
   return async (mediaId: number, point: ResumePoint | null) => {
     qc.setQueryData(resumeQueryKey(mediaId), point);
     await setResume(mediaId, point);
+    void qc.invalidateQueries({ queryKey: ["resumes", getActiveProfileId()] });
   };
 }
 
