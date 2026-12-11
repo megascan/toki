@@ -399,6 +399,7 @@ const NEUTRAL = new Set(["season", "part", "cour", "arc", "movie", "film", "spec
 const ENGLISH = new Set(["the", "of", "a", "an", "and", "in", "on", "to", "my", "is", "with", "from", "for", "i", "you", "your", "me", "we", "at", "as", "be", "not", "how", "why", "what", "who", "this", "that", "into", "world", "story", "love", "life", "lord", "king", "hero", "girl", "girls", "boy", "demon", "sword", "magic", "school", "academy", "beyond", "end"]);
 /** Function words of other languages AniList synonyms commonly use. */
 const FOREIGN = new Set(["le", "la", "les", "des", "du", "de", "el", "los", "las", "und", "der", "die", "das", "il", "di", "del", "une", "un"]);
+// eslint-disable-next-line no-control-regex -- intentionally checks Latin + ASCII control range
 const NON_LATIN = /[^\u0000-ɏ‘-‟…]/;
 
 const words = (s: string) =>
