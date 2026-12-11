@@ -224,7 +224,7 @@ async function readText(file: File): Promise<string> {
 }
 
 export async function parseImportFile(file: File): Promise<ParsedImport> {
-  const text = (await readText(file)).replace(/^﻿/, "").trim();
+  const text = (await readText(file)).replace(/^\uFEFF/, "").trim();
   if (text.startsWith("{")) return parseBackup(text);
   if (/<myanimelist[\s>]/.test(text)) return parseMalXml(text);
   throw new Error("Toki can read its own backups (.json) and MyAnimeList exports (.xml). This file is neither.");

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { MoveToAniListPanel } from "@/components/ListTransfer";
 import { beginOAuthLogin } from "@/lib/anilist/auth";
 import { useAuth } from "@/lib/auth-context";
@@ -107,6 +107,22 @@ export function OnboardingPage({
     () => new Map(profiles.filter((p) => !p.signedOut).map((p) => [p.id, p.name] as const)),
   );
 
+  /** Someone is now active (signed in, or a local profile was made): finish their setup. */
+  const afterIdentity = useCallback(
+    (gate: "signin" | "local") => {
+      if (firstRun) {
+        setStep("done");
+        return;
+      }
+      // Now we know who it is: run the setup steps this person hasn't done.
+      const pending = missingSteps().map((s) => s.id);
+      const nextOrder: StepId[] = [...order.slice(0, order.indexOf(gate) + 1), ...pending, "done"];
+      setOrder(nextOrder);
+      setStep(nextOrder[nextOrder.indexOf(gate) + 1]);
+    },
+    [firstRun, order],
+  );
+
   // Token arrives via deep link (DeepLinkBridge) or paste; advance once AniList knows who you are.
   useEffect(() => {
     if (step !== "signin" || !token || !viewer || token === startToken.current) return;
@@ -124,20 +140,7 @@ export function OnboardingPage({
     // Proved it's them on AniList — that's enough to drop a forgotten PIN.
     if (mode.kind === "reauth" && mode.resetPin && viewer.id === mode.id) void setProfilePin(mode.id, null);
     afterIdentity("signin");
-  }, [step, token, viewer, mode.kind, firstRun, known, order]);
-
-  /** Someone is now active (signed in, or a local profile was made): finish their setup. */
-  function afterIdentity(gate: "signin" | "local") {
-    if (firstRun) {
-      setStep("done");
-      return;
-    }
-    // Now we know who it is: run the setup steps this person hasn't done.
-    const pending = missingSteps().map((s) => s.id);
-    const nextOrder: StepId[] = [...order.slice(0, order.indexOf(gate) + 1), ...pending, "done"];
-    setOrder(nextOrder);
-    setStep(nextOrder[nextOrder.indexOf(gate) + 1]);
-  }
+  }, [step, token, viewer, mode, known, afterIdentity]);
 
   /** Swap the sign-in step for the local-profile step (or back), then go there. */
   function chooseGate(gate: "signin" | "local") {

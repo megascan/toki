@@ -232,7 +232,7 @@ export function useAllEntries() {
   const query = useEntriesByStatus();
   const all = useMemo(
     () => query.statusOrder.flatMap((s) => query.byStatus.get(s) ?? []),
-    // byStatus is rebuilt from query.data on every render; key off the data instead.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- byStatus is rebuilt from query.data on every render; key off query.data instead
     [query.data],
   );
   return { ...query, all };
