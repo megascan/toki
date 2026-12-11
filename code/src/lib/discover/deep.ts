@@ -15,6 +15,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { useAllEntries } from "@/lib/anilist/hooks";
 import { useAuth } from "@/lib/auth-context";
 import { formatAllowed, usePrefs } from "@/lib/prefs";
+import { sleep } from "@/lib/utils";
 import { rankCandidates, type Scored } from "./engine";
 import { fetchDeepCandidates, GEM_MAX_POPULARITY, GEM_MIN_SCORE, type CandidateMedia } from "./fetch";
 import { useDiscover } from "./hooks";
@@ -28,8 +29,6 @@ const PACE_MS = 350;
 
 export type DeepPick = Scored<CandidateMedia> & { gem: boolean };
 type Cursor = { step: number; exhausted: string[] };
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Step k → lane, tag, page. Lanes alternate every step (so hidden gems mix in

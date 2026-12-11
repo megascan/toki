@@ -10,7 +10,6 @@ import { ExploreCard, PickCard } from "@/components/picks";
 import { SynopsisProgress } from "@/components/TasteModel";
 import { SectionHeading, Shelf } from "@/components/Shelf";
 import { formatAllowed, usePrefs } from "@/lib/prefs";
-import { formatTimeAgo } from "@/lib/time";
 import {
   useBackfillPickTitles,
   useDiscover,
@@ -19,15 +18,7 @@ import {
   useScanState,
   useVisiblePicks,
 } from "@/lib/discover/hooks";
-import type { ScanPhase } from "@/lib/discover/scan";
-
-const PHASE_TEXT: Record<ScanPhase, string> = {
-  taste: "Reading your taste…",
-  candidates: "Scanning airing & upcoming…",
-  learning: "Reading synopses…",
-  ranking: "Ranking matches…",
-  delivering: "Sending to Discord…",
-};
+import { formatScanStatus } from "@/lib/discover/scan";
 
 const CARD = "w-[360px] max-w-[85cqw] shrink-0";
 
@@ -49,14 +40,12 @@ export function ForYouSection({ i }: { i: number }) {
   const last = data?.lastScan;
   const newCount = feed.newCount;
 
-  const status =
-    running && phase
-      ? phase === "learning" && progress?.total
-        ? `Reading synopses ${progress.done}/${progress.total}…`
-        : PHASE_TEXT[phase]
-      : last
-        ? `Scanned ${formatTimeAgo(last.finishedAt)}`
-        : "Never scanned";
+  const status = formatScanStatus({
+    running,
+    phase,
+    progress,
+    lastFinishedAt: last?.finishedAt,
+  });
 
   const actions = (
     <>

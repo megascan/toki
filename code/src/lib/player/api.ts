@@ -7,6 +7,7 @@
 
 import { Store } from "@tauri-apps/plugin-store";
 import { inRemote, remoteInvoke } from "@/lib/remote";
+import { inTauri } from "@/lib/secrets";
 import {
   chooseHit,
   EPISODE_SUFFIX,
@@ -95,18 +96,14 @@ const LS_PREFIX = "toki:player:map:";
 
 const NOT_FOUND: BinStatus = { found: false };
 
-function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
 /** The desktop app, or a phone paired with it (server mode runs the same commands). */
 function hasPlayer(): boolean {
-  return isTauri() || inRemote();
+  return inTauri() || inRemote();
 }
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (inRemote()) return remoteInvoke<T>(cmd, args);
-  if (!isTauri()) {
+  if (!inTauri()) {
     throw new Error("Player commands require the desktop app (Tauri).");
   }
   const { invoke: inv } = await import("@tauri-apps/api/core");
@@ -472,7 +469,7 @@ const remoteMapStore: MapStore = {
 
 async function mapStore(): Promise<MapStore | null> {
   if (inRemote()) return remoteMapStore;
-  if (!isTauri()) return null;
+  if (!inTauri()) return null;
   return Store.load(MAP_STORE);
 }
 
