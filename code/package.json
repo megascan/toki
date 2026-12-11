@@ -25,6 +25,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "hls.js": "1.6.15",
+    "jassub": "^2.5.38",
     "lucide-react": "^1.42.0",
     "qrcode-generator": "^2.0.4",
     "react": "^19.1.0",

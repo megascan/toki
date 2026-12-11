@@ -105,6 +105,8 @@ impl Drop for Running {
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(test)]
+static TEST_DIST: Mutex<Option<PathBuf>> = Mutex::new(None);
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -661,12 +663,25 @@ fn manifest(key: Option<&str>) -> Reply {
     }
 }
 
+/// Override MIME types for web assets that browsers enforce strictly under
+/// `X-Content-Type-Options: nosniff` (WASM streaming compilation, ES module
+/// workers, and bundled fallback fonts).
+fn asset_mime(path: &str, fallback: &str) -> String {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "wasm" => "application/wasm".into(),
+        "js" | "mjs" => "text/javascript; charset=utf-8".into(),
+        "woff2" => "font/woff2".into(),
+        "woff" => "font/woff".into(),
+        "ttf" => "font/ttf".into(),
+        "otf" => "font/otf".into(),
+        _ => fallback.to_string(),
+    }
+}
+
 /// The frontend build (embedded in release; read from `frontendDist` in dev,
 /// so run `npm run build` once first). Unknown paths fall back to index.html.
 fn asset(path: &str) -> Reply {
-    let Some(app) = APP.get() else {
-        return Reply::error(503, "starting");
-    };
     // Dev builds read dist/ straight off disk and don't drop `..` (release
     // assets are embedded, so this only bites there — but it's on the LAN).
     if path.split(['/', '\\']).any(|seg| seg == ".." || seg.contains('%')) {
@@ -676,21 +691,41 @@ fn asset(path: &str) -> Reply {
     // Release builds fall back to it on their own; dev builds don't.
     let is_file = path.rsplit('/').next().is_some_and(|last| last.contains('.'));
     let path = if is_file { path } else { "/index.html" };
-    let Some(a) = app.asset_resolver().get(path.to_string()) else {
-        return Reply::error(
-            404,
-            "Toki's UI isn't built. Run `npm run build` in code/ (dev builds read dist/).",
-        );
+    let (bytes, raw_mime) = if let Some(app) = APP.get() {
+        let Some(a) = app.asset_resolver().get(path.to_string()) else {
+            return Reply::error(
+                404,
+                "Toki's UI isn't built. Run `npm run build` in code/ (dev builds read dist/).",
+            );
+        };
+        (a.bytes().to_vec(), a.mime_type().to_string())
+    } else {
+        #[cfg(test)]
+        {
+            let dir = TEST_DIST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(dir) = dir else {
+                return Reply::error(503, "starting");
+            };
+            let rel = path.trim_start_matches('/');
+            let Ok(bytes) = std::fs::read(dir.join(rel)) else {
+                return Reply::error(404, "not found");
+            };
+            (bytes, "application/octet-stream".into())
+        }
+        #[cfg(not(test))]
+        {
+            return Reply::error(503, "starting");
+        }
     };
-    let mime = a.mime_type().to_string();
+    let mime = asset_mime(path, &raw_mime);
     if mime.starts_with("text/html") {
         // Marks this as the browser-on-another-device build (lib/remote.ts).
-        let html = String::from_utf8_lossy(a.bytes())
+        let html = String::from_utf8_lossy(&bytes)
             .replacen("<head>", "<head><script>window.__TOKI_REMOTE__=1</script>", 1);
         return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache" };
     }
     let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache }
+    Reply { status: 200, content_type: mime, body: bytes, cache }
 }
 
 #[cfg(test)]
@@ -819,5 +854,100 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[test]
+    fn asset_mimes_for_wasm_workers_and_fonts() {
+        assert_eq!(asset_mime("/assets/jassub-worker.wasm", "application/octet-stream"), "application/wasm");
+        assert_eq!(asset_mime("/assets/worker.js", "text/plain"), "text/javascript; charset=utf-8");
+        assert_eq!(asset_mime("/assets/default.woff2", "application/octet-stream"), "font/woff2");
+        assert_eq!(asset_mime("/assets/fallback.ttf", "application/octet-stream"), "font/ttf");
+        assert_eq!(asset_mime("/index.html", "text/html"), "text/html");
+    }
+
+    #[test]
+    fn lan_server_serves_raw_ass_and_wasm_assets() {
+        let _serial = stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "m".repeat(22);
+        *CONFIG.lock().unwrap() = Some(Config {
+            enabled: true,
+            port: 0,
+            pairings: vec![Pairing {
+                key: key.clone(),
+                profile: SharedProfile { id: 888_888_888, name: "LAN".into(), avatar: None },
+                seed: HashMap::new(),
+            }],
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("toki-server-test-{}", std::process::id()));
+        let assets_dir = tmp_dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(assets_dir.join("jassub-worker.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(assets_dir.join("worker.js"), b"export {};").unwrap();
+        std::fs::write(assets_dir.join("default.woff2"), b"wOF2").unwrap();
+        *TEST_DIST.lock().unwrap() = Some(tmp_dir.clone());
+
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        start(port).expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+
+        // Bundled .wasm, .js, and font assets serve with accurate MIME types.
+        let wasm_resp = ureq::get(&format!("{base}/assets/jassub-worker.wasm")).call().expect("wasm asset");
+        assert_eq!(wasm_resp.header("content-type"), Some("application/wasm"));
+        assert_eq!(wasm_resp.header("x-content-type-options"), Some("nosniff"));
+
+        let js_resp = ureq::get(&format!("{base}/assets/worker.js")).call().expect("js asset");
+        assert_eq!(js_resp.header("content-type"), Some("text/javascript; charset=utf-8"));
+
+        let font_resp = ureq::get(&format!("{base}/assets/default.woff2")).call().expect("font asset");
+        assert_eq!(font_resp.header("content-type"), Some("font/woff2"));
+
+        // Fake CDN serving an ASS subtitle.
+        let ass = "[Script Info]\nTitle: LAN\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(50,50)}Sign\nDialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,Line\n";
+        let cdn = Server::http("127.0.0.1:0").unwrap();
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let ass_bytes = ass.as_bytes().to_vec();
+        thread::spawn(move || {
+            for req in cdn.incoming_requests().take(2) {
+                let _ = req.respond(Response::from_data(ass_bytes.clone()));
+            }
+        });
+
+        let embedded: Value = serde_json::from_str(
+            &ureq::post(&format!("{base}/api/invoke/player_play_embedded"))
+                .set("X-Toki-Key", &key)
+                .send_string(
+                    &json!({
+                        "args": {
+                            "url": format!("http://127.0.0.1:{cdn_port}/x/index.m3u8"),
+                            "subtitleUrl": format!("http://127.0.0.1:{cdn_port}/sub.ass")
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+                .into_string()
+                .unwrap(),
+        )
+        .unwrap();
+        let sub_url = embedded["subtitleUrl"].as_str().expect("subtitleUrl");
+        assert!(sub_url.starts_with(&format!("{base}/p/")), "{sub_url}");
+
+        // ?format=raw forwards through /p/* and returns raw ASS.
+        let raw_resp = ureq::get(&format!("{sub_url}?format=raw")).call().expect("lan raw ass");
+        assert_eq!(raw_resp.header("content-type"), Some("text/x-ssa; charset=utf-8"));
+        assert_eq!(raw_resp.into_string().unwrap(), ass);
+
+        // Default /p/* subtitle route still returns WebVTT fallback.
+        let vtt_resp = ureq::get(sub_url).call().expect("lan vtt");
+        assert_eq!(vtt_resp.header("content-type"), Some("text/vtt; charset=utf-8"));
+        let vtt_body = vtt_resp.into_string().unwrap();
+        assert!(vtt_body.starts_with("WEBVTT\n\n"), "{vtt_body}");
+        assert!(vtt_body.contains("Line"), "{vtt_body}");
+
+        stream_proxy::stop_proxy();
+        stop();
+        *TEST_DIST.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
