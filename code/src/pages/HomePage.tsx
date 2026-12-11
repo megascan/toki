@@ -21,7 +21,7 @@ import {
 } from "@/components/anime";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
 import { Img } from "@/components/Img";
-import { formatClock, useResume } from "@/lib/player/resume";
+import { formatClock, useResumes, type ResumePoint } from "@/lib/player/resume";
 import { MarkWatchedButton, canMarkNext } from "@/components/MarkWatched";
 import { SectionHeading, Shelf } from "@/components/Shelf";
 import { mediaDisplayTitle, type TrendingCover } from "@/lib/anilist/api";
@@ -80,6 +80,9 @@ export function HomePage() {
 
   // Nothing in progress → offer the backlog instead, so Home still has a next step.
   const continueList = continueRows.length ? continueRows : planning;
+  const visibleContinue = useMemo(() => continueList.slice(0, 24), [continueList]);
+  const continueMediaIds = useMemo(() => visibleContinue.map((e) => e.media.id), [visibleContinue]);
+  const { data: resumes } = useResumes(continueMediaIds);
 
   const waiting = continueRows.reduce((n, e) => n + newEpisodes(e), 0);
   const waitingShows = continueRows.filter((e) => newEpisodes(e) > 0).length;
@@ -127,8 +130,8 @@ export function HomePage() {
                   count={continueList.length}
                   action={<ViewAll status={continueRows.length ? "CURRENT" : "PLANNING"} />}
                 >
-                  {continueList.slice(0, 24).map((e) => (
-                    <ContinueCard key={e.id} entry={e} />
+                  {visibleContinue.map((e) => (
+                    <ContinueCard key={e.id} entry={e} resume={resumes?.[e.media.id] ?? null} />
                   ))}
                 </Shelf>
               ) : null}
@@ -210,7 +213,7 @@ function Greeting({ viewer, subtitle }: { viewer: Viewer | null; subtitle: strin
 
 // ─── Continue watching shelf ────────────────────────────────────────────────────
 
-function ContinueCard({ entry }: { entry: MediaListEntry }) {
+function ContinueCard({ entry, resume }: { entry: MediaListEntry; resume: ResumePoint | null }) {
   const title = mediaDisplayTitle(entry.media);
   const ratio = progressRatio(entry);
   const fresh = newEpisodes(entry);
@@ -218,7 +221,6 @@ function ContinueCard({ entry }: { entry: MediaListEntry }) {
   const art = entry.media.bannerImage ?? entry.media.coverImage.large;
   const hover = useAnimeHoverCard(entry.media);
   // Mid-way through the next episode (here or on another device)?
-  const resume = useResume(entry.media.id).data;
   const midway = resume && resume.episode > entry.progress && resume.duration > 0 ? resume : null;
 
   return (
