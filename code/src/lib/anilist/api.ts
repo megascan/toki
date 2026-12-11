@@ -104,6 +104,7 @@ query MediaListCollection($userId: Int, $type: MediaType) {
     }
     lists {
       name
+      status
       isCustomList
       isSplitCompletedList
       entries { ${ENTRY_FIELDS} }

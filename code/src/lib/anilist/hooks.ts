@@ -5,6 +5,7 @@ import {
   useMutation,
   useQuery,
   useQueryClient,
+  type QueryClient,
 } from "@tanstack/react-query";
 import {
   deleteMediaListEntry,
@@ -24,10 +25,16 @@ import {
   fetchCategoryArt,
   type BrowseFilters,
 } from "@/lib/anilist/browse";
+import { AniListError } from "@/lib/anilist/client";
+import {
+  findMediaIdInCollection,
+  patchCollectionEntry,
+  removeCollectionEntry,
+  type AnimeListsData,
+} from "@/lib/anilist/collection-cache";
 import { getListCache, setListCache } from "@/lib/anilist/list-cache";
 import type {
   Media,
-  MediaListCollection,
   MediaListEntry,
   MediaListStatus,
 } from "@/lib/anilist/types";
@@ -49,85 +56,94 @@ const STATUS_ORDER: MediaListStatus[] = [
   "DROPPED",
 ];
 
-/** Query payload: live collection plus cache provenance for offline UI. */
-export type AnimeListsData = {
-  collection: MediaListCollection;
-  /** True when this payload came from durable local cache after a network failure (or as placeholder). */
-  fromCache: boolean;
-  cachedAt: number | null;
-};
+export type { AnimeListsData };
 
 type ListsQueryKey = readonly ["anilist", "lists", number | undefined];
+type EntryQueryKey = readonly ["anilist", "entry", number | undefined, number];
 
 function listsKey(userId: number | undefined): ListsQueryKey {
   return ["anilist", "lists", userId] as const;
 }
 
-function patchCollectionEntry(
-  data: AnimeListsData | undefined,
-  entryId: number | undefined,
-  mediaId: number | undefined,
-  patch: Partial<MediaListEntry>,
-  serverEntry?: MediaListEntry,
-): AnimeListsData | undefined {
-  if (!data) return data;
-  const lists = data.collection.lists.map((group) => {
-    let entries = group.entries.map((e) => {
-      const match =
-        (entryId != null && e.id === entryId) ||
-        (mediaId != null && e.mediaId === mediaId);
-      if (!match) return e;
-      if (serverEntry) return { ...serverEntry, media: serverEntry.media ?? e.media };
-      return { ...e, ...patch, media: e.media };
-    });
-
-    // New entry (add from search) — only when we have a full server entry
-    if (
-      serverEntry &&
-      mediaId != null &&
-      !group.entries.some((e) => e.mediaId === mediaId || e.id === serverEntry.id) &&
-      group.name &&
-      !group.isCustomList
-    ) {
-      // AniList groups by status name; match loosely
-      const statusName = (serverEntry.status || "").toLowerCase();
-      const groupName = group.name.toLowerCase();
-      if (
-        groupName.includes(statusName) ||
-        (serverEntry.status === "CURRENT" && groupName.includes("watching")) ||
-        (serverEntry.status === "PLANNING" && groupName.includes("plan")) ||
-        (serverEntry.status === "COMPLETED" && groupName.includes("complet"))
-      ) {
-        entries = [serverEntry, ...entries];
-      }
-    }
-
-    return { ...group, entries };
-  });
-
-  return {
-    ...data,
-    collection: { ...data.collection, lists },
-    fromCache: false,
-  };
+function entryKey(userId: number | undefined, mediaId: number): EntryQueryKey {
+  return ["anilist", "entry", userId, mediaId] as const;
 }
 
-function removeCollectionEntry(
-  data: AnimeListsData | undefined,
+let mutationSeqCounter = 0;
+const mutationSeqByClient = new WeakMap<QueryClient, Map<string, number>>();
+
+function getSeqMap(queryClient: QueryClient): Map<string, number> {
+  let map = mutationSeqByClient.get(queryClient);
+  if (!map) {
+    map = new Map();
+    mutationSeqByClient.set(queryClient, map);
+  }
+  return map;
+}
+
+function entrySeqKeys(
+  userId: number | undefined,
+  entryId: number | undefined,
+  mediaId: number | undefined,
+): string[] {
+  const keys: string[] = [];
+  const scope = userId ?? "anon";
+  if (entryId != null) keys.push(`entry:${scope}:${entryId}`);
+  if (mediaId != null) keys.push(`media:${scope}:${mediaId}`);
+  return keys;
+}
+
+function claimMutationToken(queryClient: QueryClient, keys: string[]): number {
+  const token = ++mutationSeqCounter;
+  const map = getSeqMap(queryClient);
+  for (const key of keys) map.set(key, token);
+  return token;
+}
+
+function isLatestMutation(
+  queryClient: QueryClient,
+  keys: string[],
+  token: number,
+): boolean {
+  const map = getSeqMap(queryClient);
+  for (const key of keys) {
+    const current = map.get(key);
+    if (current != null && current > token) return false;
+  }
+  return true;
+}
+
+function isOnline(): boolean {
+  return typeof navigator === "undefined" || navigator.onLine !== false;
+}
+
+function shouldReconcileError(err: unknown): boolean {
+  return err instanceof AniListError && err.status !== 429 && isOnline();
+}
+
+function reconcileOnError(
+  queryClient: QueryClient,
+  userId: number | undefined,
+  mediaId: number | undefined,
+): void {
+  void queryClient.invalidateQueries({ queryKey: listsKey(userId) });
+  if (mediaId != null) {
+    void queryClient.invalidateQueries({ queryKey: entryKey(userId, mediaId) });
+  }
+}
+
+function findMediaIdInEntryCache(
+  queryClient: QueryClient,
+  userId: number | undefined,
   entryId: number,
-): AnimeListsData | undefined {
-  if (!data) return data;
-  return {
-    ...data,
-    collection: {
-      ...data.collection,
-      lists: data.collection.lists.map((g) => ({
-        ...g,
-        entries: g.entries.filter((e) => e.id !== entryId),
-      })),
-    },
-    fromCache: false,
-  };
+): number | undefined {
+  const entries = queryClient.getQueriesData<MediaListEntry | null>({
+    queryKey: ["anilist", "entry", userId],
+  });
+  for (const [, entry] of entries) {
+    if (entry && entry.id === entryId) return entry.mediaId;
+  }
+  return undefined;
 }
 
 export function useAnimeLists() {
@@ -346,14 +362,21 @@ export function useSaveListEntry() {
           saveLocalEntry(userId!, input, input.mediaId ? queryClient.getQueryData<Media>(["anilist", "media", input.mediaId]) : null)
         : saveMediaListEntry(token!, input),
     onMutate: async (input) => {
-      await queryClient.cancelQueries({ queryKey: ["anilist", "lists"] });
-      await queryClient.cancelQueries({ queryKey: ["anilist", "entry"] });
-
       const listsKeyFull = listsKey(userId);
+      await queryClient.cancelQueries({ queryKey: listsKeyFull });
+
       const prevLists = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
-      const entryKey = ["anilist", "entry", userId, input.mediaId] as const;
-      const prevEntry = input.mediaId
-        ? queryClient.getQueryData<MediaListEntry | null>(entryKey)
+      const mediaId = input.mediaId ?? findMediaIdInCollection(prevLists, input.id);
+      const entryKeyFull = mediaId != null ? entryKey(userId, mediaId) : undefined;
+      if (entryKeyFull) {
+        await queryClient.cancelQueries({ queryKey: entryKeyFull });
+      }
+
+      const seqKeys = entrySeqKeys(userId, input.id, mediaId);
+      const seqToken = claimMutationToken(queryClient, seqKeys);
+
+      const prevEntry = entryKeyFull
+        ? queryClient.getQueryData<MediaListEntry | null>(entryKeyFull)
         : undefined;
 
       const optimisticPatch: Partial<MediaListEntry> = {
@@ -367,46 +390,58 @@ export function useSaveListEntry() {
       if (prevLists) {
         queryClient.setQueryData(
           listsKeyFull,
-          patchCollectionEntry(prevLists, input.id, input.mediaId, optimisticPatch),
+          patchCollectionEntry(prevLists, input.id, mediaId, optimisticPatch),
         );
       }
 
-      if (input.mediaId != null && prevEntry) {
-        queryClient.setQueryData(entryKey, { ...prevEntry, ...optimisticPatch });
+      if (entryKeyFull && prevEntry) {
+        queryClient.setQueryData(entryKeyFull, { ...prevEntry, ...optimisticPatch });
       }
 
-      return { prevLists, prevEntry, listsKeyFull, entryKey, mediaId: input.mediaId };
+      return {
+        prevLists,
+        prevEntry,
+        listsKeyFull,
+        entryKeyFull,
+        mediaId,
+        seqKeys,
+        seqToken,
+      };
     },
-    onError: (_err, _input, ctx) => {
-      if (!ctx) return;
-      if (ctx.prevLists) queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
-      if (ctx.mediaId != null && ctx.prevEntry !== undefined) {
-        queryClient.setQueryData(ctx.entryKey, ctx.prevEntry);
+    onError: (err, _input, ctx) => {
+      if (ctx) {
+        if (isLatestMutation(queryClient, ctx.seqKeys, ctx.seqToken)) {
+          if (ctx.prevLists) queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
+          if (ctx.entryKeyFull && ctx.prevEntry !== undefined) {
+            queryClient.setQueryData(ctx.entryKeyFull, ctx.prevEntry);
+          }
+        }
+      }
+      if (shouldReconcileError(err)) {
+        reconcileOnError(queryClient, userId, ctx?.mediaId);
       }
     },
-    onSuccess: (serverEntry, input) => {
+    onSuccess: (serverEntry, input, ctx) => {
+      const mid = serverEntry.mediaId ?? ctx?.mediaId ?? input.mediaId;
+      const checkKeys = entrySeqKeys(userId, serverEntry.id ?? input.id, mid);
+      if (ctx && !isLatestMutation(queryClient, checkKeys, ctx.seqToken)) {
+        return;
+      }
+
       const listsKeyFull = listsKey(userId);
       const current = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
+      let updated: AnimeListsData | undefined = current;
       if (current) {
-        queryClient.setQueryData(
-          listsKeyFull,
-          patchCollectionEntry(current, serverEntry.id, serverEntry.mediaId, {}, serverEntry),
-        );
+        updated = patchCollectionEntry(current, serverEntry.id, mid, {}, serverEntry);
+        queryClient.setQueryData(listsKeyFull, updated);
       }
-      if (serverEntry.mediaId || input.mediaId) {
-        const mid = serverEntry.mediaId ?? input.mediaId!;
-        queryClient.setQueryData(["anilist", "entry", userId, mid], serverEntry);
+      if (mid != null) {
+        queryClient.setQueryData(entryKey(userId, mid), serverEntry);
       }
       // Refresh durable cache in background (a local list is its own store)
-      if (userId && !isLocal) {
-        const data = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
-        if (data?.collection) void setListCache(userId, data.collection);
+      if (userId && !isLocal && updated?.collection) {
+        void setListCache(userId, updated.collection);
       }
-    },
-    onSettled: async () => {
-      // Soft reconcile — don't block UI
-      void queryClient.invalidateQueries({ queryKey: ["anilist", "lists"] });
-      void queryClient.invalidateQueries({ queryKey: ["anilist", "entry"] });
     },
   });
 }
@@ -419,21 +454,77 @@ export function useDeleteListEntry() {
   return useMutation({
     mutationFn: (id: number) => (isLocal ? deleteLocalEntry(userId!, id) : deleteMediaListEntry(token!, id)),
     onMutate: async (id) => {
-      await queryClient.cancelQueries({ queryKey: ["anilist", "lists"] });
-      await queryClient.cancelQueries({ queryKey: ["anilist", "entry"] });
       const listsKeyFull = listsKey(userId);
+      await queryClient.cancelQueries({ queryKey: listsKeyFull });
+
       const prevLists = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
+      const mediaId =
+        findMediaIdInCollection(prevLists, id) ??
+        findMediaIdInEntryCache(queryClient, userId, id);
+      const entryKeyFull = mediaId != null ? entryKey(userId, mediaId) : undefined;
+      if (entryKeyFull) {
+        await queryClient.cancelQueries({ queryKey: entryKeyFull });
+      }
+
+      const seqKeys = entrySeqKeys(userId, id, mediaId);
+      const seqToken = claimMutationToken(queryClient, seqKeys);
+
+      const prevEntry = entryKeyFull
+        ? queryClient.getQueryData<MediaListEntry | null>(entryKeyFull)
+        : undefined;
+
       if (prevLists) {
         queryClient.setQueryData(listsKeyFull, removeCollectionEntry(prevLists, id));
       }
-      return { prevLists, listsKeyFull };
+      if (entryKeyFull) {
+        queryClient.setQueryData(entryKeyFull, null);
+      }
+
+      return {
+        prevLists,
+        prevEntry,
+        listsKeyFull,
+        entryKeyFull,
+        mediaId,
+        seqKeys,
+        seqToken,
+      };
     },
-    onError: (_err, _id, ctx) => {
-      if (ctx?.prevLists) queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
+    onError: (err, _id, ctx) => {
+      if (ctx) {
+        if (isLatestMutation(queryClient, ctx.seqKeys, ctx.seqToken)) {
+          if (ctx.prevLists) queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
+          if (ctx.entryKeyFull) {
+            if (ctx.prevEntry !== undefined) {
+              queryClient.setQueryData(ctx.entryKeyFull, ctx.prevEntry);
+            } else {
+              queryClient.removeQueries({ queryKey: ctx.entryKeyFull, exact: true });
+            }
+          }
+        }
+      }
+      if (shouldReconcileError(err)) {
+        reconcileOnError(queryClient, userId, ctx?.mediaId);
+      }
     },
-    onSettled: async () => {
-      void queryClient.invalidateQueries({ queryKey: ["anilist", "lists"] });
-      void queryClient.invalidateQueries({ queryKey: ["anilist", "entry"] });
+    onSuccess: (_deleted, id, ctx) => {
+      if (ctx && !isLatestMutation(queryClient, ctx.seqKeys, ctx.seqToken)) {
+        return;
+      }
+
+      const listsKeyFull = listsKey(userId);
+      const current = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
+      let updated: AnimeListsData | undefined = current;
+      if (current) {
+        updated = removeCollectionEntry(current, id);
+        queryClient.setQueryData(listsKeyFull, updated);
+      }
+      if (ctx?.entryKeyFull) {
+        queryClient.setQueryData(ctx.entryKeyFull, null);
+      }
+      if (userId && !isLocal && updated?.collection) {
+        void setListCache(userId, updated.collection);
+      }
     },
   });
 }

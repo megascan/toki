@@ -96,6 +96,7 @@ export async function getLocalCollection(profileId: number, name: string): Promi
     user: { id: profileId, name, avatar: { large: null, medium: null } },
     lists: GROUPS.map(([status, label]) => ({
       name: label,
+      status,
       isCustomList: false,
       isSplitCompletedList: false,
       entries: entries.filter((e) => e.status === status),
