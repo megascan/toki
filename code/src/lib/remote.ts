@@ -114,6 +114,13 @@ function linkManifest() {
   link.href = key ? `/manifest.webmanifest?key=${encodeURIComponent(key)}` : "/manifest.webmanifest";
 }
 
+export const DEFAULT_REMOTE_TIMEOUT_MS = 10_000;
+
+export type RemoteRequestOptions = {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+};
+
 export class RemoteUnpairedError extends Error {
   constructor(message = "This device isn't paired with Toki.") {
     super(message);
@@ -121,28 +128,109 @@ export class RemoteUnpairedError extends Error {
   }
 }
 
-async function request<T>(path: string, body?: unknown): Promise<T> {
-  const key = remoteKey();
-  if (!key) throw new RemoteUnpairedError();
-  let res: Response;
-  try {
-    res = await fetch(path, {
-      method: body === undefined ? "GET" : "POST",
-      headers: { "X-Toki-Key": key, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-  } catch {
-    throw new Error("Can't reach Toki on your computer. Is it running, and on the same network?");
+export class RemoteTimeoutError extends Error {
+  constructor(message = "Timed out reaching Toki on your computer. Is it running, and on the same network?") {
+    super(message);
+    this.name = "RemoteTimeoutError";
   }
-  const data = (await res.json().catch(() => null)) as { error?: string } | null;
-  if (res.status === 401) throw new RemoteUnpairedError(data?.error);
-  if (!res.ok) throw new Error(data?.error ?? `Toki on your computer answered ${res.status}.`);
+}
+
+function makeAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === "AbortError") return reason;
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+async function fetchWithTimeout(
+  path: string,
+  init: RequestInit,
+  options: RemoteRequestOptions = {},
+): Promise<Response> {
+  const callerSignal = options.signal;
+  if (callerSignal?.aborted) {
+    throw makeAbortError(callerSignal.reason);
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    return await fetch(path, { ...init, signal: controller.signal });
+  } catch {
+    if (timedOut) {
+      throw new RemoteTimeoutError();
+    }
+    if (callerSignal?.aborted) {
+      throw makeAbortError(callerSignal.reason);
+    }
+    throw new Error("Can't reach Toki on your computer. Is it running, and on the same network?");
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+
+async function parseRemoteJson<T>(res: Response, handleUnauthorized: boolean): Promise<T> {
+  const text = await res.text();
+  let data: unknown = null;
+  let jsonValid = false;
+  if (text.trim().length > 0) {
+    try {
+      data = JSON.parse(text);
+      jsonValid = true;
+    } catch {
+      jsonValid = false;
+    }
+  }
+  const errMsg =
+    jsonValid && data && typeof data === "object" && "error" in data && typeof (data as { error?: unknown }).error === "string"
+      ? (data as { error: string }).error
+      : undefined;
+
+  if (handleUnauthorized && res.status === 401) {
+    throw new RemoteUnpairedError(errMsg);
+  }
+  if (!res.ok) {
+    throw new Error(errMsg ?? `Toki on your computer answered ${res.status}.`);
+  }
+  if (!jsonValid) {
+    throw new Error("Toki on your computer returned an invalid response (expected JSON).");
+  }
   return data as T;
 }
 
+async function request<T>(path: string, body?: unknown, options?: RemoteRequestOptions): Promise<T> {
+  const key = remoteKey();
+  if (!key) throw new RemoteUnpairedError();
+  const res = await fetchWithTimeout(
+    path,
+    {
+      method: body === undefined ? "GET" : "POST",
+      headers: { "X-Toki-Key": key, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    },
+    options,
+  );
+  return parseRemoteJson<T>(res, true);
+}
+
 /** Same contract as Tauri's `invoke`, for the commands server.rs allows. */
-export function remoteInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
-  return request<T>(`/api/invoke/${encodeURIComponent(cmd)}`, args);
+export function remoteInvoke<T>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+  options?: RemoteRequestOptions,
+): Promise<T> {
+  return request<T>(`/api/invoke/${encodeURIComponent(cmd)}`, args, options);
 }
 
 export type RemoteSession = {
@@ -152,8 +240,8 @@ export type RemoteSession = {
   seed: Record<string, string>;
 };
 
-export function fetchRemoteSession(): Promise<RemoteSession> {
-  return request<RemoteSession>("/api/session");
+export function fetchRemoteSession(options?: RemoteRequestOptions): Promise<RemoteSession> {
+  return request<RemoteSession>("/api/session", undefined, options);
 }
 
 // ─── Unpaired: pick a profile and sign in as it ─────────────────────────────
@@ -161,30 +249,31 @@ export function fetchRemoteSession(): Promise<RemoteSession> {
 export type HostProfile = { id: number; name: string; avatar: string | null; local: boolean };
 
 /** No key needed: the server answers these for unpaired devices. */
-async function publicRequest<T>(path: string, body?: unknown): Promise<T> {
-  let res: Response;
-  try {
-    res = await fetch(path, {
+async function publicRequest<T>(path: string, body?: unknown, options?: RemoteRequestOptions): Promise<T> {
+  const res = await fetchWithTimeout(
+    path,
+    {
       method: body === undefined ? "GET" : "POST",
       headers: body === undefined ? {} : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-    });
-  } catch {
-    throw new Error("Can't reach Toki on your computer. Is it running, and on the same network?");
-  }
-  const data = (await res.json().catch(() => null)) as { error?: string } | null;
-  if (!res.ok) throw new Error(data?.error ?? `Toki on your computer answered ${res.status}.`);
-  return data as T;
+    },
+    options,
+  );
+  return parseRemoteJson<T>(res, false);
 }
 
 /** Who uses Toki on the computer (names and avatars only). */
-export function fetchHostProfiles(): Promise<HostProfile[]> {
-  return publicRequest<HostProfile[]>("/api/profiles");
+export function fetchHostProfiles(options?: RemoteRequestOptions): Promise<HostProfile[]> {
+  return publicRequest<HostProfile[]>("/api/profiles", undefined, options);
 }
 
 /** Prove this device is the profile's AniList account; returns its pairing key. */
-export async function claimHostProfile(profileId: number, token: string): Promise<string> {
-  const { key } = await publicRequest<{ key: string }>("/api/claim", { profileId, token });
+export async function claimHostProfile(
+  profileId: number,
+  token: string,
+  options?: RemoteRequestOptions,
+): Promise<string> {
+  const { key } = await publicRequest<{ key: string }>("/api/claim", { profileId, token }, options);
   return key;
 }
 
