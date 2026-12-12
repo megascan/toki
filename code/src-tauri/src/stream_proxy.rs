@@ -788,3 +788,265 @@ mod live_tests {
         stop_proxy();
     }
 }
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockUpstream {
+        base: String,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl MockUpstream {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(tiny_http::Request) + Send + 'static,
+        {
+            let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind mock");
+            let port = listener.local_addr().unwrap().port();
+            let server = Server::from_listener(listener, None).expect("mock server");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_t = Arc::clone(&stop);
+            let join = thread::spawn(move || {
+                while !stop_t.load(Ordering::SeqCst) {
+                    if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) {
+                        if req.url() == "/__stop" {
+                            let _ = req.respond(Response::from_string("bye"));
+                            break;
+                        }
+                        handler(req);
+                    }
+                }
+            });
+            Self {
+                base: format!("http://127.0.0.1:{port}"),
+                stop,
+                join: Some(join),
+            }
+        }
+    }
+
+    impl Drop for MockUpstream {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = ureq::get(&format!("{}/__stop", self.base))
+                .timeout(Duration::from_millis(150))
+                .call();
+            if let Some(h) = self.join.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct ProxyGuard;
+    impl Drop for ProxyGuard {
+        fn drop(&mut self) {
+            stop_proxy();
+        }
+    }
+
+    fn fake_ts_packet() -> Vec<u8> {
+        let mut buf = vec![0u8; 376];
+        buf[0] = 0x47;
+        buf[188] = 0x47;
+        buf[1] = 0x40;
+        buf
+    }
+
+    #[test]
+    fn rewrites_hls_playlist_forwards_referrer_and_serves_mpeg_ts() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let _proxy_guard = ProxyGuard;
+        let seen_ref = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_ref_t = Arc::clone(&seen_ref);
+
+        let upstream = MockUpstream::start(move |req| {
+            let referer = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Referer"))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            let origin = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Origin"))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            seen_ref_t.lock().unwrap().push((referer, origin));
+
+            match req.url() {
+                "/hls/index.m3u8" => {
+                    let body = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg0.ts\n";
+                    let resp = Response::from_string(body)
+                        .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/vnd.apple.mpegurl"[..]).unwrap());
+                    let _ = req.respond(resp);
+                }
+                "/hls/seg0.ts" => {
+                    let resp = Response::from_data(fake_ts_packet())
+                        .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap());
+                    let _ = req.respond(resp);
+                }
+                _ => {
+                    let _ = req.respond(Response::from_string("not found").with_status_code(StatusCode(404)));
+                }
+            }
+        });
+
+        let stream_url = format!("{}/hls/index.m3u8", upstream.base);
+        let (playlist_url, _, port) =
+            start_proxy(&stream_url, None, Some("https://cdn.example/watch/1"), None).expect("start_proxy");
+
+        let resp = ureq::get(&playlist_url).timeout(Duration::from_secs(2)).call().expect("playlist");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.header("access-control-allow-origin"), Some("*"));
+        let body = resp.into_string().unwrap();
+
+        let prefix = format!("http://127.0.0.1:{port}/");
+        assert!(body.contains(&format!("URI=\"{prefix}")), "key URI not rewritten: {body}");
+        let seg_url = body.lines().find(|l| l.starts_with(&prefix)).expect("rewritten segment URL");
+
+        let seg_resp = ureq::get(seg_url).timeout(Duration::from_secs(2)).call().expect("segment");
+        assert_eq!(seg_resp.status(), 200);
+        assert_eq!(seg_resp.header("content-type"), Some("video/mp2t"));
+        let mut bytes = Vec::new();
+        seg_resp.into_reader().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, fake_ts_packet());
+
+        let headers = seen_ref.lock().unwrap();
+        assert_eq!(headers.len(), 2);
+        assert!(headers.iter().all(|(r, o)| r == "https://cdn.example/watch/1" && o == "https://cdn.example"));
+    }
+
+    #[test]
+    fn converts_ass_and_srt_subtitles_through_live_proxy() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let _proxy_guard = ProxyGuard;
+
+        let upstream = MockUpstream::start(|req| match req.url() {
+            "/sub.ass" => {
+                let ass = "[Script Info]\nTitle: test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,Hello ASS\n";
+                let _ = req.respond(Response::from_string(ass));
+            }
+            "/sub.srt" => {
+                let srt = "1\n00:00:02,000 --> 00:00:04,000\nHello SRT\n";
+                let _ = req.respond(Response::from_string(srt));
+            }
+            _ => {
+                let _ = req.respond(Response::from_string("ok"));
+            }
+        });
+
+        let (_, sub_ass, _) = start_proxy(
+            &format!("{}/v.m3u8", upstream.base),
+            None,
+            None,
+            Some(&format!("{}/sub.ass", upstream.base)),
+        )
+        .expect("start ass");
+        let r1 = ureq::get(&sub_ass.unwrap()).timeout(Duration::from_secs(2)).call().expect("ass");
+        assert_eq!(r1.header("content-type"), Some("text/vtt; charset=utf-8"));
+        assert!(r1.into_string().unwrap().contains("00:00:01.000 --> 00:00:03.500\nHello ASS"));
+
+        let (_, sub_srt, _) = start_proxy(
+            &format!("{}/v.m3u8", upstream.base),
+            None,
+            None,
+            Some(&format!("{}/sub.srt", upstream.base)),
+        )
+        .expect("start srt");
+        let r2 = ureq::get(&sub_srt.unwrap()).timeout(Duration::from_secs(2)).call().expect("srt");
+        assert_eq!(r2.header("content-type"), Some("text/vtt; charset=utf-8"));
+        assert!(r2.into_string().unwrap().contains("00:00:02.000 --> 00:00:04.000\nHello SRT"));
+    }
+
+    #[test]
+    fn returns_502_on_upstream_error_and_handles_range_and_preflight() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let _proxy_guard = ProxyGuard;
+
+        let upstream = MockUpstream::start(|req| match req.url() {
+            "/fail" => {
+                let _ = req.respond(Response::from_string("boom").with_status_code(StatusCode(500)));
+            }
+            "/data.bin" => {
+                let resp = Response::from_data(b"0123456789abcdef".to_vec())
+                    .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap());
+                let _ = req.respond(resp);
+            }
+            _ => {
+                let _ = req.respond(Response::from_string("nope").with_status_code(StatusCode(404)));
+            }
+        });
+
+        // Upstream 500 -> proxy returns 502 with CORS header
+        let (fail_url, _, _) = start_proxy(&format!("{}/fail", upstream.base), None, None, None).expect("start");
+        match ureq::get(&fail_url).timeout(Duration::from_secs(2)).call() {
+            Err(ureq::Error::Status(code, resp)) => {
+                assert_eq!(code, 502);
+                assert_eq!(resp.header("access-control-allow-origin"), Some("*"));
+            }
+            other => panic!("expected 502, got {other:?}"),
+        }
+
+        // CORS preflight allows Range header, and GET with Range returns 200 + payload
+        let (data_url, _, _) = start_proxy(&format!("{}/data.bin", upstream.base), None, None, None).expect("start");
+        let opt = ureq::request("OPTIONS", &data_url)
+            .set("Access-Control-Request-Headers", "Range")
+            .timeout(Duration::from_secs(2))
+            .call()
+            .expect("preflight");
+        assert_eq!(opt.status(), 204);
+        assert!(opt
+            .header("access-control-allow-headers")
+            .unwrap_or("")
+            .contains("Range"));
+
+        let ranged = ureq::get(&data_url)
+            .set("Range", "bytes=0-7")
+            .timeout(Duration::from_secs(2))
+            .call()
+            .expect("range get");
+        assert_eq!(ranged.status(), 200);
+        assert_eq!(ranged.header("access-control-allow-origin"), Some("*"));
+        assert_eq!(ranged.into_string().unwrap(), "0123456789abcdef");
+    }
+
+    #[test]
+    fn handles_concurrent_requests_and_cleans_up_on_stop() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_t = Arc::clone(&hits);
+
+        let upstream = MockUpstream::start(move |req| {
+            let n = hits_t.fetch_add(1, Ordering::SeqCst);
+            let _ = req.respond(Response::from_string(format!("chunk-{n}")));
+        });
+
+        let (url, _, _) = start_proxy(&format!("{}/seg", upstream.base), None, None, None).expect("start");
+        assert!(proxy_active());
+
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let u = url.clone();
+                thread::spawn(move || {
+                    let resp = ureq::get(&u).timeout(Duration::from_secs(2)).call().expect("concurrent get");
+                    assert_eq!(resp.status(), 200);
+                    let body = resp.into_string().unwrap();
+                    assert!(body.starts_with("chunk-"), "unexpected body: {body}");
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+
+        stop_proxy();
+        assert!(!proxy_active());
+    }
+}
