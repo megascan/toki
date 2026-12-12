@@ -18,6 +18,7 @@ import { RemoteGate } from "@/components/RemoteGate";
 import { inTauri } from "@/lib/secrets";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
 import { parseOAuthCallback } from "@/lib/anilist/auth";
+import { shouldRetryQuery } from "@/lib/anilist/client";
 import { usePrefs } from "@/lib/prefs";
 import { isLocalProfile } from "@/lib/profiles";
 import {
@@ -44,6 +45,7 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       refetchOnWindowFocus: false,
+      retry: shouldRetryQuery,
     },
   },
 });

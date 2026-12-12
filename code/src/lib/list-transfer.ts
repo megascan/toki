@@ -19,7 +19,7 @@ import {
   mediaDisplayTitle,
   mediaSummary,
 } from "@/lib/anilist/api";
-import { AniListError } from "@/lib/anilist/client";
+import { AniListError, isAbortError, type AniListRequestOptions } from "@/lib/anilist/client";
 import type { FuzzyDate, Media, MediaListEntry, MediaListStatus, ScoreFormat } from "@/lib/anilist/types";
 import type { WatchPrefs } from "@/lib/prefs";
 import { inTauri } from "@/lib/secrets";
@@ -379,6 +379,7 @@ export type UploadState = {
 const IDLE: UploadState = { status: "idle", total: 0, done: 0, added: 0, updated: 0, skipped: 0, failed: [] };
 let upload: UploadState = IDLE;
 let cancelRequested = false;
+let uploadAbortController: AbortController | null = null;
 const uploadListeners = new Set<() => void>();
 
 function setUpload(next: UploadState) {
@@ -397,15 +398,18 @@ export function useUploadState(): UploadState {
 }
 
 export function cancelUpload() {
-  if (upload.status === "running") cancelRequested = true;
+  if (upload.status === "running") {
+    cancelRequested = true;
+    uploadAbortController?.abort();
+  }
 }
 
 export function resetUpload() {
   if (upload.status !== "running") setUpload(IDLE);
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const PACE_MS = 700;
+const BULK_UPLOAD_MAX_ATTEMPTS = 5;
+const BULK_UPLOAD_MAX_TOTAL_WAIT_MS = 120_000;
 
 /** Entries are POINT_10_DECIMAL (local lists, parsed imports). */
 export async function startUpload(input: {
@@ -414,18 +418,34 @@ export async function startUpload(input: {
   entries: MediaListEntry[];
   /** Overwrite shows that are already on the AniList list. */
   replace: boolean;
+  /** Optional request options override (primarily for tests). */
+  requestOptions?: Omit<AniListRequestOptions, "signal" | "mode">;
 }): Promise<UploadState> {
   if (upload.status === "running") throw new Error("An import is already running.");
   cancelRequested = false;
+  const controller = new AbortController();
+  uploadAbortController = controller;
+
+  const bulkOptions: AniListRequestOptions = {
+    maxAttempts: BULK_UPLOAD_MAX_ATTEMPTS,
+    maxTotalWaitMs: BULK_UPLOAD_MAX_TOTAL_WAIT_MS,
+    ...input.requestOptions,
+    signal: controller.signal,
+    mode: "bulk",
+  };
+
   let state: UploadState = { ...IDLE, status: "running", total: input.entries.length };
   setUpload(state);
   try {
     const existing = new Set<number>();
-    const current = await fetchAnimeListCollection(input.token, input.userId);
+    const current = await fetchAnimeListCollection(input.token, input.userId, {
+      ...input.requestOptions,
+      signal: controller.signal,
+    });
     for (const g of current.lists) for (const e of g.entries) existing.add(e.mediaId);
 
     for (const e of input.entries) {
-      if (cancelRequested) {
+      if (cancelRequested || controller.signal.aborted) {
         state = { ...state, status: "cancelled" };
         setUpload(state);
         return state;
@@ -437,9 +457,14 @@ export async function startUpload(input: {
         continue;
       }
       try {
-        await uploadOne(input.token, e);
+        await uploadOne(input.token, e, bulkOptions);
         state = { ...state, done: state.done + 1, added: state.added + (had ? 0 : 1), updated: state.updated + (had ? 1 : 0) };
       } catch (err) {
+        if (cancelRequested || controller.signal.aborted || isAbortError(err)) {
+          state = { ...state, status: "cancelled" };
+          setUpload(state);
+          return state;
+        }
         const title = mediaDisplayTitle(e.media);
         state = {
           ...state,
@@ -454,17 +479,24 @@ export async function startUpload(input: {
         }
       }
       setUpload(state);
-      await sleep(PACE_MS);
     }
     state = { ...state, status: "done" };
   } catch (err) {
-    state = { ...state, status: "error", error: err instanceof Error ? err.message : String(err) };
+    if (cancelRequested || controller.signal.aborted || isAbortError(err)) {
+      state = { ...state, status: "cancelled" };
+    } else {
+      state = { ...state, status: "error", error: err instanceof Error ? err.message : String(err) };
+    }
+  } finally {
+    if (uploadAbortController === controller) {
+      uploadAbortController = null;
+    }
   }
   setUpload(state);
   return state;
 }
 
-async function uploadOne(token: string, e: MediaListEntry) {
+async function uploadOne(token: string, e: MediaListEntry, options: AniListRequestOptions) {
   const input = {
     mediaId: e.mediaId,
     status: e.status,
@@ -475,12 +507,5 @@ async function uploadOne(token: string, e: MediaListEntry) {
     startedAt: e.startedAt ?? { year: null, month: null, day: null },
     completedAt: e.completedAt ?? { year: null, month: null, day: null },
   };
-  try {
-    await importMediaListEntry(token, input);
-  } catch (err) {
-    // Still rate-limited after anilistRequest's own wait: give it a full minute once more.
-    if (!(err instanceof AniListError) || err.status !== 429) throw err;
-    await sleep(60_000);
-    await importMediaListEntry(token, input);
-  }
+  await importMediaListEntry(token, input, options);
 }

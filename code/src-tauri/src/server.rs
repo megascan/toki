@@ -361,6 +361,7 @@ struct Reply {
     content_type: String,
     body: Vec<u8>,
     cache: &'static str,
+    extra_headers: Vec<(&'static str, String)>,
 }
 
 impl Reply {
@@ -370,10 +371,18 @@ impl Reply {
             content_type: "application/json".into(),
             body: serde_json::to_vec(v).unwrap_or_default(),
             cache: "no-store",
+            extra_headers: Vec::new(),
         }
     }
     fn error(status: u16, msg: impl Into<String>) -> Self {
         Reply::json(status, &json!({ "error": msg.into() }))
+    }
+    fn rate_limited(retry_after_secs: u64, msg: impl Into<String>) -> Self {
+        let secs = retry_after_secs.max(1);
+        Reply {
+            extra_headers: vec![("Retry-After", secs.to_string())],
+            ..Reply::json(429, &json!({ "error": msg.into(), "retryAfterSeconds": secs }))
+        }
     }
 }
 
@@ -405,6 +414,7 @@ fn handle(mut req: Request) {
             content_type: r.content_type.unwrap_or_else(|| "text/plain".into()),
             body: r.body,
             cache: "no-store",
+            extra_headers: Vec::new(),
         }
     } else if path == "/api/profiles" {
         Reply::json(200, &host_profiles())
@@ -430,6 +440,11 @@ fn handle(mut req: Request) {
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"),
     ] {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            response.add_header(h);
+        }
+    }
+    for (k, v) in &reply.extra_headers {
         if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
             response.add_header(h);
         }
@@ -481,7 +496,12 @@ fn claim(req: &mut Request) -> Reply {
         Ok(_) => {
             return Reply::error(403, format!("That's a different AniList account than {}'s.", host.name));
         }
-        Err(e) => return Reply::error(502, e),
+        Err(ViewerLookupError::RateLimited { retry_after_secs, message }) => {
+            return Reply::rate_limited(retry_after_secs, message);
+        }
+        Err(ViewerLookupError::AuthRejected(e)) | Err(ViewerLookupError::Upstream(e)) => {
+            return Reply::error(502, e);
+        }
     }
     if profile_token(id as u64).is_none() {
         return Reply::error(409, format!("{} is signed out on your computer. Sign in there first.", host.name));
@@ -493,22 +513,172 @@ fn claim(req: &mut Request) -> Reply {
     }
 }
 
-/// Whose token this is, according to AniList (never the unverified JWT `sub`).
-fn anilist_viewer_id(token: &str) -> Result<i64, String> {
-    let res = ureq::post("https://graphql.anilist.co")
-        .timeout(std::time::Duration::from_secs(15))
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "application/json")
-        .send_string(r#"{"query":"{ Viewer { id } }"}"#);
-    match res {
-        Ok(r) => {
-            let body = r.into_string().map_err(|e| format!("AniList answered oddly: {e}"))?;
-            let v: Value = serde_json::from_str(&body).map_err(|e| format!("AniList answered oddly: {e}"))?;
-            v["data"]["Viewer"]["id"].as_i64().ok_or_else(|| "AniList didn't accept that sign-in.".into())
-        }
-        Err(ureq::Error::Status(400 | 401 | 403, _)) => Err("AniList didn't accept that sign-in. Try again?".into()),
-        Err(e) => Err(format!("Your computer couldn't reach AniList: {e}")),
+#[derive(Debug, PartialEq, Eq)]
+enum ViewerLookupError {
+    AuthRejected(String),
+    RateLimited { retry_after_secs: u64, message: String },
+    Upstream(String),
+}
+
+const ANILIST_GRAPHQL_URL: &str = "https://graphql.anilist.co";
+const MAX_SHORT_RETRY_SECS: u64 = 5;
+const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian calendar date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
     }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+/// Parse an RFC 7231 IMF-fixdate (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`) into a Unix timestamp.
+fn parse_http_date_unix(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: u64 = hms[0].parse().ok()?;
+    let min: u64 = hms[1].parse().ok()?;
+    let sec: u64 = hms[2].parse().ok()?;
+    if hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+/// Parse `Retry-After` (numeric seconds or RFC 7231 HTTP-date) with fallback to
+/// `X-RateLimit-Reset` (Unix timestamp or relative seconds).
+fn parse_retry_after_secs(
+    retry_after: Option<&str>,
+    rate_limit_reset: Option<&str>,
+    now_unix: u64,
+) -> Option<u64> {
+    if let Some(raw) = retry_after.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(secs) = raw.parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some(secs.ceil() as u64);
+            }
+        }
+        if let Some(ts) = parse_http_date_unix(raw) {
+            return Some(ts.saturating_sub(now_unix));
+        }
+    }
+    if let Some(raw) = rate_limit_reset.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = raw.parse::<f64>() {
+            if val.is_finite() && val >= 0.0 {
+                let n = val.ceil() as u64;
+                if n > 1_000_000_000 {
+                    return Some(n.saturating_sub(now_unix));
+                }
+                return Some(n);
+            }
+        }
+        if let Some(ts) = parse_http_date_unix(raw) {
+            return Some(ts.saturating_sub(now_unix));
+        }
+    }
+    None
+}
+
+/// Whose token this is, according to AniList (never the unverified JWT `sub`).
+fn anilist_viewer_id(token: &str) -> Result<i64, ViewerLookupError> {
+    anilist_viewer_id_at(ANILIST_GRAPHQL_URL, token)
+}
+
+fn anilist_viewer_id_at(endpoint: &str, token: &str) -> Result<i64, ViewerLookupError> {
+    for attempt in 0..=1 {
+        let res = ureq::post(endpoint)
+            .timeout(std::time::Duration::from_secs(15))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"query":"{ Viewer { id } }"}"#);
+        match res {
+            Ok(r) => {
+                let body = r
+                    .into_string()
+                    .map_err(|e| ViewerLookupError::Upstream(format!("AniList answered oddly: {e}")))?;
+                let v: Value = serde_json::from_str(&body)
+                    .map_err(|e| ViewerLookupError::Upstream(format!("AniList answered oddly: {e}")))?;
+                return v["data"]["Viewer"]["id"]
+                    .as_i64()
+                    .ok_or_else(|| ViewerLookupError::AuthRejected("AniList didn't accept that sign-in.".into()));
+            }
+            Err(ureq::Error::Status(429, resp)) => {
+                let retry_after = parse_retry_after_secs(
+                    resp.header("Retry-After"),
+                    resp.header("X-RateLimit-Reset"),
+                    now_unix_secs(),
+                )
+                .unwrap_or(DEFAULT_RETRY_AFTER_SECS)
+                .max(1);
+                if attempt == 0 && retry_after <= MAX_SHORT_RETRY_SECS {
+                    std::thread::sleep(std::time::Duration::from_secs(retry_after));
+                    continue;
+                }
+                return Err(ViewerLookupError::RateLimited {
+                    retry_after_secs: retry_after,
+                    message: format!(
+                        "AniList is rate-limiting sign-in checks. Try again in {retry_after} seconds."
+                    ),
+                });
+            }
+            Err(ureq::Error::Status(400 | 401 | 403, _)) => {
+                return Err(ViewerLookupError::AuthRejected(
+                    "AniList didn't accept that sign-in. Try again?".into(),
+                ));
+            }
+            Err(e) => {
+                return Err(ViewerLookupError::Upstream(format!(
+                    "Your computer couldn't reach AniList: {e}"
+                )));
+            }
+        }
+    }
+    Err(ViewerLookupError::RateLimited {
+        retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
+        message: format!(
+            "AniList is rate-limiting sign-in checks. Try again in {DEFAULT_RETRY_AFTER_SECS} seconds."
+        ),
+    })
 }
 
 fn api(req: &mut Request, path: &str, host: &str, pairing: &Pairing) -> Reply {
@@ -687,10 +857,22 @@ fn asset(path: &str) -> Reply {
         // Marks this as the browser-on-another-device build (lib/remote.ts).
         let html = String::from_utf8_lossy(a.bytes())
             .replacen("<head>", "<head><script>window.__TOKI_REMOTE__=1</script>", 1);
-        return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache" };
+        return Reply {
+            status: 200,
+            content_type: mime,
+            body: html.into_bytes(),
+            cache: "no-cache",
+            extra_headers: Vec::new(),
+        };
     }
     let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache }
+    Reply {
+        status: 200,
+        content_type: mime,
+        body: a.bytes().to_vec(),
+        cache,
+        extra_headers: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -819,5 +1001,98 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[test]
+    fn parses_retry_after_numeric_http_date_and_reset() {
+        // Numeric Retry-After
+        assert_eq!(parse_retry_after_secs(Some("12"), None, 1_700_000_000), Some(12));
+        assert_eq!(parse_retry_after_secs(Some("2.3"), None, 1_700_000_000), Some(3));
+        // RFC 7231 IMF-fixdate: Wed, 21 Oct 2015 07:28:00 GMT == 1445412480
+        assert_eq!(
+            parse_retry_after_secs(Some("Wed, 21 Oct 2015 07:28:00 GMT"), None, 1_445_412_450),
+            Some(30)
+        );
+        // Past HTTP-date clamps to 0
+        assert_eq!(
+            parse_retry_after_secs(Some("Wed, 21 Oct 2015 07:28:00 GMT"), None, 1_445_412_500),
+            Some(0)
+        );
+        // X-RateLimit-Reset Unix timestamp fallback
+        assert_eq!(
+            parse_retry_after_secs(None, Some("1700000045"), 1_700_000_000),
+            Some(45)
+        );
+        // Invalid returns None
+        assert_eq!(parse_retry_after_secs(Some("not-a-date"), None, 1_700_000_000), None);
+    }
+
+    #[test]
+    fn rate_limited_reply_sets_429_and_retry_after_header() {
+        let reply = Reply::rate_limited(30, "Too many requests");
+        assert_eq!(reply.status, 429);
+        assert!(reply.extra_headers.iter().any(|(k, v)| *k == "Retry-After" && v == "30"));
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["error"], "Too many requests");
+        assert_eq!(body["retryAfterSeconds"], 30);
+    }
+
+    #[test]
+    fn anilist_viewer_id_retries_short_429_and_surfaces_long_429() {
+        // Case 1: short 429 (Retry-After: 1) then 200 succeeds on retry.
+        let mock_short = Server::http("127.0.0.1:0").unwrap();
+        let port_short = mock_short.server_addr().to_ip().unwrap().port();
+        let handle_short = thread::spawn(move || {
+            let mut hits = 0;
+            for req in mock_short.incoming_requests() {
+                hits += 1;
+                if hits == 1 {
+                    let mut resp = Response::from_string(r#"{"errors":[{"message":"Too Many Requests"}]}"#)
+                        .with_status_code(StatusCode(429));
+                    resp.add_header(Header::from_bytes(&b"Retry-After"[..], &b"1"[..]).unwrap());
+                    let _ = req.respond(resp);
+                } else {
+                    let _ = req.respond(Response::from_string(r#"{"data":{"Viewer":{"id":12345}}}"#));
+                    break;
+                }
+            }
+            hits
+        });
+        let viewer = anilist_viewer_id_at(&format!("http://127.0.0.1:{port_short}"), "tok");
+        assert_eq!(viewer, Ok(12345));
+        assert_eq!(handle_short.join().unwrap(), 2);
+
+        // Case 2: long 429 (Retry-After: 45) returns RateLimited without sleeping 45s.
+        let mock_long = Server::http("127.0.0.1:0").unwrap();
+        let port_long = mock_long.server_addr().to_ip().unwrap().port();
+        let handle_long = thread::spawn(move || {
+            if let Some(req) = mock_long.incoming_requests().next() {
+                let mut resp = Response::from_string(r#"{"errors":[{"message":"Too Many Requests"}]}"#)
+                    .with_status_code(StatusCode(429));
+                resp.add_header(Header::from_bytes(&b"Retry-After"[..], &b"45"[..]).unwrap());
+                let _ = req.respond(resp);
+            }
+        });
+        let err = anilist_viewer_id_at(&format!("http://127.0.0.1:{port_long}"), "tok").unwrap_err();
+        handle_long.join().unwrap();
+        match err {
+            ViewerLookupError::RateLimited { retry_after_secs, message } => {
+                assert_eq!(retry_after_secs, 45);
+                assert!(message.contains("45"), "{message}");
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+
+        // Case 3: HTTP 401 returns AuthRejected without retry.
+        let mock_auth = Server::http("127.0.0.1:0").unwrap();
+        let port_auth = mock_auth.server_addr().to_ip().unwrap().port();
+        let handle_auth = thread::spawn(move || {
+            if let Some(req) = mock_auth.incoming_requests().next() {
+                let _ = req.respond(Response::from_string("{}").with_status_code(StatusCode(401)));
+            }
+        });
+        let err = anilist_viewer_id_at(&format!("http://127.0.0.1:{port_auth}"), "bad").unwrap_err();
+        handle_auth.join().unwrap();
+        assert!(matches!(err, ViewerLookupError::AuthRejected(_)), "got {err:?}");
     }
 }

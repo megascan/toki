@@ -1,5 +1,5 @@
 import { getPrefs } from "@/lib/prefs";
-import { anilistRequest } from "./client";
+import { AniListError, anilistRequest, isAbortError, type AniListRequestOptions } from "./client";
 import type {
   FuzzyDate,
   Media,
@@ -233,11 +233,13 @@ export async function fetchViewer(token: string): Promise<Viewer> {
 export async function fetchAnimeListCollection(
   token: string,
   userId: number,
+  options?: AniListRequestOptions,
 ): Promise<MediaListCollection> {
   const data = await anilistRequest<{ MediaListCollection: MediaListCollection }>(
     MEDIA_LIST_COLLECTION_QUERY,
     { userId, type: "ANIME" },
     token,
+    options,
   );
   return data.MediaListCollection;
 }
@@ -324,26 +326,59 @@ export type ImportListInput = {
   completedAt: FuzzyDate | null;
 };
 
-export async function importMediaListEntry(token: string, input: ImportListInput): Promise<void> {
-  await anilistRequest(IMPORT_MEDIA_LIST_ENTRY, input, token);
+export async function importMediaListEntry(
+  token: string,
+  input: ImportListInput,
+  options?: AniListRequestOptions,
+): Promise<void> {
+  await anilistRequest(IMPORT_MEDIA_LIST_ENTRY, input, token, options);
 }
 
 /**
  * Show summaries (list-entry fields) for AniList ids, or for MyAnimeList ids
  * when importing a MAL export. Never sends a token: local profiles use this,
  * and it's the same public data any show page loads.
+ *
+ * Each 50-ID chunk runs through the shared coordinator (with transient retries);
+ * if a single chunk still fails, completed chunks are preserved rather than
+ * discarding the whole batch.
  */
-export async function fetchMediaSummaries(ids: number[], by: "anilist" | "mal" = "anilist"): Promise<Media[]> {
+export async function fetchMediaSummaries(
+  ids: number[],
+  by: "anilist" | "mal" = "anilist",
+  options?: AniListRequestOptions,
+): Promise<Media[]> {
   const unique = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
   const out: Media[] = [];
+  let firstError: unknown = null;
+  let succeededChunks = 0;
+
   for (let i = 0; i < unique.length; i += 50) {
     const chunk = unique.slice(i, i + 50);
-    const data = await anilistRequest<{ Page: { media: Media[] } }>(
-      MEDIA_BY_IDS_QUERY,
-      by === "mal" ? { malIds: chunk } : { ids: chunk },
-      null,
-    );
-    out.push(...(data.Page.media ?? []));
+    try {
+      const data = await anilistRequest<{ Page: { media: Media[] } }>(
+        MEDIA_BY_IDS_QUERY,
+        by === "mal" ? { malIds: chunk } : { ids: chunk },
+        null,
+        options,
+      );
+      out.push(...(data.Page.media ?? []));
+      succeededChunks += 1;
+    } catch (err) {
+      if (isAbortError(err) || options?.signal?.aborted) {
+        throw err;
+      }
+      if (err instanceof AniListError && (err.status === 401 || err.status === 403)) {
+        throw err;
+      }
+      if (firstError === null) {
+        firstError = err;
+      }
+    }
+  }
+
+  if (succeededChunks === 0 && firstError !== null) {
+    throw firstError;
   }
   return out;
 }
