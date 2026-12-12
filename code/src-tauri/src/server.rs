@@ -549,6 +549,10 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
     match cmd {
         "player_probe" => to_json(serde_json::to_value(player::player_probe(arg(&args, "aniCliPath")?))),
         "player_resolve" => to_json(serde_json::to_value(player::player_resolve(arg(&args, "args")?)?)),
+        "player_cancel_resolve" => {
+            player::player_cancel_resolve(arg(&args, "resolveId")?);
+            Ok(Value::Null)
+        }
         "player_search" => to_json(serde_json::to_value(player::player_search(arg(&args, "args")?)?)),
         "player_listing" => to_json(serde_json::to_value(player::player_listing(arg(&args, "args")?)?)),
         "player_play_embedded" => {

@@ -15,6 +15,7 @@ import {
   resolveRanked,
   titleQueryCandidates,
   type MatchTarget,
+  type RunMeta,
   type SearchListing,
   type ListingInfo,
 } from "@/lib/player/matching";
@@ -155,6 +156,24 @@ export async function playerProbe(aniCliPath?: string): Promise<PlayerProbeResul
   }
 }
 
+let resolveSeq = 0;
+
+export function createResolveId(): string {
+  resolveSeq += 1;
+  return `r-${Date.now().toString(36)}-${resolveSeq}`;
+}
+
+export async function playerCancelResolve(resolveId?: string): Promise<void> {
+  if (!hasPlayer()) return;
+  try {
+    await invoke("player_cancel_resolve", {
+      resolveId: resolveId?.trim() || null,
+    });
+  } catch {
+    // best-effort
+  }
+}
+
 export async function playerResolve(input: {
   query: string;
   episode: number;
@@ -163,6 +182,8 @@ export async function playerResolve(input: {
   aniCliPath?: string;
   skip?: boolean;
   dub?: boolean;
+  resolveId?: string;
+  probeMaxEpisode?: boolean;
 }): Promise<ResolveResult> {
   const raw = await invoke<Record<string, unknown>>("player_resolve", {
     args: {
@@ -173,6 +194,8 @@ export async function playerResolve(input: {
       aniCliPath: input.aniCliPath?.trim() || null,
       skip: input.skip ?? false,
       dub: input.dub ?? false,
+      resolveId: input.resolveId?.trim() || null,
+      probeMaxEpisode: input.probeMaxEpisode ?? null,
     },
   });
   const str = (a: unknown, b?: unknown) =>
@@ -211,6 +234,9 @@ export function playerSearch(query: string, aniCliPath?: string): Promise<Search
   return listings;
 }
 
+const BLIND_WAVE = 3;
+const BLIND_MAX_ATTEMPTS = 9;
+
 type FallbackInput = {
   primaryQuery: string;
   title?: MatchTarget;
@@ -220,6 +246,8 @@ type FallbackInput = {
   aniCliPath?: string;
   skip?: boolean;
   dub?: boolean;
+  resolveId?: string;
+  signal?: AbortSignal;
   onAttempt?: (msg: string) => void;
 };
 
@@ -228,12 +256,13 @@ type FallbackInput = {
  * ani-cli only for the best few. An exact title match wins straight away;
  * otherwise the listing whose title best fits the AniList entry does.
  * Providers often index English better than romaji (and vice versa). If the
- * search itself is unavailable, falls back to blind `-S 1..3` runs.
+ * search itself is unavailable, falls back to waved blind `-S 1..3` runs.
  */
 export async function playerResolveWithFallback(input: FallbackInput): Promise<ResolveResult> {
+  const batchId = input.resolveId ?? createResolveId();
   const queries = titleQueryCandidates(input.title, input.primaryQuery);
   const target: MatchTarget = { ...(input.title ?? {}), episode: input.episode };
-  const run = (query: string, selectNth: number, episode = input.episode) =>
+  const run = (query: string, selectNth: number, episode = input.episode, meta?: RunMeta) =>
     playerResolve({
       query,
       episode,
@@ -242,6 +271,8 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
       aniCliPath: input.aniCliPath,
       skip: input.skip,
       dub: input.dub,
+      resolveId: meta?.resolveId ?? batchId,
+      probeMaxEpisode: meta?.probeMaxEpisode,
     }).then((hit) => (hit.url ? hit : null));
   const errors = resolveErrors();
   input.onAttempt?.(`Searching ${queries.length} title${queries.length === 1 ? "" : "s"}…`);
@@ -260,7 +291,15 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
     onError: errors.onError,
     onRanked: (c) =>
       input.onAttempt?.(`Trying the best ${Math.min(c.length, 3)} of ${c.length} matches…`),
+    resolveId: batchId,
+    onCancel: (id) => {
+      void playerCancelResolve(id);
+    },
+    signal: input.signal,
   });
+  if (input.signal?.aborted) {
+    throw new Error("Stream resolution was cancelled.");
+  }
   if (ranked.kind === "hit") {
     // A mapped episode (episode 0, a split cour's next part) played from another
     // listing than the show's own — don't remember that one as the show's match.
@@ -274,24 +313,43 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
   }
   if (ranked.kind === "miss") return errors.fail([ranked.wrongSeason ?? undefined], target);
 
-  // Search unavailable (provider changed, Cloudflare): try -S 1..3 blind.
+  // Search unavailable (provider changed, Cloudflare): try -S 1..3 blind in
+  // bounded waves of 3 (capped at 9 total attempts) and cancel losing runs.
   const nths = matchIndices(input.selectNth);
-  // Blind runs are costly (one ani-cli each): only the main title spellings.
-  const attempts = queries.slice(0, 6).flatMap((query) => nths.map((selectNth) => ({ query, selectNth })));
-  const runs = attempts.map(({ query, selectNth }) => run(query, selectNth));
-  for (const r of runs) r.catch(() => undefined);
+  const attempts = queries
+    .slice(0, 6)
+    .flatMap((query) => nths.map((selectNth) => ({ query, selectNth })))
+    .slice(0, BLIND_MAX_ATTEMPTS);
   input.onAttempt?.(
-    `Searching ${queries.length} title${queries.length === 1 ? "" : "s"} × ${nths.length} matches…`,
+    `Trying up to ${attempts.length} fallback match${attempts.length === 1 ? "" : "es"}…`,
   );
   const played: (string | undefined)[] = [];
-  const chosen = await chooseHit(
-    runs.map((r) => r.then((hit) => (played.push(hit?.matchedTitle), hit))),
-    target,
-    errors.onError,
-  );
-  if (chosen) {
-    const { query, selectNth } = attempts[chosen.index];
-    return { ...chosen.hit, usedQuery: query, usedSelectNth: selectNth };
+  for (let start = 0; start < attempts.length; start += BLIND_WAVE) {
+    if (input.signal?.aborted) {
+      throw new Error("Stream resolution was cancelled.");
+    }
+    const wave = attempts.slice(start, start + BLIND_WAVE);
+    const waveId = `${batchId}:b${start}`;
+    const cancelWave = () => {
+      void playerCancelResolve(waveId);
+    };
+    const tracked = wave.map(({ query, selectNth }) =>
+      run(query, selectNth, input.episode, { resolveId: waveId, probeMaxEpisode: false }).then(
+        (hit) => (played.push(hit?.matchedTitle), hit),
+      ),
+    );
+    for (const r of tracked) r.catch(() => undefined);
+    const chosen = await chooseHit(
+      tracked,
+      target,
+      errors.onError,
+      cancelWave,
+    );
+    if (chosen) {
+      cancelWave();
+      const { query, selectNth } = wave[chosen.index];
+      return { ...chosen.hit, usedQuery: query, usedSelectNth: selectNth };
+    }
   }
   return errors.fail(played, target);
 }
@@ -305,7 +363,9 @@ function resolveErrors() {
     onError(e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       const err = new PlayerResolveError(msg);
-      lastErr = err;
+      if (!/was cancelled/i.test(msg) || !lastErr) {
+        lastErr = err;
+      }
       // Out of range on *this* listing — which may be a movie or another season,
       // so keep looking; it only becomes the answer if nothing else plays.
       if (err.providerMax != null || /invalid episode|isn't on this stream listing/i.test(msg)) {

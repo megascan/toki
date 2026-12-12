@@ -7,12 +7,19 @@
 //! thread, and a resolve can chain many ani-cli runs (tens of seconds).
 //! See docs/player-ani-cli.md.
 
+use crate::process::{run_command_bounded, run_command_until, RunError};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const ANI_CLI_RESOLVE_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_EPISODE_PROBE_BUDGET: Duration = Duration::from_secs(30);
 
 // ─── Probe ──────────────────────────────────────────────────────────────────
 
@@ -103,17 +110,23 @@ fn first_line(s: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn run_version(bin: &Path, args: &[&str]) -> Option<String> {
+fn run_version_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     if args.is_empty() {
         return None;
     }
-    let output = Command::new(bin).args(args).output().ok()?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    let output = run_command_bounded(&mut cmd, timeout, None).ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if let Some(line) = first_line(&stdout) {
         return Some(line);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     first_line(&stderr)
+}
+
+fn run_version(bin: &Path, args: &[&str]) -> Option<String> {
+    run_version_with_timeout(bin, args, VERSION_PROBE_TIMEOUT)
 }
 
 fn probe_bin(name: &str, version_args: &[&str]) -> BinStatus {
@@ -198,6 +211,134 @@ pub struct ResolveArgs {
     pub skip: Option<bool>,
     /// Search the dubbed listing (`--dub`). Defaults to sub.
     pub dub: Option<bool>,
+    /// Optional cancellation group/batch ID (`batch` or `batch:wave`).
+    pub resolve_id: Option<String>,
+    /// Whether to binary-search the provider's highest episode on `invalid episode`.
+    /// Disabled during multi-candidate waves; defaults to true for single-listing calls.
+    pub probe_max_episode: Option<bool>,
+}
+
+struct CancelEntry {
+    flag: Arc<AtomicBool>,
+    active: usize,
+    seq: u64,
+}
+
+static RESOLVE_CANCELS: OnceLock<Mutex<HashMap<String, CancelEntry>>> = OnceLock::new();
+static RESOLVE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_CACHED_CANCEL_IDS: usize = 128;
+
+fn resolve_cancels() -> &'static Mutex<HashMap<String, CancelEntry>> {
+    RESOLVE_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_inactive_cancels(map: &mut HashMap<String, CancelEntry>) {
+    if map.len() <= MAX_CACHED_CANCEL_IDS {
+        return;
+    }
+    let mut inactive: Vec<(String, u64)> = map
+        .iter()
+        .filter(|(_, e)| e.active == 0)
+        .map(|(k, e)| (k.clone(), e.seq))
+        .collect();
+    inactive.sort_by_key(|(_, seq)| *seq);
+    let to_remove = map.len().saturating_sub(MAX_CACHED_CANCEL_IDS);
+    for (k, _) in inactive.into_iter().take(to_remove) {
+        map.remove(&k);
+    }
+}
+
+struct ResolveGuard {
+    id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl ResolveGuard {
+    fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+impl Drop for ResolveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = resolve_cancels().lock() {
+            if let Some(entry) = map.get_mut(&self.id) {
+                entry.active = entry.active.saturating_sub(1);
+            }
+            prune_inactive_cancels(&mut map);
+        }
+    }
+}
+
+fn acquire_resolve_cancel(resolve_id: Option<&str>) -> Option<ResolveGuard> {
+    let id = resolve_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut map = resolve_cancels().lock().ok()?;
+    let parent_cancelled = id
+        .split_once(':')
+        .and_then(|(parent, _)| map.get(parent))
+        .is_some_and(|e| e.flag.load(Ordering::Acquire));
+
+    let seq = RESOLVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let entry = map.entry(id.to_string()).or_insert_with(|| CancelEntry {
+        flag: Arc::new(AtomicBool::new(parent_cancelled)),
+        active: 0,
+        seq,
+    });
+    if parent_cancelled {
+        entry.flag.store(true, Ordering::Release);
+    }
+    entry.active += 1;
+    entry.seq = seq;
+    let flag = Arc::clone(&entry.flag);
+    Some(ResolveGuard {
+        id: id.to_string(),
+        flag,
+    })
+}
+
+/// Cancel an in-flight resolve batch or wave (`resolve_id`), or all active
+/// resolves when `resolve_id` is omitted/empty.
+#[tauri::command]
+pub fn player_cancel_resolve(resolve_id: Option<String>) {
+    let Ok(mut map) = resolve_cancels().lock() else {
+        return;
+    };
+    let seq = RESOLVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    match resolve_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let entry = map.entry(id.to_string()).or_insert_with(|| CancelEntry {
+                flag: Arc::new(AtomicBool::new(true)),
+                active: 0,
+                seq,
+            });
+            entry.flag.store(true, Ordering::Release);
+            entry.seq = seq;
+
+            let prefix = format!("{id}:");
+            for (k, v) in map.iter() {
+                if k.starts_with(&prefix) {
+                    v.flag.store(true, Ordering::Release);
+                }
+            }
+            prune_inactive_cancels(&mut map);
+        }
+        None => {
+            for entry in map.values() {
+                entry.flag.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+fn timeout_error_message(timeout: Duration) -> String {
+    format!(
+        "ani-cli timed out after {}s while resolving the stream.",
+        timeout.as_secs().max(1)
+    )
+}
+
+fn cancelled_error_message() -> String {
+    "Stream resolution was cancelled.".into()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -277,6 +418,12 @@ fn classify_ani_cli_failure(combined: &str, episode: u32) -> String {
     }
     if plain.contains("cloudflare") || plain.contains("blocked") {
         return "Stream source blocked (Cloudflare/WAF). Try again later.".into();
+    }
+    if plain.contains("timed out") {
+        return "ani-cli timed out while resolving the stream.".into();
+    }
+    if plain.contains("cancelled") {
+        return cancelled_error_message();
     }
     let tail: String = strip_ansi(combined)
         .chars()
@@ -471,21 +618,41 @@ impl AniTarget<'_> {
     }
 }
 
-fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, CapturedPlayArgs) {
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_ani_cli_capture_with_timeout(
+    t: AniTarget,
+    episode: u32,
+    skip: bool,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(String, CapturedPlayArgs), RunError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(RunError::Cancelled);
+    }
+
     // The frontend races several title/match variants at once, often for the
     // same episode — each run needs its own capture dir.
-    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static RUN: AtomicU64 = AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
         "toki-ani-capture-{}-{}-{}",
         std::process::id(),
         episode,
-        RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        RUN.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::create_dir_all(&tmp);
+    let _tmp_guard = TempDirGuard(tmp.clone());
+
     let capture_file = tmp.join("args.txt");
     let player = match write_capture_player(&tmp) {
         Ok(p) => p,
-        Err(e) => return (e, CapturedPlayArgs::default()),
+        Err(e) => return Ok((e, CapturedPlayArgs::default())),
     };
 
     let mut cmd = Command::new(t.ani);
@@ -502,73 +669,149 @@ fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, Captu
         cmd.arg("--skip");
     }
     cmd.arg(t.query);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
 
-    let combined = match cmd.output() {
+    let combined = match run_command_bounded(&mut cmd, timeout, cancel) {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             format!("{stdout}\n{stderr}")
         }
-        Err(e) => format!("spawn failed: {e}"),
+        Err(RunError::Spawn(e)) => format!("spawn failed: {e}"),
+        Err(RunError::Wait(e)) => format!("wait failed: {e}"),
+        Err(e @ (RunError::TimedOut(_) | RunError::Cancelled)) => return Err(e),
     };
 
     let captured = std::fs::read_to_string(&capture_file)
         .map(|s| parse_captured_mpv_args(&s))
         .unwrap_or_default();
 
-    let _ = std::fs::remove_dir_all(&tmp);
-    (combined, captured)
+    Ok((combined, captured))
 }
 
-fn run_ani_cli_debug(t: AniTarget, episode: u32) -> String {
+fn run_ani_cli_capture(
+    t: AniTarget,
+    episode: u32,
+    skip: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(String, CapturedPlayArgs), RunError> {
+    run_ani_cli_capture_with_timeout(t, episode, skip, ANI_CLI_RESOLVE_TIMEOUT, cancel)
+}
+
+fn run_ani_cli_debug_until(
+    t: AniTarget,
+    episode: u32,
+    deadline: Instant,
+    timeout_label: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, RunError> {
     let mut cmd = Command::new(t.ani);
     cmd.env("ANI_CLI_PLAYER", "debug").env("TERM", "xterm-256color");
     t.apply(&mut cmd, episode);
     cmd.arg(t.query);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    match cmd.output() {
+
+    match run_command_until(&mut cmd, deadline, timeout_label, cancel) {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            format!("{stdout}\n{stderr}")
+            Ok(format!("{stdout}\n{stderr}"))
         }
-        Err(e) => format!("spawn failed: {e}"),
+        Err(RunError::Spawn(e)) => Ok(format!("spawn failed: {e}")),
+        Err(RunError::Wait(e)) => Ok(format!("wait failed: {e}")),
+        Err(e @ (RunError::TimedOut(_) | RunError::Cancelled)) => Err(e),
     }
+}
+
+fn run_ani_cli_debug(
+    t: AniTarget,
+    episode: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, RunError> {
+    run_ani_cli_debug_until(
+        t,
+        episode,
+        Instant::now() + ANI_CLI_RESOLVE_TIMEOUT,
+        ANI_CLI_RESOLVE_TIMEOUT,
+        cancel,
+    )
 }
 
 fn episode_is_invalid(combined: &str) -> bool {
     strip_ansi(combined).to_lowercase().contains("invalid episode")
 }
 
+fn is_definitive_capture_failure(combined: &str) -> bool {
+    let plain = strip_ansi(combined).to_lowercase();
+    plain.contains("invalid episode") || plain.contains("connection error")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpisodeProbe {
+    Available,
+    InvalidEpisode,
+    Abort,
+}
+
+fn probe_provider_episode(
+    t: AniTarget,
+    episode: u32,
+    deadline: Instant,
+    total_budget: Duration,
+    cancel: Option<&AtomicBool>,
+) -> EpisodeProbe {
+    match run_ani_cli_debug_until(t, episode, deadline, total_budget, cancel) {
+        Ok(combined) => {
+            if parse_debug_output(&combined).is_ok() {
+                EpisodeProbe::Available
+            } else if episode_is_invalid(&combined) {
+                EpisodeProbe::InvalidEpisode
+            } else {
+                // Network error, Cloudflare block, spawn error, or other non-invalid-episode failure:
+                // abort immediately rather than treating the error as a missing episode.
+                EpisodeProbe::Abort
+            }
+        }
+        Err(_) => EpisodeProbe::Abort,
+    }
+}
+
 /// Binary-search highest episode the provider accepts for this title mapping.
-fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
+/// Enforces a shared `total_budget` deadline and aborts immediately on
+/// cancellation, timeout, or any non-invalid-episode error.
+fn find_max_provider_episode(
+    t: AniTarget,
+    hi_hint: u32,
+    cancel: Option<&AtomicBool>,
+    total_budget: Duration,
+) -> Option<u32> {
+    let deadline = Instant::now() + total_budget;
     let mut hi = hi_hint.clamp(1, 200);
-    let c1 = run_ani_cli_debug(t, 1);
-    if parse_debug_output(&c1).is_err() {
+    if probe_provider_episode(t, 1, deadline, total_budget, cancel) != EpisodeProbe::Available {
         return None;
     }
-    let ch = run_ani_cli_debug(t, hi);
-    if parse_debug_output(&ch).is_ok() {
-        return Some(hi);
+    match probe_provider_episode(t, hi, deadline, total_budget, cancel) {
+        EpisodeProbe::Available => return Some(hi),
+        EpisodeProbe::Abort => return None,
+        EpisodeProbe::InvalidEpisode => {}
     }
     let mut lo = 1u32;
     let mut best = 1u32;
     while lo <= hi {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || Instant::now() >= deadline {
+            return None;
+        }
         let mid = lo + (hi - lo) / 2;
-        let cm = run_ani_cli_debug(t, mid);
-        if parse_debug_output(&cm).is_ok() {
-            best = mid;
-            lo = mid + 1;
-        } else {
-            if mid == 0 {
-                break;
+        match probe_provider_episode(t, mid, deadline, total_budget, cancel) {
+            EpisodeProbe::Available => {
+                best = mid;
+                lo = mid + 1;
             }
-            hi = mid - 1;
+            EpisodeProbe::InvalidEpisode => {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+            EpisodeProbe::Abort => return None,
         }
     }
     Some(best)
@@ -584,6 +827,12 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         return Err("Episode must be >= 1".into());
     }
 
+    let cancel_guard = acquire_resolve_cancel(args.resolve_id.as_deref());
+    let cancel = cancel_guard.as_ref().map(ResolveGuard::flag);
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(cancelled_error_message());
+    }
+
     let ani = resolve_ani_cli(args.ani_cli_path.as_deref())?;
 
     if find_on_path("fzf").is_none() {
@@ -594,6 +843,7 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
     // ani-cli dies outright when --skip is set and ani-skip is missing, so
     // degrade to no-skip rather than failing the whole resolve.
     let skip = args.skip.unwrap_or(false) && find_on_path("ani-skip").is_some();
+    let probe_max_episode = args.probe_max_episode.unwrap_or(true);
     let target = AniTarget {
         ani: &ani,
         query,
@@ -603,8 +853,12 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
     };
 
     // Primary: capture real mpv argv (includes --referrer the CDN needs).
-    let (combined, captured) =
-        run_ani_cli_capture(target, args.episode, skip);
+    let (combined, captured) = match run_ani_cli_capture(target, args.episode, skip, cancel) {
+        Ok(res) => res,
+        Err(RunError::Cancelled) => return Err(cancelled_error_message()),
+        Err(RunError::TimedOut(d)) => return Err(timeout_error_message(d)),
+        Err(e) => return Err(e.to_string()),
+    };
 
     if let Some(url) = captured.url.clone() {
         // Prefer quality label from debug-style lines if present in log.
@@ -628,8 +882,30 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         });
     }
 
+    // Skip the redundant debug fallback when capture already reported a
+    // definitive invalid episode or network failure.
+    if is_definitive_capture_failure(&combined) {
+        let mut msg = classify_ani_cli_failure(&combined, args.episode);
+        if episode_is_invalid(&combined) && probe_max_episode {
+            if let Some(max_ep) =
+                find_max_provider_episode(target, args.episode, cancel, MAX_EPISODE_PROBE_BUDGET)
+            {
+                msg = format!(
+                    "Episode {} isn't on this stream listing. Provider only has episodes 1–{} for this title (AniList may list more — cour split or upload lag). Try ep {} or lower. [providerMax={}]",
+                    args.episode, max_ep, max_ep, max_ep
+                );
+            }
+        }
+        return Err(msg);
+    }
+
     // Fallback: debug player (URL only — no referrer).
-    let debug_out = run_ani_cli_debug(target, args.episode);
+    let debug_out = match run_ani_cli_debug(target, args.episode, cancel) {
+        Ok(out) => out,
+        Err(RunError::Cancelled) => return Err(cancelled_error_message()),
+        Err(RunError::TimedOut(d)) => return Err(timeout_error_message(d)),
+        Err(e) => return Err(e.to_string()),
+    };
     match parse_debug_output(&debug_out) {
         Ok(DebugLinks { url, audio_url, subtitle_url, quality_label }) => Ok(ResolveResult {
             url,
@@ -645,9 +921,9 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         Err(_) => {
             let merged = format!("{combined}\n{debug_out}");
             let mut msg = classify_ani_cli_failure(&merged, args.episode);
-            if episode_is_invalid(&merged) {
+            if episode_is_invalid(&merged) && probe_max_episode {
                 if let Some(max_ep) =
-                    find_max_provider_episode(target, args.episode)
+                    find_max_provider_episode(target, args.episode, cancel, MAX_EPISODE_PROBE_BUDGET)
                 {
                     msg = format!(
                         "Episode {} isn't on this stream listing. Provider only has episodes 1–{} for this title (AniList may list more — cour split or upload lag). Try ep {} or lower. [providerMax={}]",
@@ -1938,5 +2214,213 @@ https://ic.example/a/sub.jpeg
         assert!(json.get("aniCli").is_some());
         assert!(json.get("aniSkip").is_some());
         assert!(json.get("ready").is_some());
+    }
+
+    #[test]
+    fn classify_timeout_and_cancel_messages() {
+        assert!(classify_ani_cli_failure("timed out after 25s", 1).contains("timed out"));
+        assert!(classify_ani_cli_failure("stream cancelled", 1).contains("cancelled"));
+        assert!(is_definitive_capture_failure("Invalid episode number"));
+        assert!(is_definitive_capture_failure("Connection error: could not fetch https://a.b/"));
+        assert!(!is_definitive_capture_failure("No sources found"));
+    }
+
+    #[cfg(unix)]
+    fn write_test_script(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "toki-player-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join(name);
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        (dir, script)
+    }
+
+    #[cfg(unix)]
+    fn count_capture_dirs_for_episode(episode: u32) -> usize {
+        let prefix = format!("toki-ani-capture-{}-{}-", std::process::id(), episode);
+        std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_version_probe_times_out_cleanly() {
+        let (dir, script) = write_test_script("fake-ver", "#!/bin/sh\nsleep 30\n");
+        let _guard = TempDirGuard(dir);
+        let started = Instant::now();
+        let res = run_version_with_timeout(&script, &["-V"], Duration::from_millis(250));
+        assert!(res.is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_ani_cli_capture_times_out_and_removes_temp_dir() {
+        let (dir, script) = write_test_script("fake-ani-hang", "#!/bin/sh\nsleep 30\n");
+        let _guard = TempDirGuard(dir);
+        let target = AniTarget {
+            ani: &script,
+            query: "frieren",
+            quality: "best",
+            select_nth: Some(1),
+            dub: false,
+        };
+        let test_ep = 99_001;
+        let started = Instant::now();
+        let res = run_ani_cli_capture_with_timeout(
+            target,
+            test_ep,
+            false,
+            Duration::from_millis(300),
+            None,
+        );
+        assert!(matches!(res, Err(RunError::TimedOut(_))), "expected timeout, got {res:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(count_capture_dirs_for_episode(test_ep), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_resolve_aborts_wave_and_removes_temp_dir() {
+        let (dir, script) = write_test_script("fake-ani-cancel", "#!/bin/sh\nsleep 30\n");
+        let _guard = TempDirGuard(dir);
+        let batch_id = format!("test-batch-{}", std::process::id());
+        let wave_id = format!("{batch_id}:w0");
+        let guard = acquire_resolve_cancel(Some(&wave_id)).unwrap();
+        let cancel_batch = batch_id.clone();
+
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            player_cancel_resolve(Some(cancel_batch));
+        });
+
+        let target = AniTarget {
+            ani: &script,
+            query: "frieren",
+            quality: "best",
+            select_nth: Some(1),
+            dub: false,
+        };
+        let test_ep = 99_002;
+        let started = Instant::now();
+        let res = run_ani_cli_capture_with_timeout(
+            target,
+            test_ep,
+            false,
+            Duration::from_secs(10),
+            Some(guard.flag()),
+        );
+        let _ = trigger.join();
+
+        assert!(matches!(res, Err(RunError::Cancelled)), "expected cancelled, got {res:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(count_capture_dirs_for_episode(test_ep), 0);
+
+        // Late-arriving wave under the already-cancelled batch must start cancelled.
+        let late_guard = acquire_resolve_cancel(Some(&format!("{batch_id}:w3"))).unwrap();
+        assert!(late_guard.flag().load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_max_provider_episode_succeeds_and_aborts_on_network_error_or_cancel() {
+        // 1. Valid provider with 12 episodes.
+        let (dir1, script1) = write_test_script(
+            "fake-ani-12",
+            r#"#!/bin/sh
+ep=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-e" ]; then shift; ep="$1"; fi
+  shift
+done
+if [ "$ep" -le 12 ]; then
+  echo "Selected link:"
+  echo "https://example.com/ep-$ep.m3u8"
+else
+  echo "Invalid episode" >&2
+  exit 1
+fi
+"#,
+        );
+        let _g1 = TempDirGuard(dir1);
+        let target1 = AniTarget {
+            ani: &script1,
+            query: "frieren",
+            quality: "best",
+            select_nth: Some(1),
+            dub: false,
+        };
+        assert_eq!(
+            find_max_provider_episode(target1, 24, None, Duration::from_secs(10)),
+            Some(12)
+        );
+
+        // 2. Network error on mid probe aborts immediately instead of reporting ep 1.
+        let counter_file = std::env::temp_dir().join(format!(
+            "toki-max-ep-count-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&counter_file);
+        let (dir2, script2) = write_test_script(
+            "fake-ani-neterr",
+            &format!(
+                r#"#!/bin/sh
+echo x >> "{}"
+ep=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-e" ]; then shift; ep="$1"; fi
+  shift
+done
+if [ "$ep" = "1" ]; then
+  echo "Selected link:"
+  echo "https://example.com/ep-1.m3u8"
+elif [ "$ep" = "24" ]; then
+  echo "Invalid episode" >&2
+  exit 1
+else
+  echo "Connection error: could not fetch https://a.b/ (curl exit 28)" >&2
+  exit 1
+fi
+"#,
+                counter_file.display()
+            ),
+        );
+        let _g2 = TempDirGuard(dir2);
+        let target2 = AniTarget {
+            ani: &script2,
+            query: "frieren",
+            quality: "best",
+            select_nth: Some(1),
+            dub: false,
+        };
+        assert_eq!(
+            find_max_provider_episode(target2, 24, None, Duration::from_secs(10)),
+            None
+        );
+        let calls = std::fs::read_to_string(&counter_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        let _ = std::fs::remove_file(&counter_file);
+        assert_eq!(calls, 3, "should stop immediately on network error (ep 1, ep 24, mid=12)");
+
+        // 3. Cancellation aborts immediately without spawning.
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            find_max_provider_episode(target1, 24, Some(&cancelled), Duration::from_secs(10)),
+            None
+        );
     }
 }

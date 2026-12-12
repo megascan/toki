@@ -5,6 +5,7 @@ mod embedder;
 mod export;
 mod image_cache;
 mod player;
+mod process;
 mod secrets;
 mod server;
 mod stream_proxy;
@@ -36,6 +37,38 @@ fn apply_linux_webview_graphics_workarounds() {
     }
 }
 
+#[cfg(target_os = "linux")]
+const GST_STARTUP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(target_os = "linux")]
+fn probe_system_autoaudiosink(gst_inspect_bin: &str, timeout: std::time::Duration) -> bool {
+    let mut cmd = std::process::Command::new(gst_inspect_bin);
+    cmd.args(["autoaudiosink"])
+        .env_remove("GST_PLUGIN_PATH")
+        .env_remove("GST_PLUGIN_SYSTEM_PATH")
+        .env("GST_REGISTRY_FORK", "yes");
+    match process::run_command_bounded(&mut cmd, timeout, None) {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let is_toki = text.contains("Toki Auto Audio Sink")
+                || text.contains("tokiautoaudio");
+            o.status.success()
+                && text.contains("Factory Details")
+                && !is_toki
+                && !text.to_lowercase().contains("no such element")
+                && !text.contains("couldn't be loaded")
+        }
+        Err(process::RunError::TimedOut(d)) => {
+            eprintln!(
+                "toki: WARNING — {gst_inspect_bin} autoaudiosink timed out after {}s; using fallback",
+                d.as_secs().max(1)
+            );
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 /// Point GStreamer at Toki's fallback autoaudiosink plugin when the system
 /// gst-plugins-good package is missing (WebKit aborts without autoaudiosink).
 #[cfg(target_os = "linux")]
@@ -57,27 +90,7 @@ fn apply_gstreamer_embed_workarounds() {
     }
 
     // Real system check: ignore any GST_PLUGIN_PATH (may already point at Toki).
-    let has_real = {
-        let out = std::process::Command::new("gst-inspect-1.0")
-            .args(["autoaudiosink"])
-            .env_remove("GST_PLUGIN_PATH")
-            .env_remove("GST_PLUGIN_SYSTEM_PATH")
-            .env("GST_REGISTRY_FORK", "yes")
-            .output();
-        match out {
-            Ok(o) => {
-                let text = String::from_utf8_lossy(&o.stdout);
-                let is_toki = text.contains("Toki Auto Audio Sink")
-                    || text.contains("tokiautoaudio");
-                o.status.success()
-                    && text.contains("Factory Details")
-                    && !is_toki
-                    && !text.to_lowercase().contains("no such element")
-                    && !text.contains("couldn't be loaded")
-            }
-            Err(_) => false,
-        }
-    };
+    let has_real = probe_system_autoaudiosink("gst-inspect-1.0", GST_STARTUP_PROBE_TIMEOUT);
     if has_real {
         eprintln!("toki: GStreamer autoaudiosink OK (system)");
         return;
@@ -189,6 +202,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             player::player_probe,
             player::player_resolve,
+            player::player_cancel_resolve,
             player::player_search,
             player::player_listing,
             player::player_play,
@@ -218,4 +232,37 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn hung_gst_inspect_times_out_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "toki-gst-hang-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake_gst = dir.join("gst-inspect-1.0");
+        std::fs::write(&fake_gst, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_gst).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_gst, perms).unwrap();
+
+        let started = Instant::now();
+        let ok = probe_system_autoaudiosink(
+            fake_gst.to_str().unwrap(),
+            Duration::from_millis(300),
+        );
+        let elapsed = started.elapsed();
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!ok, "hung gst-inspect-1.0 should fall back (return false)");
+        assert!(elapsed < Duration::from_secs(3), "probe hung for {elapsed:?}");
+    }
 }
