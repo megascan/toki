@@ -76,7 +76,14 @@ fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
 /// Agent for stream traffic (playlists, segments).
 pub fn stream_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().resolver(resolve).build())
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .resolver(resolve)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(10))
+            .build()
+    })
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
