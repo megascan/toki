@@ -398,15 +398,38 @@ fn handle(mut req: Request) {
     // The phone reached us by this name; URLs we hand back must use it too.
     let host = header(&req, "Host").unwrap_or_else(|| "localhost".into());
 
-    let reply = if let Some(rest) = path.strip_prefix("/p/") {
-        let r = stream_proxy::lan_reply(&format!("/{rest}?{query}"), &format!("http://{host}/p"));
-        Reply {
-            status: r.status,
-            content_type: r.content_type.unwrap_or_else(|| "text/plain".into()),
-            body: r.body,
-            cache: "no-store",
+    if let Some(rest) = path.strip_prefix("/p/") {
+        if req.method() == &Method::Options {
+            let mut response = Response::empty(StatusCode(204));
+            stream_proxy::add_cors(&mut response);
+            let _ = req.respond(response);
+            return;
         }
-    } else if path == "/api/profiles" {
+        let range = header(&req, "Range");
+        let proxy_path = if query.is_empty() {
+            format!("/{rest}")
+        } else {
+            format!("/{rest}?{query}")
+        };
+        let r = stream_proxy::lan_reply(
+            req.method(),
+            &proxy_path,
+            range.as_deref(),
+            &format!("http://{host}/p"),
+        );
+        stream_proxy::respond_with_headers(
+            req,
+            r,
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+            ],
+        );
+        return;
+    }
+
+    let reply = if path == "/api/profiles" {
         Reply::json(200, &host_profiles())
     } else if path == "/api/claim" {
         claim(&mut req)
@@ -819,5 +842,107 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[test]
+    fn lan_proxy_supports_options_range_and_head() {
+        let _serial = stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let data: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+        let data_c = Arc::new(data.clone());
+
+        let cdn = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let cdn_t = Arc::clone(&cdn);
+        thread::spawn(move || {
+            for req in cdn_t.incoming_requests() {
+                let range = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Range"))
+                    .map(|h| h.value.as_str().to_string());
+                if req.method() == &Method::Head {
+                    let headers = vec![
+                        Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
+                        Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+                    ];
+                    let _ = req.respond(Response::new(
+                        StatusCode(200),
+                        headers,
+                        std::io::empty(),
+                        Some(data_c.len()),
+                        None,
+                    ));
+                    continue;
+                }
+                if range.as_deref() == Some("bytes=0-1023") {
+                    let headers = vec![
+                        Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
+                        Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+                        Header::from_bytes(&b"Content-Range"[..], b"bytes 0-1023/4096".as_slice()).unwrap(),
+                    ];
+                    let _ = req.respond(Response::new(
+                        StatusCode(206),
+                        headers,
+                        std::io::Cursor::new(data_c[..1024].to_vec()),
+                        Some(1024),
+                        None,
+                    ));
+                } else {
+                    let _ = req.respond(Response::from_data((*data_c).clone()));
+                }
+            }
+        });
+
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        start(port).expect("start lan");
+        let target = format!("http://127.0.0.1:{cdn_port}/video.mp4");
+        let (loopback_url, _, _) = stream_proxy::start_proxy(&target, None, None, None).expect("start proxy");
+        let path_after_port = loopback_url
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .split_once('/')
+            .unwrap()
+            .1;
+        let lan_url = format!("http://127.0.0.1:{port}/p/{path_after_port}");
+
+        // OPTIONS preflight
+        let opt = ureq::request("OPTIONS", &lan_url).call().expect("OPTIONS");
+        assert_eq!(opt.status(), 204);
+        assert_eq!(opt.header("access-control-allow-origin"), Some("*"));
+        assert_eq!(opt.header("access-control-allow-methods"), Some("GET, HEAD, OPTIONS"));
+        assert_eq!(
+            opt.header("access-control-expose-headers"),
+            Some("Content-Length, Content-Range, Accept-Ranges")
+        );
+
+        // Range 206
+        let resp = ureq::get(&lan_url)
+            .set("Range", "bytes=0-1023")
+            .call()
+            .expect("LAN range 206");
+        assert_eq!(resp.status(), 206);
+        assert_eq!(resp.header("content-range"), Some("bytes 0-1023/4096"));
+        assert_eq!(resp.header("accept-ranges"), Some("bytes"));
+        assert_eq!(resp.header("content-length"), Some("1024"));
+        assert_eq!(
+            resp.header("access-control-expose-headers"),
+            Some("Content-Length, Content-Range, Accept-Ranges")
+        );
+        let mut body = Vec::new();
+        resp.into_reader().read_to_end(&mut body).unwrap();
+        assert_eq!(body, data[..1024]);
+
+        // HEAD
+        let head = ureq::head(&lan_url).call().expect("LAN HEAD");
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.header("content-length"), Some("4096"));
+        assert_eq!(head.header("accept-ranges"), Some("bytes"));
+        let mut head_body = Vec::new();
+        head.into_reader().read_to_end(&mut head_body).unwrap();
+        assert!(head_body.is_empty());
+
+        stream_proxy::stop_proxy();
+        stop();
+        cdn.unblock();
     }
 }

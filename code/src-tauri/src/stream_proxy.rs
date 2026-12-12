@@ -8,36 +8,43 @@
 //! http(s) host, with permissive CORS) while a stream is playing.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use std::io::Read;
+use std::fmt;
+use std::io::{self, Cursor, Read};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use url::Url;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+const PROXY_WORKERS: usize = 16;
+const PROXY_QUEUE_CAP: usize = 64;
+const SNIFF_BYTES: usize = 256;
+const MAX_BUFFERED_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Debug)]
 pub struct ProxySession {
     pub port: u16,
     token: String,
     referrer: String,
     stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    server: Arc<Server>,
+}
+
+impl fmt::Debug for ProxySession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxySession")
+            .field("port", &self.port)
+            .field("stop", &self.stop.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl Drop for ProxySession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the server with a local request so accept unblocks promptly.
-        let _ = ureq::get(&format!("http://127.0.0.1:{}/__toki_stop", self.port))
-            .timeout(Duration::from_millis(200))
-            .call();
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
+        // Ends the accept loop immediately; in-flight workers exit when done.
+        self.server.unblock();
     }
 }
 
@@ -276,14 +283,31 @@ fn rewrite_hash_line(line: &str, base: &Url, origin: &str) -> Option<String> {
     }
 }
 
-fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), String> {
-    let mut req = crate::dns::stream_agent().get(target)
-        .set("User-Agent", UA)
-        .set(
-            "Accept",
-            "*/*",
-        )
-        .timeout(Duration::from_secs(30));
+struct UpstreamResponse {
+    status: u16,
+    content_type: String,
+    content_range: Option<String>,
+    accept_ranges: Option<String>,
+    content_length: Option<u64>,
+    reader: Box<dyn Read + Send + Sync>,
+}
+
+fn fetch_upstream(
+    method: &Method,
+    target: &str,
+    referrer: &str,
+    range: Option<&str>,
+) -> Result<UpstreamResponse, String> {
+    let agent = crate::dns::stream_agent();
+    let mut req = match method {
+        Method::Head => agent.head(target),
+        _ => agent.get(target),
+    }
+    .set("User-Agent", UA)
+    .set("Accept", "*/*");
+    if let Some(range) = range {
+        req = req.set("Range", range);
+    }
     if !referrer.is_empty() {
         req = req.set("Referer", referrer);
         // Some CDNs also check Origin
@@ -296,17 +320,64 @@ fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), Str
             req = req.set("Origin", &origin);
         }
     }
-    let resp = req.call().map_err(|e| format!("upstream fetch: {e}"))?;
+    let resp = match req.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(416, resp)) => resp,
+        Err(e) => return Err(format!("upstream fetch: {e}")),
+    };
+    let status = resp.status();
     let content_type = resp
         .header("content-type")
         .unwrap_or("application/octet-stream")
         .to_string();
-    let mut body = Vec::new();
-    resp.into_reader()
-        .take(64 * 1024 * 1024)
-        .read_to_end(&mut body)
+    let content_range = resp.header("content-range").map(str::to_string);
+    let accept_ranges = resp.header("accept-ranges").map(str::to_string);
+    let content_length = resp
+        .header("content-length")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    Ok(UpstreamResponse {
+        status,
+        content_type,
+        content_range,
+        accept_ranges,
+        content_length,
+        reader: resp.into_reader(),
+    })
+}
+
+fn read_prefix(reader: &mut dyn Read, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut prefix = vec![0u8; max_bytes];
+    let mut filled = 0;
+    while filled < max_bytes {
+        match reader.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    prefix.truncate(filled);
+    Ok(prefix)
+}
+
+fn read_capped_with_prefix(
+    mut prefix: Vec<u8>,
+    mut reader: impl Read,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if prefix.len() > max_bytes {
+        return Err(format!("upstream text response exceeded {max_bytes} byte limit"));
+    }
+    let remaining = (max_bytes - prefix.len()) as u64;
+    reader
+        .by_ref()
+        .take(remaining.saturating_add(1))
+        .read_to_end(&mut prefix)
         .map_err(|e| format!("upstream read: {e}"))?;
-    Ok((content_type, body))
+    if prefix.len() > max_bytes {
+        return Err(format!("upstream text response exceeded {max_bytes} byte limit"));
+    }
+    Ok(prefix)
 }
 
 /// Some sources (ani-cli 5.1's hianime) hand out one quality's playlist —
@@ -323,7 +394,11 @@ pub(crate) fn master_with_audio(url: &str, referrer: Option<&str>) -> Option<Str
         return None;
     }
     master.set_path(&format!("{parent}/master.m3u8"));
-    let (_, body) = fetch_upstream(master.as_str(), referrer.unwrap_or("")).ok()?;
+    let upstream = fetch_upstream(&Method::Get, master.as_str(), referrer.unwrap_or(""), None).ok()?;
+    if upstream.status != 200 || upstream.content_length.is_some_and(|n| n > MAX_BUFFERED_TEXT_BYTES as u64) {
+        return None;
+    }
+    let body = read_capped_with_prefix(Vec::new(), upstream.reader, MAX_BUFFERED_TEXT_BYTES).ok()?;
     let text = String::from_utf8_lossy(&body);
     let separate_audio = text.lines().any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
     let variants_use_it = text.lines().any(|l| l.starts_with("#EXT-X-STREAM-INF") && l.contains("AUDIO="));
@@ -341,20 +416,52 @@ fn is_m3u8(content_type: &str, target: &str, body: &[u8]) -> bool {
     body.starts_with(b"#EXTM3U")
 }
 
+pub enum ReplyBody {
+    Bytes(Vec<u8>),
+    Stream(Box<dyn Read + Send>),
+}
+
 /// A proxied response, before CORS headers are added.
 pub struct Reply {
     pub status: u16,
     pub content_type: Option<String>,
-    pub body: Vec<u8>,
+    pub content_range: Option<String>,
+    pub accept_ranges: Option<String>,
+    pub content_length: Option<u64>,
+    pub body: ReplyBody,
 }
 
 impl Reply {
+    fn bytes(status: u16, content_type: Option<String>, body: Vec<u8>) -> Self {
+        let content_length = Some(body.len() as u64);
+        Reply {
+            status,
+            content_type,
+            content_range: None,
+            accept_ranges: None,
+            content_length,
+            body: ReplyBody::Bytes(body),
+        }
+    }
+
     fn text(status: u16, body: impl Into<String>) -> Self {
-        Reply { status, content_type: None, body: body.into().into_bytes() }
+        Reply::bytes(status, None, body.into().into_bytes())
     }
 
     fn vtt(body: Vec<u8>) -> Self {
-        Reply { status: 200, content_type: Some("text/vtt; charset=utf-8".into()), body }
+        Reply::bytes(200, Some("text/vtt; charset=utf-8".into()), body)
+    }
+
+    #[cfg(test)]
+    fn into_bytes(self) -> Vec<u8> {
+        match self.body {
+            ReplyBody::Bytes(b) => b,
+            ReplyBody::Stream(mut r) => {
+                let mut b = Vec::new();
+                let _ = r.read_to_end(&mut b);
+                b
+            }
+        }
     }
 }
 
@@ -370,13 +477,16 @@ fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
     if let Some(vtt) = srt_to_vtt(&text) {
         return Reply::vtt(vtt.into_bytes());
     }
-    Reply { status: 200, content_type: Some(content_type), body }
+    Reply::bytes(200, Some(content_type), body)
 }
 
-/// Answer one proxied GET. Media uses `/<token>/v/<target>`, subtitles use
+/// Answer one proxied GET/HEAD. Media uses `/<token>/v/<target>`, subtitles use
 /// `/<token>/s/<target>`, and rewritten playlist
 /// URIs hang off `base` (`http://127.0.0.1:<port>`, or the LAN server's `/p`).
-fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
+fn reply(method: &Method, path: &str, range: Option<&str>, token: &str, referrer: &str, base: &str) -> Reply {
+    if method != &Method::Get && method != &Method::Head {
+        return Reply::text(405, "method not allowed");
+    }
     let target_prefix = format!("/{token}/v/");
     let subtitle_prefix = format!("/{token}/s/");
     let origin = format!("{base}/{token}");
@@ -386,11 +496,21 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
             return Reply::text(400, "bad master path");
         };
         return match (decode_target(v), decode_target(a)) {
-            (Ok(v), Ok(a)) => Reply {
-                status: 200,
-                content_type: Some("application/vnd.apple.mpegurl".into()),
-                body: synth_master(&v, &a, &origin).into_bytes(),
-            },
+            (Ok(v), Ok(a)) => {
+                let body = synth_master(&v, &a, &origin).into_bytes();
+                if method == &Method::Head {
+                    Reply {
+                        status: 200,
+                        content_type: Some("application/vnd.apple.mpegurl".into()),
+                        content_range: None,
+                        accept_ranges: None,
+                        content_length: Some(body.len() as u64),
+                        body: ReplyBody::Stream(Box::new(io::empty())),
+                    }
+                } else {
+                    Reply::bytes(200, Some("application/vnd.apple.mpegurl".into()), body)
+                }
+            }
             _ => Reply::text(400, "bad master path"),
         };
     }
@@ -403,46 +523,140 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
         Ok(t) => t,
         Err(e) => return Reply::text(400, e),
     };
-    match fetch_upstream(&target, referrer) {
-        Ok((ct, body)) if subtitle.is_some() => subtitle_reply(ct, body),
-        Ok((ct, body)) if is_m3u8(&ct, &target, &body) => {
-            let text = String::from_utf8_lossy(&body);
-            let rewritten = match Url::parse(&target) {
-                Ok(base) => rewrite_m3u8(&text, &base, &origin),
-                Err(_) => text.into_owned(),
-            };
-            Reply {
-                status: 200,
-                content_type: Some("application/vnd.apple.mpegurl".into()),
-                body: rewritten.into_bytes(),
-            }
+    let mut upstream = match fetch_upstream(method, &target, referrer, range) {
+        Ok(u) => u,
+        Err(e) => return Reply::text(502, e),
+    };
+
+    if method == &Method::Head {
+        return Reply {
+            status: upstream.status,
+            content_type: Some(upstream.content_type),
+            content_range: upstream.content_range,
+            accept_ranges: upstream.accept_ranges,
+            content_length: upstream.content_length,
+            body: ReplyBody::Stream(Box::new(io::empty())),
+        };
+    }
+
+    if upstream.status == 416 {
+        return Reply {
+            status: 416,
+            content_type: Some(upstream.content_type),
+            content_range: upstream.content_range,
+            accept_ranges: upstream.accept_ranges,
+            content_length: upstream.content_length,
+            body: ReplyBody::Stream(upstream.reader),
+        };
+    }
+
+    if subtitle.is_some() {
+        if upstream.content_length.is_some_and(|n| n > MAX_BUFFERED_TEXT_BYTES as u64) {
+            return Reply::text(502, "upstream subtitle exceeded size limit");
         }
-        Ok((_, body)) if is_ass(&body) => Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes()),
-        Ok((_, body)) if is_mpeg_ts(&body) => Reply { status: 200, content_type: Some("video/mp2t".into()), body },
-        Ok((ct, body)) => Reply { status: 200, content_type: Some(ct), body },
-        Err(e) => Reply::text(502, e),
+        return match read_capped_with_prefix(Vec::new(), upstream.reader, MAX_BUFFERED_TEXT_BYTES) {
+            Ok(body) => subtitle_reply(upstream.content_type, body),
+            Err(e) => Reply::text(502, e),
+        };
+    }
+
+    let prefix = match read_prefix(upstream.reader.as_mut(), SNIFF_BYTES) {
+        Ok(p) => p,
+        Err(e) => return Reply::text(502, format!("upstream read: {e}")),
+    };
+
+    if upstream.status == 200 && is_m3u8(&upstream.content_type, &target, &prefix) {
+        if upstream.content_length.is_some_and(|n| n > MAX_BUFFERED_TEXT_BYTES as u64) {
+            return Reply::text(502, "upstream playlist exceeded size limit");
+        }
+        let body = match read_capped_with_prefix(prefix, upstream.reader, MAX_BUFFERED_TEXT_BYTES) {
+            Ok(b) => b,
+            Err(e) => return Reply::text(502, e),
+        };
+        let text = String::from_utf8_lossy(&body);
+        let rewritten = match Url::parse(&target) {
+            Ok(base) => rewrite_m3u8(&text, &base, &origin),
+            Err(_) => text.into_owned(),
+        };
+        return Reply::bytes(200, Some("application/vnd.apple.mpegurl".into()), rewritten.into_bytes());
+    }
+
+    if upstream.status == 200 && is_ass(&prefix) {
+        if upstream.content_length.is_some_and(|n| n > MAX_BUFFERED_TEXT_BYTES as u64) {
+            return Reply::text(502, "upstream subtitle exceeded size limit");
+        }
+        let body = match read_capped_with_prefix(prefix, upstream.reader, MAX_BUFFERED_TEXT_BYTES) {
+            Ok(b) => b,
+            Err(e) => return Reply::text(502, e),
+        };
+        return Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes());
+    }
+
+    let content_type = if is_mpeg_ts(&prefix) {
+        "video/mp2t".to_string()
+    } else {
+        upstream.content_type
+    };
+    let reader: Box<dyn Read + Send> = Box::new(Cursor::new(prefix).chain(upstream.reader));
+    Reply {
+        status: upstream.status,
+        content_type: Some(content_type),
+        content_range: upstream.content_range,
+        accept_ranges: upstream.accept_ranges,
+        content_length: upstream.content_length,
+        body: ReplyBody::Stream(reader),
     }
 }
 
-fn respond(request: tiny_http::Request, r: Reply) {
-    let mut response = Response::from_data(r.body).with_status_code(StatusCode(r.status));
+pub(crate) fn respond_with_headers(request: tiny_http::Request, r: Reply, extra_headers: &[(&str, &str)]) {
+    let mut headers = Vec::new();
     if let Some(ct) = r.content_type {
         if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.into_bytes()) {
-            response.add_header(h);
+            headers.push(h);
         }
     }
+    if let Some(cr) = r.content_range {
+        if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], cr.into_bytes()) {
+            headers.push(h);
+        }
+    }
+    if let Some(ar) = r.accept_ranges {
+        if let Ok(h) = Header::from_bytes(&b"Accept-Ranges"[..], ar.into_bytes()) {
+            headers.push(h);
+        }
+    }
+    for (k, v) in extra_headers {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            headers.push(h);
+        }
+    }
+    let data_length = r.content_length.and_then(|n| usize::try_from(n).ok());
+    let reader: Box<dyn Read + Send> = match r.body {
+        ReplyBody::Bytes(b) => Box::new(Cursor::new(b)),
+        ReplyBody::Stream(s) => s,
+    };
+    let mut response = Response::new(StatusCode(r.status), headers, reader, data_length, None)
+        .with_chunked_threshold(usize::MAX);
     add_cors(&mut response);
     let _ = request.respond(response);
 }
 
+fn respond(request: tiny_http::Request, r: Reply) {
+    respond_with_headers(request, r, &[]);
+}
+
+fn request_header(req: &tiny_http::Request, name: &str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().to_string())
+}
+
 fn handle_one(request: tiny_http::Request, token: &str, referrer: &str, base: &str, stop: &AtomicBool) {
-    let url_path = request.url().to_string();
-    if url_path.starts_with("/__toki_stop") {
-        let _ = request.respond(Response::from_string("bye").with_status_code(StatusCode(200)));
-        return;
-    }
     if stop.load(Ordering::SeqCst) {
-        let _ = request.respond(Response::from_string("stopped").with_status_code(StatusCode(503)));
+        let mut resp = Response::from_string("stopped").with_status_code(StatusCode(503));
+        add_cors(&mut resp);
+        let _ = request.respond(resp);
         return;
     }
 
@@ -454,32 +668,41 @@ fn handle_one(request: tiny_http::Request, token: &str, referrer: &str, base: &s
         return;
     }
 
-    respond(request, reply(&url_path, token, referrer, base));
+    let url_path = request.url().to_string();
+    let method = request.method().clone();
+    let range = request_header(&request, "Range");
+    respond(request, reply(&method, &url_path, range.as_deref(), token, referrer, base));
 }
 
 /// The current stream, served through the LAN server (server.rs) instead of
 /// the loopback port. `path` is what followed the server's `/p` prefix.
-pub fn lan_reply(path: &str, base: &str) -> Reply {
+pub fn lan_reply(method: &Method, path: &str, range: Option<&str>, base: &str) -> Reply {
     let session = PROXY
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|s| (s.token.clone(), s.referrer.clone())));
     match session {
-        Some((token, referrer)) => reply(path, &token, &referrer, base),
+        Some((token, referrer)) => reply(method, path, range, &token, &referrer, base),
         None => Reply::text(404, "no stream playing"),
     }
 }
 
-fn add_cors<R: std::io::Read>(response: &mut Response<R>) {
+pub(crate) fn add_cors<R: std::io::Read>(response: &mut Response<R>) {
     if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
         response.add_header(h);
     }
-    if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, OPTIONS"[..]) {
+    if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, HEAD, OPTIONS"[..]) {
         response.add_header(h);
     }
     if let Ok(h) = Header::from_bytes(
         &b"Access-Control-Allow-Headers"[..],
         &b"Content-Type, Range"[..],
+    ) {
+        response.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes(
+        &b"Access-Control-Expose-Headers"[..],
+        &b"Content-Length, Content-Range, Accept-Ranges"[..],
     ) {
         response.add_header(h);
     }
@@ -506,27 +729,62 @@ pub fn start_proxy(
         .map_err(|e| format!("proxy addr: {e}"))?
         .port();
     // tiny_http needs ownership of the listener via from_listener
-    let server = Server::from_listener(listener, None).map_err(|e| format!("proxy server: {e}"))?;
+    let server = Arc::new(Server::from_listener(listener, None).map_err(|e| format!("proxy server: {e}"))?);
 
     let token = session_token()?;
     let base = format!("http://127.0.0.1:{port}");
     let origin = format!("{base}/{token}");
 
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_t = Arc::clone(&stop);
-    let referrer_t = referrer.clone();
-    let token_t = token.clone();
+    let (tx, rx) = mpsc::sync_channel::<tiny_http::Request>(PROXY_QUEUE_CAP);
+    let rx = Arc::new(Mutex::new(rx));
 
-    let join = thread::Builder::new()
+    for i in 0..PROXY_WORKERS {
+        let rx_w = Arc::clone(&rx);
+        let token_w = token.clone();
+        let referrer_w = referrer.clone();
+        let base_w = base.clone();
+        let stop_w = Arc::clone(&stop);
+        thread::Builder::new()
+            .name(format!("toki-proxy-w{i}"))
+            .spawn(move || loop {
+                let req = {
+                    let Ok(guard) = rx_w.lock() else { break };
+                    guard.recv()
+                };
+                match req {
+                    Ok(req) => handle_one(req, &token_w, &referrer_w, &base_w, &stop_w),
+                    Err(_) => break,
+                }
+            })
+            .map_err(|e| format!("spawn proxy worker: {e}"))?;
+    }
+
+    let accept = Arc::clone(&server);
+    let stop_a = Arc::clone(&stop);
+    thread::Builder::new()
         .name("toki-stream-proxy".into())
         .spawn(move || {
-            // tiny_http recv blocks; check stop between requests.
-            while !stop_t.load(Ordering::SeqCst) {
-                // recv_timeout yields Ok(None) on timeout; errors are transient.
-                if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(500)) {
-                    handle_one(req, &token_t, &referrer_t, &base, &stop_t);
+            for req in accept.incoming_requests() {
+                if stop_a.load(Ordering::SeqCst) {
+                    let mut resp = Response::from_string("stopped").with_status_code(StatusCode(503));
+                    add_cors(&mut resp);
+                    let _ = req.respond(resp);
+                    continue;
+                }
+                if req.method() == &Method::Options {
+                    let mut resp = Response::empty(StatusCode(204));
+                    add_cors(&mut resp);
+                    let _ = req.respond(resp);
+                    continue;
+                }
+                if let Err(mpsc::TrySendError::Full(req)) = tx.try_send(req) {
+                    let mut resp = Response::from_string("proxy busy").with_status_code(StatusCode(503));
+                    add_cors(&mut resp);
+                    let _ = req.respond(resp);
                 }
             }
+            // Dropping `tx` unblocks and terminates all idle worker threads.
         })
         .map_err(|e| format!("spawn proxy thread: {e}"))?;
 
@@ -549,20 +807,22 @@ pub fn start_proxy(
         token,
         referrer,
         stop,
-        join: Some(join),
+        server,
     };
 
-    let mut slot = PROXY.lock().map_err(|_| "proxy lock poisoned")?;
-    // Drop previous session (stops thread).
-    *slot = Some(session);
+    let old = {
+        let mut slot = PROXY.lock().map_err(|_| "proxy lock poisoned")?;
+        slot.replace(session)
+    };
+    // Drop previous session outside the lock so teardown never blocks PROXY.lock().
+    drop(old);
 
     Ok((playlist_url, subtitle_path, port))
 }
 
 pub fn stop_proxy() {
-    if let Ok(mut slot) = PROXY.lock() {
-        *slot = None;
-    }
+    let old = PROXY.lock().ok().and_then(|mut slot| slot.take());
+    drop(old);
 }
 
 pub fn proxy_active() -> bool {
@@ -576,6 +836,8 @@ pub fn proxy_active() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn rewrite_playlist_lines() {
@@ -610,11 +872,11 @@ mod tests {
         let expected = b"WEBVTT\n\n00:00:01.123 --> 00:00:02.456\n<i>First</i>\nSecond line\n\n00:00:03.000 --> 00:00:04.000\nLast\n\n";
         let converted = subtitle_reply("application/x-subrip".into(), srt.as_bytes().to_vec());
         assert_eq!(converted.content_type.as_deref(), Some("text/vtt; charset=utf-8"));
-        assert_eq!(converted.body, expected);
+        assert_eq!(converted.into_bytes(), expected);
 
         let supplied = subtitle_reply("application/octet-stream".into(), expected.to_vec());
-        assert_eq!(supplied.content_type, converted.content_type);
-        assert_eq!(supplied.body, expected);
+        assert_eq!(supplied.content_type.as_deref(), Some("text/vtt; charset=utf-8"));
+        assert_eq!(supplied.into_bytes(), expected);
     }
 
     #[test]
@@ -622,14 +884,17 @@ mod tests {
         let token = "tok";
         let base = "http://127.0.0.1:9";
         let path = format!("/{token}{}", master_path_for("https://cdn.x/v.m3u8", "https://cdn.x/a.m3u8"));
-        let r = reply(&path, token, "", base);
+        let r = reply(&Method::Get, &path, None, token, "", base);
         assert_eq!(r.status, 200);
-        let body = String::from_utf8(r.body).unwrap();
+        let body = String::from_utf8(r.into_bytes()).unwrap();
         let audio = format!("URI=\"{base}/{token}{}\"", proxy_path_for("https://cdn.x/a.m3u8"));
         assert!(body.contains(&audio), "{body}");
         assert!(body.contains(&format!("{base}/{token}{}", proxy_path_for("https://cdn.x/v.m3u8"))));
         assert!(body.contains("AUDIO=\"aud\""));
-        assert_eq!(reply(&format!("/other{}", master_path_for("https://a/", "https://b/")), token, "", base).status, 404);
+        assert_eq!(
+            reply(&Method::Get, &format!("/other{}", master_path_for("https://a/", "https://b/")), None, token, "", base).status,
+            404
+        );
     }
 
     #[test]
@@ -656,6 +921,444 @@ mod tests {
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
         stop_proxy();
+    }
+
+    struct PatternReader {
+        remaining: usize,
+        offset: usize,
+    }
+
+    impl Read for PatternReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.remaining);
+            for (i, byte) in buf[..n].iter_mut().enumerate() {
+                *byte = ((self.offset + i) % 251) as u8;
+            }
+            self.offset += n;
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn concurrent_requests_do_not_block_on_slow_upstream() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let arrived = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let cdn = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let cdn_t = Arc::clone(&cdn);
+        let gate_t = Arc::clone(&gate);
+        let arrived_t = Arc::clone(&arrived);
+        thread::spawn(move || {
+            for req in cdn_t.incoming_requests() {
+                let gate_r = Arc::clone(&gate_t);
+                let arrived_r = Arc::clone(&arrived_t);
+                thread::spawn(move || match req.url() {
+                    "/slow.ts" => {
+                        {
+                            let (lock, cv) = &*arrived_r;
+                            *lock.lock().unwrap() = true;
+                            cv.notify_all();
+                        }
+                        let (lock, cv) = &*gate_r;
+                        let mut released = lock.lock().unwrap();
+                        while !*released {
+                            released = cv.wait(released).unwrap();
+                        }
+                        let _ = req.respond(Response::from_string("SLOW"));
+                    }
+                    "/fast.ts" => {
+                        let _ = req.respond(Response::from_string("FAST"));
+                    }
+                    "/sub.vtt" => {
+                        let _ = req.respond(Response::from_string("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n"));
+                    }
+                    _ => {
+                        let _ = req.respond(Response::empty(StatusCode(404)));
+                    }
+                });
+            }
+        });
+
+        let slow_url = format!("http://127.0.0.1:{cdn_port}/slow.ts");
+        let fast_url = format!("http://127.0.0.1:{cdn_port}/fast.ts");
+        let sub_url = format!("http://127.0.0.1:{cdn_port}/sub.vtt");
+        let (playlist, sub_proxy, port) = start_proxy(&slow_url, None, None, Some(&sub_url)).expect("start");
+        let token = playlist
+            .strip_prefix(&format!("http://127.0.0.1:{port}/"))
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let slow_proxy = format!("http://127.0.0.1:{port}/{token}{}", proxy_path_for(&slow_url));
+        let fast_proxy = format!("http://127.0.0.1:{port}/{token}{}", proxy_path_for(&fast_url));
+        let sub_proxy = sub_proxy.unwrap();
+
+        let slow_handle = thread::spawn(move || {
+            ureq::get(&slow_proxy)
+                .timeout(Duration::from_secs(5))
+                .call()
+                .expect("slow")
+                .into_string()
+                .unwrap()
+        });
+
+        // Wait until the slow request is actively stalled at the upstream CDN.
+        {
+            let (lock, cv) = &*arrived;
+            let mut seen = lock.lock().unwrap();
+            while !*seen {
+                let (guard, timeout) = cv.wait_timeout(seen, Duration::from_secs(3)).unwrap();
+                assert!(!timeout.timed_out(), "slow request never reached upstream");
+                seen = guard;
+            }
+        }
+
+        let start = Instant::now();
+        let opt = ureq::request("OPTIONS", &fast_proxy)
+            .timeout(Duration::from_secs(2))
+            .call()
+            .expect("OPTIONS");
+        assert_eq!(opt.status(), 204);
+        assert_eq!(opt.header("access-control-allow-methods"), Some("GET, HEAD, OPTIONS"));
+        assert_eq!(
+            opt.header("access-control-expose-headers"),
+            Some("Content-Length, Content-Range, Accept-Ranges")
+        );
+
+        let fast = ureq::get(&fast_proxy)
+            .timeout(Duration::from_secs(2))
+            .call()
+            .expect("fast segment")
+            .into_string()
+            .unwrap();
+        assert_eq!(fast, "FAST");
+
+        let sub = ureq::get(&sub_proxy)
+            .timeout(Duration::from_secs(2))
+            .call()
+            .expect("subtitle");
+        assert_eq!(sub.header("content-type"), Some("text/vtt; charset=utf-8"));
+        assert!(sub.into_string().unwrap().starts_with("WEBVTT"));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "concurrent requests took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Release stalled upstream.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(slow_handle.join().unwrap(), "SLOW");
+        stop_proxy();
+        cdn.unblock();
+    }
+
+    #[test]
+    fn teardown_does_not_block_on_stalled_upstream() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let arrived = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let cdn = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let cdn_t = Arc::clone(&cdn);
+        let gate_t = Arc::clone(&gate);
+        let arrived_t = Arc::clone(&arrived);
+        thread::spawn(move || {
+            for req in cdn_t.incoming_requests() {
+                let gate_r = Arc::clone(&gate_t);
+                let arrived_r = Arc::clone(&arrived_t);
+                thread::spawn(move || {
+                    {
+                        let (lock, cv) = &*arrived_r;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (lock, cv) = &*gate_r;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                    let _ = req.respond(Response::from_string("DONE"));
+                });
+            }
+        });
+
+        let target = format!("http://127.0.0.1:{cdn_port}/stalled.ts");
+        let (playlist, _, _) = start_proxy(&target, None, None, None).expect("start 1");
+        let _stalled = thread::spawn(move || {
+            let _ = ureq::get(&playlist).timeout(Duration::from_secs(5)).call();
+        });
+
+        {
+            let (lock, cv) = &*arrived;
+            let mut seen = lock.lock().unwrap();
+            while !*seen {
+                let (guard, timeout) = cv.wait_timeout(seen, Duration::from_secs(3)).unwrap();
+                assert!(!timeout.timed_out(), "stalled request never reached upstream");
+                seen = guard;
+            }
+        }
+
+        // Switching episode (start_proxy) must complete in < 50ms.
+        let t0 = Instant::now();
+        let _ = start_proxy(&target, None, None, None).expect("start 2");
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "start_proxy blocked for {:?}",
+            t0.elapsed()
+        );
+        assert!(proxy_active());
+
+        // Stopping proxy must complete in < 50ms and not block proxy_active or lan_reply.
+        let t1 = Instant::now();
+        stop_proxy();
+        assert!(
+            t1.elapsed() < Duration::from_millis(50),
+            "stop_proxy blocked for {:?}",
+            t1.elapsed()
+        );
+        assert!(!proxy_active());
+        assert_eq!(lan_reply(&Method::Get, "/x/v/aHR0cDovL2V4YW1wbGUuY29t", None, "http://127.0.0.1/p").status, 404);
+
+        // Release upstream so the detached worker finishes promptly.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        cdn.unblock();
+    }
+
+    #[test]
+    fn range_head_and_416_forwarded_on_loopback() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let data: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+        let data_c = Arc::new(data.clone());
+
+        let cdn = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let cdn_t = Arc::clone(&cdn);
+        thread::spawn(move || {
+            for req in cdn_t.incoming_requests() {
+                let range = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Range"))
+                    .map(|h| h.value.as_str().to_string());
+                if req.method() == &Method::Head {
+                    let headers = vec![
+                        Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
+                        Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+                    ];
+                    let _ = req.respond(Response::new(
+                        StatusCode(200),
+                        headers,
+                        io::empty(),
+                        Some(data_c.len()),
+                        None,
+                    ));
+                    continue;
+                }
+                match range.as_deref() {
+                    Some("bytes=0-1023") => {
+                        let slice = data_c[..1024].to_vec();
+                        let headers = vec![
+                            Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
+                            Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+                            Header::from_bytes(&b"Content-Range"[..], b"bytes 0-1023/4096".as_slice()).unwrap(),
+                        ];
+                        let _ = req.respond(Response::new(
+                            StatusCode(206),
+                            headers,
+                            Cursor::new(slice),
+                            Some(1024),
+                            None,
+                        ));
+                    }
+                    Some("bytes=5000-6000") => {
+                        let headers = vec![
+                            Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+                            Header::from_bytes(&b"Content-Range"[..], b"bytes */4096".as_slice()).unwrap(),
+                        ];
+                        let _ = req.respond(Response::new(
+                            StatusCode(416),
+                            headers,
+                            io::empty(),
+                            Some(0),
+                            None,
+                        ));
+                    }
+                    _ => {
+                        let headers = vec![
+                            Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
+                            Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+                        ];
+                        let _ = req.respond(Response::new(
+                            StatusCode(200),
+                            headers,
+                            Cursor::new((*data_c).clone()),
+                            Some(data_c.len()),
+                            None,
+                        ));
+                    }
+                }
+            }
+        });
+
+        let target = format!("http://127.0.0.1:{cdn_port}/video.mp4");
+        let (url, _, _) = start_proxy(&target, None, None, None).expect("start");
+
+        // 206 Partial Content
+        let resp = ureq::get(&url)
+            .set("Range", "bytes=0-1023")
+            .timeout(Duration::from_secs(5))
+            .call()
+            .expect("range 206");
+        assert_eq!(resp.status(), 206);
+        assert_eq!(resp.header("content-range"), Some("bytes 0-1023/4096"));
+        assert_eq!(resp.header("accept-ranges"), Some("bytes"));
+        assert_eq!(resp.header("content-length"), Some("1024"));
+        assert_eq!(
+            resp.header("access-control-expose-headers"),
+            Some("Content-Length, Content-Range, Accept-Ranges")
+        );
+        let mut body = Vec::new();
+        resp.into_reader().read_to_end(&mut body).unwrap();
+        assert_eq!(body, data[..1024]);
+
+        // 416 Range Not Satisfiable
+        match ureq::get(&url)
+            .set("Range", "bytes=5000-6000")
+            .timeout(Duration::from_secs(5))
+            .call()
+        {
+            Err(ureq::Error::Status(416, resp)) => {
+                assert_eq!(resp.header("content-range"), Some("bytes */4096"));
+                assert_eq!(resp.header("accept-ranges"), Some("bytes"));
+                assert_eq!(
+                    resp.header("access-control-expose-headers"),
+                    Some("Content-Length, Content-Range, Accept-Ranges")
+                );
+            }
+            other => panic!("expected 416, got {other:?}"),
+        }
+
+        // HEAD
+        let head = ureq::head(&url)
+            .timeout(Duration::from_secs(5))
+            .call()
+            .expect("HEAD");
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.header("content-length"), Some("4096"));
+        assert_eq!(head.header("accept-ranges"), Some("bytes"));
+        let mut head_body = Vec::new();
+        head.into_reader().read_to_end(&mut head_body).unwrap();
+        assert!(head_body.is_empty());
+
+        stop_proxy();
+        cdn.unblock();
+    }
+
+    #[test]
+    fn streams_over_64_mib_and_rejects_oversized_playlist() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        const LARGE_LEN: usize = 65 * 1024 * 1024;
+        const OVERSIZED_PLAYLIST_LEN: usize = MAX_BUFFERED_TEXT_BYTES + 1024;
+
+        let cdn = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let cdn_t = Arc::clone(&cdn);
+        thread::spawn(move || {
+            for req in cdn_t.incoming_requests() {
+                thread::spawn(move || match req.url() {
+                    "/large.bin" => {
+                        let headers = vec![
+                            Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap(),
+                        ];
+                        let reader = PatternReader { remaining: LARGE_LEN, offset: 0 };
+                        let _ = req.respond(
+                            Response::new(
+                                StatusCode(200),
+                                headers,
+                                reader,
+                                Some(LARGE_LEN),
+                                None,
+                            )
+                            .with_chunked_threshold(usize::MAX),
+                        );
+                    }
+                    "/huge.m3u8" => {
+                        let headers = vec![
+                            Header::from_bytes(&b"Content-Type"[..], &b"application/vnd.apple.mpegurl"[..]).unwrap(),
+                        ];
+                        let header = Cursor::new(b"#EXTM3U\n".to_vec());
+                        let filler = io::repeat(b'a').take(OVERSIZED_PLAYLIST_LEN as u64);
+                        let _ = req.respond(Response::new(
+                            StatusCode(200),
+                            headers,
+                            header.chain(filler),
+                            None,
+                            None,
+                        ));
+                    }
+                    _ => {
+                        let _ = req.respond(Response::empty(StatusCode(404)));
+                    }
+                });
+            }
+        });
+
+        let large_url = format!("http://127.0.0.1:{cdn_port}/large.bin");
+        let huge_m3u8_url = format!("http://127.0.0.1:{cdn_port}/huge.m3u8");
+        let (large_proxy, _, port) = start_proxy(&large_url, None, None, None).expect("start");
+        let token = large_proxy
+            .strip_prefix(&format!("http://127.0.0.1:{port}/"))
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let huge_proxy = format!("http://127.0.0.1:{port}/{token}{}", proxy_path_for(&huge_m3u8_url));
+
+        // Stream 65 MiB (> 64 MiB) and verify every byte without buffering all 65 MiB.
+        let resp = ureq::get(&large_proxy).call().expect("large stream");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.header("content-length"), Some(&LARGE_LEN.to_string() as &str));
+        let mut reader = resp.into_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0usize;
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            for (i, &b) in buf[..n].iter().enumerate() {
+                assert_eq!(b, ((total + i) % 251) as u8, "mismatch at byte {}", total + i);
+            }
+            total += n;
+        }
+        assert_eq!(total, LARGE_LEN);
+
+        // Oversized playlist returns 502 Bad Gateway instead of truncated text.
+        match ureq::get(&huge_proxy).timeout(Duration::from_secs(10)).call() {
+            Err(ureq::Error::Status(code, _)) => assert_eq!(code, 502),
+            other => panic!("expected 502 for oversized playlist, got {other:?}"),
+        }
+
+        stop_proxy();
+        cdn.unblock();
     }
 }
 
