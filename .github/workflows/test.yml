@@ -1,0 +1,63 @@
+# Runs frontend (Vitest + TypeScript build) and Rust (cargo test --lib) test
+# suites on every pull request and push to main.
+name: Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: code/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: code
+        run: npm ci
+
+      - name: Run Vitest suite
+        working-directory: code
+        run: npm test
+
+      - name: Typecheck and build frontend
+        working-directory: code
+        run: npm run build
+
+  rust:
+    name: Rust tests
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
+            libdbus-1-dev libgstreamer1.0-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: code/src-tauri -> target
+
+      - name: Run Rust lib tests
+        working-directory: code/src-tauri
+        run: cargo test --lib

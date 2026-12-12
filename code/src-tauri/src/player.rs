@@ -471,7 +471,71 @@ impl AniTarget<'_> {
     }
 }
 
-fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, CapturedPlayArgs) {
+const ANI_CLI_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> (String, bool) {
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (format!("spawn failed: {e}"), false),
+    };
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stdout {
+            let _ = std::io::Read::read_to_end(s, &mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stderr {
+            let _ = std::io::Read::read_to_end(s, &mut buf);
+        }
+        buf
+    });
+
+    let started = std::time::Instant::now();
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    if timed_out {
+        return (
+            format!("ani-cli timed out after {}ms", timeout.as_millis()),
+            true,
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out_bytes);
+    let stderr = String::from_utf8_lossy(&err_bytes);
+    (format!("{stdout}\n{stderr}"), false)
+}
+
+fn run_ani_cli_capture_with_timeout(
+    t: AniTarget,
+    episode: u32,
+    skip: bool,
+    timeout: Duration,
+) -> (String, CapturedPlayArgs, bool) {
     // The frontend races several title/match variants at once, often for the
     // same episode — each run needs its own capture dir.
     static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -485,7 +549,7 @@ fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, Captu
     let capture_file = tmp.join("args.txt");
     let player = match write_capture_player(&tmp) {
         Ok(p) => p,
-        Err(e) => return (e, CapturedPlayArgs::default()),
+        Err(e) => return (e, CapturedPlayArgs::default(), false),
     };
 
     let mut cmd = Command::new(t.ani);
@@ -506,24 +570,21 @@ fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, Captu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let combined = match cmd.output() {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            format!("{stdout}\n{stderr}")
-        }
-        Err(e) => format!("spawn failed: {e}"),
+    let (combined, timed_out) = run_command_with_timeout(&mut cmd, timeout);
+
+    let captured = if timed_out {
+        CapturedPlayArgs::default()
+    } else {
+        std::fs::read_to_string(&capture_file)
+            .map(|s| parse_captured_mpv_args(&s))
+            .unwrap_or_default()
     };
 
-    let captured = std::fs::read_to_string(&capture_file)
-        .map(|s| parse_captured_mpv_args(&s))
-        .unwrap_or_default();
-
     let _ = std::fs::remove_dir_all(&tmp);
-    (combined, captured)
+    (combined, captured, timed_out)
 }
 
-fn run_ani_cli_debug(t: AniTarget, episode: u32) -> String {
+fn run_ani_cli_debug_with_timeout(t: AniTarget, episode: u32, timeout: Duration) -> (String, bool) {
     let mut cmd = Command::new(t.ani);
     cmd.env("ANI_CLI_PLAYER", "debug").env("TERM", "xterm-256color");
     t.apply(&mut cmd, episode);
@@ -531,14 +592,7 @@ fn run_ani_cli_debug(t: AniTarget, episode: u32) -> String {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    match cmd.output() {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            format!("{stdout}\n{stderr}")
-        }
-        Err(e) => format!("spawn failed: {e}"),
-    }
+    run_command_with_timeout(&mut cmd, timeout)
 }
 
 fn episode_is_invalid(combined: &str) -> bool {
@@ -546,22 +600,22 @@ fn episode_is_invalid(combined: &str) -> bool {
 }
 
 /// Binary-search highest episode the provider accepts for this title mapping.
-fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
+fn find_max_provider_episode(t: AniTarget, hi_hint: u32, timeout: Duration) -> Option<u32> {
     let mut hi = hi_hint.clamp(1, 200);
-    let c1 = run_ani_cli_debug(t, 1);
-    if parse_debug_output(&c1).is_err() {
+    let (c1, timed_out) = run_ani_cli_debug_with_timeout(t, 1, timeout);
+    if timed_out || parse_debug_output(&c1).is_err() {
         return None;
     }
-    let ch = run_ani_cli_debug(t, hi);
-    if parse_debug_output(&ch).is_ok() {
+    let (ch, timed_out) = run_ani_cli_debug_with_timeout(t, hi, timeout);
+    if !timed_out && parse_debug_output(&ch).is_ok() {
         return Some(hi);
     }
     let mut lo = 1u32;
     let mut best = 1u32;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let cm = run_ani_cli_debug(t, mid);
-        if parse_debug_output(&cm).is_ok() {
+        let (cm, timed_out) = run_ani_cli_debug_with_timeout(t, mid, timeout);
+        if !timed_out && parse_debug_output(&cm).is_ok() {
             best = mid;
             lo = mid + 1;
         } else {
@@ -576,6 +630,14 @@ fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
 
 #[tauri::command(async)]
 pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
+    player_resolve_inner(args, ANI_CLI_TIMEOUT, true)
+}
+
+fn player_resolve_inner(
+    args: ResolveArgs,
+    timeout: Duration,
+    require_fzf: bool,
+) -> Result<ResolveResult, String> {
     let query = args.query.trim();
     if query.is_empty() {
         return Err("Empty search query".into());
@@ -586,7 +648,7 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
 
     let ani = resolve_ani_cli(args.ani_cli_path.as_deref())?;
 
-    if find_on_path("fzf").is_none() {
+    if require_fzf && find_on_path("fzf").is_none() {
         return Err("fzf not found — ani-cli requires it even for non-interactive resolve".into());
     }
 
@@ -603,8 +665,11 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
     };
 
     // Primary: capture real mpv argv (includes --referrer the CDN needs).
-    let (combined, captured) =
-        run_ani_cli_capture(target, args.episode, skip);
+    let (combined, captured, timed_out) =
+        run_ani_cli_capture_with_timeout(target, args.episode, skip, timeout);
+    if timed_out {
+        return Err(combined);
+    }
 
     if let Some(url) = captured.url.clone() {
         // Prefer quality label from debug-style lines if present in log.
@@ -629,7 +694,10 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
     }
 
     // Fallback: debug player (URL only — no referrer).
-    let debug_out = run_ani_cli_debug(target, args.episode);
+    let (debug_out, debug_timed_out) = run_ani_cli_debug_with_timeout(target, args.episode, timeout);
+    if debug_timed_out {
+        return Err(debug_out);
+    }
     match parse_debug_output(&debug_out) {
         Ok(DebugLinks { url, audio_url, subtitle_url, quality_label }) => Ok(ResolveResult {
             url,
@@ -647,7 +715,7 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
             let mut msg = classify_ani_cli_failure(&merged, args.episode);
             if episode_is_invalid(&merged) {
                 if let Some(max_ep) =
-                    find_max_provider_episode(target, args.episode)
+                    find_max_provider_episode(target, args.episode, timeout)
                 {
                     msg = format!(
                         "Episode {} isn't on this stream listing. Provider only has episodes 1–{} for this title (AniList may list more — cour split or upload lag). Try ep {} or lower. [providerMax={}]",
@@ -1489,12 +1557,20 @@ pub struct IpcResult {
 }
 
 fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Value, String> {
+    ipc_send_with_timeout(path, command, Duration::from_secs(2))
+}
+
+fn ipc_send_with_timeout(
+    path: &Path,
+    command: &[serde_json::Value],
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(path).map_err(|e| format!("ipc connect: {e}"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
         let payload = serde_json::json!({ "command": command });
         let line = format!("{payload}\n");
         stream
@@ -1509,7 +1585,7 @@ fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Va
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, command);
+        let _ = (path, command, timeout);
         Err("mpv IPC on Windows is not wired yet".into())
     }
 }
@@ -1938,5 +2014,275 @@ https://ic.example/a/sub.jpeg
         assert!(json.get("aniCli").is_some());
         assert!(json.get("aniSkip").is_some());
         assert!(json.get("ready").is_some());
+    }
+
+    #[cfg(unix)]
+    struct TempDirGuard(PathBuf);
+    #[cfg(unix)]
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "toki-player-test-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn write_script(&self, name: &str, body: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let p = self.0.join(name);
+            std::fs::write(&p, body).expect("write script");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+            p
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn resolve_args(script: &Path, episode: u32) -> ResolveArgs {
+        ResolveArgs {
+            query: "Frieren".into(),
+            episode,
+            quality: Some("1080".into()),
+            select_nth: Some(1),
+            dub: Some(false),
+            skip: Some(false),
+            ani_cli_path: Some(script.to_string_lossy().into_owned()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_resolve_captures_mpv_argv_from_mock_script() {
+        let tmp = TempDirGuard::new("capture");
+        let script = tmp.write_script(
+            "ani-cli",
+            r#"#!/bin/sh
+echo "1080 >https://cdn.example/video.m3u8"
+"$ANI_CLI_PLAYER" \
+  "--force-media-title=Frieren Episode 1" \
+  "--referrer=https://provider.example/" \
+  "--sub-file=https://cdn.example/sub.vtt" \
+  "https://cdn.example/video.m3u8"
+"#,
+        );
+        let res = player_resolve_inner(resolve_args(&script, 1), Duration::from_secs(2), false)
+            .expect("capture resolve");
+        assert!(res.ok);
+        assert_eq!(res.url, "https://cdn.example/video.m3u8");
+        assert_eq!(res.referrer.as_deref(), Some("https://provider.example/"));
+        assert_eq!(res.subtitle_url.as_deref(), Some("https://cdn.example/sub.vtt"));
+        assert_eq!(res.matched_title.as_deref(), Some("Frieren Episode 1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_resolve_falls_back_to_debug_mode_when_capture_is_empty() {
+        let tmp = TempDirGuard::new("debug-fallback");
+        let script = tmp.write_script(
+            "ani-cli",
+            r#"#!/bin/sh
+if [ "$ANI_CLI_PLAYER" = "debug" ]; then
+  echo "All links:"
+  echo "720 >https://cdn.example/fallback.m3u8"
+  echo "Selected link:"
+  echo "https://cdn.example/fallback.m3u8"
+  echo "Subtitles:"
+  echo "https://cdn.example/fallback.vtt"
+  exit 0
+fi
+exit 0
+"#,
+        );
+        let res = player_resolve_inner(resolve_args(&script, 1), Duration::from_secs(2), false)
+            .expect("debug fallback");
+        assert_eq!(res.url, "https://cdn.example/fallback.m3u8");
+        assert_eq!(res.subtitle_url.as_deref(), Some("https://cdn.example/fallback.vtt"));
+        assert_eq!(res.quality_label.as_deref(), Some("720"));
+        assert!(res.referrer.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_resolve_times_out_and_reaps_hanging_subprocess() {
+        let tmp = TempDirGuard::new("timeout");
+        let script = tmp.write_script("ani-cli", "#!/bin/sh\nexec sleep 10\n");
+        let started = std::time::Instant::now();
+        let err = player_resolve_inner(resolve_args(&script, 1), Duration::from_millis(200), false)
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_resolve_classifies_invalid_episode_and_finds_provider_max() {
+        let tmp = TempDirGuard::new("invalid-ep");
+        let script = tmp.write_script(
+            "ani-cli",
+            r#"#!/bin/sh
+ep=1
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-e" ]; then
+    shift
+    ep="$1"
+  fi
+  shift
+done
+if [ "$ep" -gt 12 ]; then
+  echo "Invalid episode number" >&2
+  exit 1
+fi
+if [ "$ANI_CLI_PLAYER" = "debug" ]; then
+  echo "Selected link:"
+  echo "https://cdn.example/ep${ep}.m3u8"
+fi
+"#,
+        );
+        let err = player_resolve_inner(resolve_args(&script, 15), Duration::from_secs(2), false)
+            .unwrap_err();
+        assert!(err.contains("[providerMax=12]"), "{err}");
+        assert!(err.contains("1–12"), "{err}");
+    }
+
+    #[test]
+    fn provider_fetch_handles_200_429_5xx_and_cloudflare_challenge() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
+        let port = listener.local_addr().unwrap().port();
+        let server = tiny_http::Server::from_listener(listener, None).expect("server");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_t = std::sync::Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) {
+                    let resp = match req.url() {
+                        "/__stop" => {
+                            let _ = req.respond(tiny_http::Response::from_string("bye"));
+                            break;
+                        }
+                        "/ok?q=test" => tiny_http::Response::from_string("<html>ok</html>"),
+                        "/rate" => tiny_http::Response::from_string("slow down")
+                            .with_status_code(tiny_http::StatusCode(429)),
+                        "/err500" => tiny_http::Response::from_string("server err")
+                            .with_status_code(tiny_http::StatusCode(500)),
+                        "/err503" => tiny_http::Response::from_string("unavailable")
+                            .with_status_code(tiny_http::StatusCode(503)),
+                        "/cf" => tiny_http::Response::from_string(
+                            "<html><head><title>Just a moment...</title></head></html>",
+                        ),
+                        _ => tiny_http::Response::from_string("404")
+                            .with_status_code(tiny_http::StatusCode(404)),
+                    };
+                    let _ = req.respond(resp);
+                }
+            }
+        });
+
+        let provider = Provider {
+            kind: ProviderKind::Miruro,
+            base: format!("http://127.0.0.1:{port}"),
+            agent: "TokiTest/1.0".into(),
+        };
+
+        assert_eq!(provider_fetch(&provider, "/ok", Some(("q", "test"))).unwrap(), "<html>ok</html>");
+        assert_eq!(provider_fetch(&provider, "/rate", None).unwrap_err(), "Search failed: HTTP 429");
+        assert_eq!(provider_fetch(&provider, "/err500", None).unwrap_err(), "Search failed: HTTP 500");
+        assert_eq!(provider_fetch(&provider, "/err503", None).unwrap_err(), "Search failed: HTTP 503");
+        assert_eq!(provider_fetch(&provider, "/cf", None).unwrap_err(), "Search blocked by Cloudflare");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = ureq::get(&format!("http://127.0.0.1:{port}/__stop"))
+            .timeout(Duration::from_millis(150))
+            .call();
+        let _ = join.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_send_serializes_parses_handles_timeout_and_closed_socket() {
+        use std::os::unix::net::UnixListener;
+        let tmp = TempDirGuard::new("ipc");
+
+        // 1. Request serialization & response parsing
+        let ok_sock = tmp.0.join("ok.sock");
+        let listener = UnixListener::bind(&ok_sock).expect("bind ok.sock");
+        let received = std::sync::Arc::new(Mutex::new(String::new()));
+        let received_t = std::sync::Arc::clone(&received);
+        let t1 = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            *received_t.lock().unwrap() = line;
+            stream.write_all(b"{\"data\":42.5,\"error\":\"success\"}\n").unwrap();
+        });
+        let resp = ipc_send_with_timeout(
+            &ok_sock,
+            &[serde_json::json!("get_property"), serde_json::json!("time-pos")],
+            Duration::from_secs(1),
+        )
+        .expect("ipc ok");
+        t1.join().unwrap();
+        assert_eq!(resp["data"], 42.5);
+        assert_eq!(resp["error"], "success");
+        assert_eq!(
+            received.lock().unwrap().trim(),
+            r#"{"command":["get_property","time-pos"]}"#
+        );
+
+        // 2. Read timeout when server never replies
+        let slow_sock = tmp.0.join("slow.sock");
+        let slow_listener = UnixListener::bind(&slow_sock).expect("bind slow.sock");
+        let t2 = std::thread::spawn(move || {
+            let (_stream, _) = slow_listener.accept().expect("accept slow");
+            std::thread::sleep(Duration::from_millis(350));
+        });
+        let started = std::time::Instant::now();
+        let timeout_err = ipc_send_with_timeout(
+            &slow_sock,
+            &[serde_json::json!("get_property"), serde_json::json!("pause")],
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert!(timeout_err.starts_with("ipc read:"), "{timeout_err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        t2.join().unwrap();
+
+        // 3. Closed socket (EOF without response)
+        let eof_sock = tmp.0.join("eof.sock");
+        let eof_listener = UnixListener::bind(&eof_sock).expect("bind eof.sock");
+        let t3 = std::thread::spawn(move || {
+            let (stream, _) = eof_listener.accept().expect("accept eof");
+            drop(stream);
+        });
+        let eof_err = ipc_send_with_timeout(
+            &eof_sock,
+            &[serde_json::json!("quit")],
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            eof_err.starts_with("ipc parse:") || eof_err.starts_with("ipc read:") || eof_err.starts_with("ipc write:"),
+            "{eof_err}"
+        );
+        t3.join().unwrap();
+
+        // 4. Missing socket path -> ipc connect error
+        let missing_err = ipc_send_with_timeout(
+            &tmp.0.join("missing.sock"),
+            &[serde_json::json!("quit")],
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(missing_err.starts_with("ipc connect:"), "{missing_err}");
     }
 }
