@@ -148,6 +148,16 @@ query MediaById($id: Int) {
 }
 `;
 
+export const MEDIA_PREVIEW_QUERY = `
+query MediaPreview($id: Int) {
+  Media(id: $id, type: ANIME) {
+    ${MEDIA_FIELDS}
+    description(asHtml: false)
+    studios(isMain: true) { nodes { id name } }
+  }
+}
+`;
+
 const ENTRY_FOR_MEDIA_QUERY = `
 query EntryForMedia($userId: Int, $mediaId: Int) {
   MediaList(userId: $userId, mediaId: $mediaId) {
@@ -276,6 +286,18 @@ export async function fetchMediaById(
   return data.Media;
 }
 
+export async function fetchMediaPreviewById(
+  token: string | null,
+  id: number,
+): Promise<Media> {
+  const data = await anilistRequest<{ Media: Media }>(
+    MEDIA_PREVIEW_QUERY,
+    { id },
+    token,
+  );
+  return data.Media;
+}
+
 export async function fetchEntryForMedia(
   token: string,
   userId: number,
@@ -383,6 +405,28 @@ export async function fetchMediaSummaries(
   return out;
 }
 
+/** Only allow canonical https://anilist.co URLs (no credentials, non-default ports, or foreign origins). */
+export function sanitizeAniListUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.hostname !== "anilist.co" ||
+      parsed.port !== "" ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 /** Keep only the list-entry fields of a (possibly detail) Media, so stored snapshots stay small. */
 export function mediaSummary(m: Media): Media {
   return {
@@ -399,7 +443,7 @@ export function mediaSummary(m: Media): Media {
     meanScore: m.meanScore ?? null,
     season: m.season ?? null,
     seasonYear: m.seasonYear ?? null,
-    siteUrl: m.siteUrl ?? null,
+    siteUrl: sanitizeAniListUrl(m.siteUrl),
     bannerImage: m.bannerImage ?? null,
     title: m.title,
     synonyms: m.synonyms ?? null,

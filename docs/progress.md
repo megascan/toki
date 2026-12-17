@@ -4,9 +4,9 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 
 ## Status
 
-**Phase:** Tracker solid (AniList + local profiles) + Discovery + LAN server mode + hybrid player (ani-cli 5.2 miruro ranked search → in-app hls.js with AniSkip via loopback proxy; mpv IPC fallback)  
+**Phase:** Tracker solid (AniList + local profiles) + Discovery + LAN server mode + hybrid player (ani-cli 5.2 miruro ranked search → in-app hls.js with AniSkip via loopback proxy; allowlisted mpv IPC fallback)\
 **App code:** `code/` — Tauri 2 + Vite/React; built-in AniList OAuth (`50558`) + multi-profile / local profiles (`local-list.ts`) with export/import; Discovery (`ForYouPage`, `lib/discover/`, on-device EmbeddingGemma 2 in `embedder.rs`); LAN server mode (`server.rs`); list/image/query caches; player probe/ranked search/resolve/play with in-app AniSkip; token in OS keyring  
-**Last updated:** 2026-12-11  
+**Last updated:** 2026-12-17\
 **Priority north star:** finish the v1 core loop — auto mark-watched → SQLite watch history — before Pace and Watch together.
 
 ## Current plan
@@ -58,6 +58,10 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 ## Session log
 
 _Rotation rule: keep only the most recent entries here (up to ~5 entries / keep `docs/progress.md` under 150 lines). Move older entries verbatim to [`docs/session-log-archive.md`](./session-log-archive.md) (contains `2026-09-01` through `2026-10-12`)._
+
+### 2026-12-17 — mpv IPC allowlist
+
+- Restrict mpv IPC to pause toggling and reads of position, duration, and pause state. On Linux, the mock Unix socket test and player suite passed. The app and Vite config also passed TypeScript checks.
 
 ### 2026-11-29 — ani-cli 5.2 (miruro ranked search, split audio, ASS → WebVTT)
 

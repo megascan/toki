@@ -1,0 +1,48 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { dirname, resolve as resolvePath } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const SRC_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
+
+function tryResolveFile(basePath) {
+  for (const candidate of [
+    basePath,
+    `${basePath}.ts`,
+    `${basePath}.tsx`,
+    `${basePath}.mts`,
+    `${basePath}.js`,
+    `${basePath}/index.ts`,
+    `${basePath}/index.tsx`,
+    `${basePath}/index.js`,
+  ]) {
+    if (existsSync(candidate)) return pathToFileURL(candidate).href;
+  }
+  return null;
+}
+
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier.startsWith("@/")) {
+    const resolved = tryResolveFile(resolvePath(SRC_ROOT, specifier.slice(2)));
+    if (resolved) return { url: resolved, shortCircuit: true };
+  }
+  if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+    const parentDir = dirname(fileURLToPath(context.parentURL));
+    const resolved = tryResolveFile(resolvePath(parentDir, specifier));
+    if (resolved) return { url: resolved, shortCircuit: true };
+  }
+  return nextResolve(specifier, context);
+}
+
+export async function load(url, context, nextLoad) {
+  if (url.startsWith("file:") && (url.endsWith(".ts") || url.endsWith(".mts"))) {
+    const raw = await readFile(fileURLToPath(url), "utf8");
+    const patched = raw.replaceAll("import.meta.env", "(import.meta.env ?? {})");
+    return {
+      format: "module-typescript",
+      source: patched,
+      shortCircuit: true,
+    };
+  }
+  return nextLoad(url, context);
+}
