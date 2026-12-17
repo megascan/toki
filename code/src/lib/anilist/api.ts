@@ -148,6 +148,16 @@ query MediaById($id: Int) {
 }
 `;
 
+export const MEDIA_PREVIEW_QUERY = `
+query MediaPreview($id: Int) {
+  Media(id: $id, type: ANIME) {
+    ${MEDIA_FIELDS}
+    description(asHtml: false)
+    studios(isMain: true) { nodes { id name } }
+  }
+}
+`;
+
 const ENTRY_FOR_MEDIA_QUERY = `
 query EntryForMedia($userId: Int, $mediaId: Int) {
   MediaList(userId: $userId, mediaId: $mediaId) {
@@ -268,6 +278,18 @@ export async function fetchMediaById(
 ): Promise<Media> {
   const data = await anilistRequest<{ Media: Media }>(
     MEDIA_BY_ID_QUERY,
+    { id },
+    token,
+  );
+  return data.Media;
+}
+
+export async function fetchMediaPreviewById(
+  token: string | null,
+  id: number,
+): Promise<Media> {
+  const data = await anilistRequest<{ Media: Media }>(
+    MEDIA_PREVIEW_QUERY,
     { id },
     token,
   );
