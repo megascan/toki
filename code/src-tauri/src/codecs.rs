@@ -61,7 +61,14 @@ const REQUIRED: &[Required] = &[
     Required {
         id: "h264dec",
         label: "H.264 video decoder",
-        elements: &["avdec_h264", "openh264dec", "vah264dec", "vaapih264dec", "nvh264dec", "v4l2h264dec"],
+        elements: &[
+            "avdec_h264",
+            "openh264dec",
+            "vah264dec",
+            "vaapih264dec",
+            "nvh264dec",
+            "v4l2h264dec",
+        ],
         arch: "gst-libav",
         debian: "gstreamer1.0-libav",
     },
@@ -135,7 +142,9 @@ struct OsRelease {
 fn parse_os_release(text: &str) -> OsRelease {
     let mut os = OsRelease::default();
     for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let v = v.trim().trim_matches('"');
         match k {
             "ID" | "ID_LIKE" => os
@@ -224,7 +233,11 @@ fn build_probe(elements: &std::collections::HashSet<String>, os: &OsRelease) -> 
             .collect(),
         distro_name: os.pretty_name.clone(),
         install_command: install_command(&fam, &missing),
-        guide_url: if missing.is_empty() { None } else { guide_url(&fam) },
+        guide_url: if missing.is_empty() {
+            None
+        } else {
+            guide_url(&fam)
+        },
     }
 }
 
@@ -273,7 +286,9 @@ mod tests {
 
     #[test]
     fn os_release_parsing() {
-        let mint = parse_os_release("PRETTY_NAME=\"Linux Mint 22\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n");
+        let mint = parse_os_release(
+            "PRETTY_NAME=\"Linux Mint 22\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n",
+        );
         assert_eq!(mint.ids, ["linuxmint", "ubuntu", "debian"]);
         assert_eq!(mint.pretty_name.as_deref(), Some("Linux Mint 22"));
         assert_eq!(family(&mint), Family::Debian);
@@ -284,7 +299,10 @@ mod tests {
     #[test]
     fn command_covers_only_missing_packages() {
         // This machine's state: NVDEC + h264parse from gst-plugins-bad-libs present.
-        let p = build_probe(&els(&["nvh264dec", "h264parse"]), &parse_os_release(OMARCHY));
+        let p = build_probe(
+            &els(&["nvh264dec", "h264parse"]),
+            &parse_os_release(OMARCHY),
+        );
         assert!(!p.ready);
         assert_eq!(
             p.install_command.as_deref(),
@@ -304,7 +322,10 @@ mod tests {
         let fedora = build_probe(&els(&[]), &parse_os_release("ID=fedora\n"));
         assert!(fedora.install_command.is_none());
         assert!(fedora.guide_url.unwrap().contains("rpmfusion"));
-        let suse = build_probe(&els(&[]), &parse_os_release("ID=opensuse-tumbleweed\nID_LIKE=\"opensuse suse\"\n"));
+        let suse = build_probe(
+            &els(&[]),
+            &parse_os_release("ID=opensuse-tumbleweed\nID_LIKE=\"opensuse suse\"\n"),
+        );
         assert!(suse.install_command.is_none());
         assert!(suse.guide_url.is_some());
         let gentoo = build_probe(&els(&[]), &parse_os_release("ID=gentoo\n"));
@@ -313,7 +334,13 @@ mod tests {
 
     #[test]
     fn ready_when_every_component_found() {
-        let all = els(&["avdec_h264", "avdec_aac", "h264parse", "aacparse", "qtdemux"]);
+        let all = els(&[
+            "avdec_h264",
+            "avdec_aac",
+            "h264parse",
+            "aacparse",
+            "qtdemux",
+        ]);
         let p = build_probe(&all, &parse_os_release(OMARCHY));
         assert!(p.ready);
         assert!(p.install_command.is_none());

@@ -50,11 +50,17 @@ pub fn init(app: &AppHandle) {
 fn allowed(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     url.scheme() == "https"
-        && (host == "anilist.co" || host.ends_with(".anilist.co") || host == "anili.st" || host.ends_with(".anili.st"))
+        && (host == "anilist.co"
+            || host.ends_with(".anilist.co")
+            || host == "anili.st"
+            || host.ends_with(".anili.st"))
 }
 
 fn path_for(dir: &Path, url: &str) -> PathBuf {
-    let hash: String = Sha256::digest(url.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let hash: String = Sha256::digest(url.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     dir.join(&hash[..2]).join(hash)
 }
 
@@ -75,7 +81,10 @@ fn touch(file: &Path) {
         .map(|t| t.elapsed().unwrap_or_default() > TOUCH_AFTER)
         .unwrap_or(false);
     if stale {
-        let _ = fs::File::options().write(true).open(file).and_then(|f| f.set_modified(SystemTime::now()));
+        let _ = fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_modified(SystemTime::now()));
     }
 }
 
@@ -85,7 +94,9 @@ fn get(raw: &str) -> Result<Vec<u8>, (u16, String)> {
     if !allowed(&url) {
         return Err((403, "only AniList images are cached".into()));
     }
-    let dir = DIR.get().ok_or((503, "image cache unavailable".to_string()))?;
+    let dir = DIR
+        .get()
+        .ok_or((503, "image cache unavailable".to_string()))?;
     let file = path_for(dir, url.as_str());
 
     if let Ok(bytes) = fs::read(&file) {
@@ -117,7 +128,9 @@ fn get(raw: &str) -> Result<Vec<u8>, (u16, String)> {
         let _ = fs::create_dir_all(parent);
     }
     let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    let saved = fs::File::create(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|_| fs::rename(&tmp, &file));
+    let saved = fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(&bytes))
+        .and_then(|_| fs::rename(&tmp, &file));
     if let Err(e) = saved {
         let _ = fs::remove_file(&tmp);
         eprintln!("toki: couldn't cache {url}: {e}");
@@ -126,7 +139,11 @@ fn get(raw: &str) -> Result<Vec<u8>, (u16, String)> {
 }
 
 /// `tokiimg://` handler. Disk and network work happen off the webview's thread.
-pub fn handle<R: Runtime>(_ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>, responder: UriSchemeResponder) {
+pub fn handle<R: Runtime>(
+    _ctx: UriSchemeContext<'_, R>,
+    req: Request<Vec<u8>>,
+    responder: UriSchemeResponder,
+) {
     let path = req.uri().path().trim_start_matches('/').to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let raw = percent_decode_str(&path).decode_utf8_lossy().into_owned();
@@ -152,10 +169,17 @@ fn scan(dir: &Path) -> (Vec<(SystemTime, u64, PathBuf)>, Vec<PathBuf>) {
     for shard in fs::read_dir(dir).into_iter().flatten().flatten() {
         for entry in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e.to_string_lossy().starts_with("tmp")) {
+            if path
+                .extension()
+                .is_some_and(|e| e.to_string_lossy().starts_with("tmp"))
+            {
                 temps.push(path);
             } else if let Ok(meta) = entry.metadata() {
-                files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), path));
+                files.push((
+                    meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    meta.len(),
+                    path,
+                ));
             }
         }
     }
@@ -216,7 +240,9 @@ mod tests {
     #[test]
     fn only_anilist_https_hosts() {
         let ok = |s: &str| allowed(&Url::parse(s).unwrap());
-        assert!(ok("https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx1.jpg"));
+        assert!(ok(
+            "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx1.jpg"
+        ));
         assert!(ok("https://img.anili.st/media/1"));
         assert!(!ok("http://s4.anilist.co/x.jpg"));
         assert!(!ok("https://anilist.co.evil.com/x.jpg"));
@@ -261,10 +287,19 @@ mod tests {
             let p = path_for(&dir, &format!("https://s4.anilist.co/{i}"));
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, vec![i; 100]).unwrap();
-            fs::File::options().write(true).open(&p).unwrap().set_modified(now - Duration::from_secs(age)).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
         }
         prune(&dir, 250); // 300 bytes > 250 → down to ≤200: drop the oldest (i=0) only
-        let left: Vec<u8> = scan(&dir).0.iter().map(|f| fs::read(&f.2).unwrap()[0]).collect();
+        let left: Vec<u8> = scan(&dir)
+            .0
+            .iter()
+            .map(|f| fs::read(&f.2).unwrap()[0])
+            .collect();
         assert_eq!(left.len(), 2);
         assert!(!left.contains(&0));
         let _ = fs::remove_dir_all(&dir);

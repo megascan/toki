@@ -19,7 +19,9 @@ fn build_gstreamer_fallback_plugin() {
         .args(["--cflags", "gstreamer-1.0"])
         .output()
     else {
-        println!("cargo:warning=toki: pkg-config gstreamer-1.0 missing — skip autoaudiosink plugin");
+        println!(
+            "cargo:warning=toki: pkg-config gstreamer-1.0 missing — skip autoaudiosink plugin"
+        );
         return;
     };
     if !cflags.status.success() {
