@@ -4,19 +4,19 @@
  * fast on revisits and available offline. In a browser (server mode, Vite
  * preview) images load directly and the browser's own HTTP cache applies.
  */
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { runtimeConvertFileSrc, runtimeInvoke } from "@/lib/runtime";
 import { inTauri } from "@/lib/secrets";
 
 export function cachedImageUrl(url: string): string {
-  return inTauri() ? convertFileSrc(url, "tokiimg") : url;
+  return inTauri() ? runtimeConvertFileSrc(url, "tokiimg") : url;
 }
 
 export type ImageCacheStats = { bytes: number; files: number; maxBytes: number };
 
 export function imageCacheStats(): Promise<ImageCacheStats> {
-  return invoke<ImageCacheStats>("image_cache_stats");
+  return runtimeInvoke<ImageCacheStats>("image_cache_stats");
 }
 
 export function clearImageCache(): Promise<void> {
-  return invoke("image_cache_clear");
+  return runtimeInvoke("image_cache_clear");
 }

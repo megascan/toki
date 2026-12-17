@@ -1,4 +1,4 @@
-import { Store } from "@tauri-apps/plugin-store";
+import { runtimeInTauri, runtimeLoadStore, runtimeLocalStorage, type RuntimeStore } from "@/lib/runtime";
 import type { MediaListCollection } from "./types";
 
 const STORE_FILE = "toki-lists.json";
@@ -11,13 +11,9 @@ export type ListCacheSnapshot = {
   collection: MediaListCollection;
 };
 
-async function inTauri(): Promise<boolean> {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
-async function getStore(): Promise<Store | null> {
-  if (!(await inTauri())) return null;
-  return Store.load(STORE_FILE);
+async function getStore(): Promise<RuntimeStore | null> {
+  if (!runtimeInTauri()) return null;
+  return runtimeLoadStore(STORE_FILE);
 }
 
 function lsKey(userId: number): string {
@@ -47,7 +43,7 @@ export async function getListCache(userId: number): Promise<ListCacheSnapshot | 
   try {
     const store = await getStore();
     if (!store) {
-      const raw = localStorage.getItem(lsKey(userId));
+      const raw = runtimeLocalStorage()?.getItem(lsKey(userId));
       if (!raw) return null;
       return parseSnapshot(JSON.parse(raw) as unknown);
     }
@@ -71,7 +67,7 @@ export async function setListCache(
   try {
     const store = await getStore();
     if (!store) {
-      localStorage.setItem(lsKey(userId), JSON.stringify(snapshot));
+      runtimeLocalStorage()?.setItem(lsKey(userId), JSON.stringify(snapshot));
       return;
     }
     await store.set(storeKey(userId), snapshot);
@@ -87,7 +83,7 @@ export async function clearListCache(userId: number): Promise<void> {
   try {
     const store = await getStore();
     if (!store) {
-      localStorage.removeItem(lsKey(userId));
+      runtimeLocalStorage()?.removeItem(lsKey(userId));
       return;
     }
     await store.delete(storeKey(userId));
@@ -102,12 +98,15 @@ export async function clearAllListCache(): Promise<void> {
   try {
     const store = await getStore();
     if (!store) {
+      const ls = runtimeLocalStorage();
+      if (!ls) return;
       const toRemove: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
+      const len = ls.length ?? 0;
+      for (let i = 0; i < len; i++) {
+        const k = ls.key?.(i);
         if (k?.startsWith(LS_PREFIX)) toRemove.push(k);
       }
-      for (const k of toRemove) localStorage.removeItem(k);
+      for (const k of toRemove) ls.removeItem(k);
       return;
     }
     const keys = await store.keys();

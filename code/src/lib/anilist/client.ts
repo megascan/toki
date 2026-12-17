@@ -17,7 +17,7 @@ type GraphQlPayload<T> = {
   errors?: Array<{ message: string; status?: number }>;
 };
 
-function parseRetryAfter(res: Response): number | null {
+export function parseRetryAfter(res: Pick<Response, "headers">): number | null {
   const raw = res.headers.get("Retry-After") ?? res.headers.get("X-RateLimit-Reset");
   if (!raw) return null;
   const asNumber = Number(raw);

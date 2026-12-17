@@ -6,7 +6,7 @@
  * Per profile, and every call names the profile explicitly: a scan started by
  * one person must land in their feed even if someone else switched in meanwhile.
  */
-import { Store } from "@tauri-apps/plugin-store";
+import { runtimeLoadStore, runtimeLocalStorage, type RuntimeStore } from "@/lib/runtime";
 import { inTauri, keyringDelete, keyringGet, keyringSet, type SecretKey } from "@/lib/secrets";
 import type { TagWeight } from "./engine";
 import type { ExploreReason } from "./explore";
@@ -96,8 +96,8 @@ const STORE_FILE = "toki-discover.json";
 const KEY = "state";
 const LS_KEY = "toki:discover";
 
-async function store(): Promise<Store | null> {
-  return inTauri() ? Store.load(STORE_FILE) : null;
+async function store(): Promise<RuntimeStore | null> {
+  return inTauri() ? runtimeLoadStore(STORE_FILE) : null;
 }
 
 const storeKey = (profileId: number | null) => (profileId == null ? KEY : `${KEY}:${profileId}`);
@@ -108,7 +108,7 @@ export async function loadDiscover(profileId: number | null): Promise<DiscoverSt
     const s = await store();
     const raw = s
       ? await s.get<DiscoverState>(storeKey(profileId))
-      : (JSON.parse(localStorage.getItem(lsKey(profileId)) ?? "null") as DiscoverState | null);
+      : (JSON.parse(runtimeLocalStorage()?.getItem(lsKey(profileId)) ?? "null") as DiscoverState | null);
     if (!raw) return EMPTY;
     // Merge so settings added later get their defaults.
     return { ...EMPTY, ...raw, settings: { ...DEFAULT_SETTINGS, ...raw.settings } };
@@ -120,7 +120,7 @@ export async function loadDiscover(profileId: number | null): Promise<DiscoverSt
 async function saveDiscover(profileId: number, state: DiscoverState): Promise<void> {
   const s = await store();
   if (!s) {
-    localStorage.setItem(lsKey(profileId), JSON.stringify(state));
+    runtimeLocalStorage()?.setItem(lsKey(profileId), JSON.stringify(state));
     return;
   }
   await s.set(storeKey(profileId), state);
@@ -142,14 +142,14 @@ export async function updateDiscover(
 const LS_WEBHOOK = "toki:discord-webhook";
 
 export async function getWebhookUrl(profileId: number | null): Promise<string | null> {
-  if (!inTauri()) return localStorage.getItem(lsWebhook(profileId));
+  if (!inTauri()) return runtimeLocalStorage()?.getItem(lsWebhook(profileId)) ?? null;
   return keyringGet(webhookKey(profileId));
 }
 
 export async function setWebhookUrl(profileId: number | null, url: string | null): Promise<void> {
   if (!inTauri()) {
-    if (url) localStorage.setItem(lsWebhook(profileId), url);
-    else localStorage.removeItem(lsWebhook(profileId));
+    if (url) runtimeLocalStorage()?.setItem(lsWebhook(profileId), url);
+    else runtimeLocalStorage()?.removeItem(lsWebhook(profileId));
     return;
   }
   if (url) await keyringSet(webhookKey(profileId), url);
@@ -167,13 +167,13 @@ export async function adoptUnscopedDiscover(profileId: number): Promise<void> {
   const s = await store();
   const legacy = s
     ? await s.get<DiscoverState>(KEY)
-    : (JSON.parse(localStorage.getItem(LS_KEY) ?? "null") as DiscoverState | null);
+    : (JSON.parse(runtimeLocalStorage()?.getItem(LS_KEY) ?? "null") as DiscoverState | null);
   if (legacy) {
     await saveDiscover(profileId, legacy);
     if (s) {
       await s.delete(KEY);
       await s.save();
-    } else localStorage.removeItem(LS_KEY);
+    } else runtimeLocalStorage()?.removeItem(LS_KEY);
   }
   const webhook = await getWebhookUrl(null).catch(() => null);
   if (webhook) {
@@ -188,6 +188,6 @@ export async function clearDiscover(profileId: number): Promise<void> {
   if (s) {
     await s.delete(storeKey(profileId));
     await s.save();
-  } else localStorage.removeItem(lsKey(profileId));
+  } else runtimeLocalStorage()?.removeItem(lsKey(profileId));
   await setWebhookUrl(profileId, null).catch(() => undefined);
 }

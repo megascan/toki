@@ -258,3 +258,10 @@ function restore<T extends { media: { id: number } }>(current: T[], original: T[
   next.splice(Math.min(at, next.length), 0, original[at]);
   return next;
 }
+
+/** Reset scan state, listeners, and title-backfill tracking (intended for tests). */
+export function resetDiscoverHooks(): void {
+  scanState = { running: false, phase: null };
+  listeners.clear();
+  backfilled.clear();
+}

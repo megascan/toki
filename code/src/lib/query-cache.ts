@@ -10,7 +10,7 @@
  */
 import { createAsyncStoragePersister } from "@tanstack/query-async-storage-persister";
 import type { Query, QueryClient } from "@tanstack/react-query";
-import { Store } from "@tauri-apps/plugin-store";
+import { runtimeLoadStore, runtimeLocalStorage, type RuntimeStore } from "@/lib/runtime";
 import { inTauri } from "@/lib/secrets";
 
 const HOUR = 60 * 60_000;
@@ -41,18 +41,18 @@ const PERSISTED: Record<string, number> = {
   catalogue: QUERY_CACHE_MAX_AGE,
 };
 
-let store: Promise<Store> | null = null;
-const getStore = () => (store ??= Store.load(STORE_FILE));
+let store: Promise<RuntimeStore> | null = null;
+const getStore = () => (store ??= runtimeLoadStore(STORE_FILE));
 
 const storage = {
   async getItem(key: string): Promise<string | null> {
-    if (!inTauri()) return localStorage.getItem(key);
+    if (!inTauri()) return runtimeLocalStorage()?.getItem(key) ?? null;
     return (await (await getStore()).get<string>(key)) ?? null;
   },
   async setItem(key: string, value: string): Promise<void> {
     if (!inTauri()) {
       try {
-        localStorage.setItem(key, value);
+        runtimeLocalStorage()?.setItem(key, value);
       } catch {
         // Over the browser's quota: skip this write; memory still has everything.
       }
@@ -63,14 +63,26 @@ const storage = {
     await s.save();
   },
   async removeItem(key: string): Promise<void> {
-    if (!inTauri()) return localStorage.removeItem(key);
+    if (!inTauri()) {
+      runtimeLocalStorage()?.removeItem(key);
+      return;
+    }
     const s = await getStore();
     await s.delete(key);
     await s.save();
   },
 };
 
-export const queryPersister = createAsyncStoragePersister({ storage, key: KEY, throttleTime: 2000 });
+type QueryPersister = ReturnType<typeof createAsyncStoragePersister>;
+let persister: QueryPersister | null = null;
+const getPersister = (): QueryPersister =>
+  (persister ??= createAsyncStoragePersister({ storage, key: KEY, throttleTime: 2000 }));
+
+export const queryPersister: QueryPersister = {
+  persistClient: (client) => getPersister().persistClient(client),
+  restoreClient: () => getPersister().restoreClient(),
+  removeClient: () => getPersister().removeClient(),
+};
 
 export function shouldPersistQuery(query: Query): boolean {
   const [scope, kind] = query.queryKey;
@@ -91,4 +103,10 @@ export async function queryCacheBytes(): Promise<number> {
 
 export async function clearQueryCache(): Promise<void> {
   await storage.removeItem(KEY);
+}
+
+/** Reset cached Tauri store promise and lazy persister instance (intended for tests). */
+export function resetQueryCache(): void {
+  store = null;
+  persister = null;
 }

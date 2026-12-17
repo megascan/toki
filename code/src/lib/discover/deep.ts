@@ -35,7 +35,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * Step k → lane, tag, page. Lanes alternate every step (so hidden gems mix in
  * from the first load), then tags rotate, then each goes a page deeper.
  */
-function stepAt(k: number, tagCount: number) {
+export function stepAt(k: number, tagCount: number) {
   const lane = k % 2 === 0 ? "acclaimed" : "gems";
   const tag = Math.floor(k / 2) % tagCount;
   const page = Math.floor(k / (tagCount * 2)) + 1;
@@ -43,7 +43,7 @@ function stepAt(k: number, tagCount: number) {
 }
 
 /** A later season, second cour or side story: it has an anime it follows on from. */
-function isContinuation(m: CandidateMedia): boolean {
+export function isContinuation(m: CandidateMedia): boolean {
   return (m.lineage?.edges ?? []).some(
     (e) => (e.relationType === "PREQUEL" || e.relationType === "PARENT") && e.node?.type === "ANIME",
   );

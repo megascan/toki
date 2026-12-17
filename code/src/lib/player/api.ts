@@ -5,8 +5,14 @@
  * Stream URLs must never be written to durable storage.
  */
 
-import { Store } from "@tauri-apps/plugin-store";
 import { inRemote, remoteInvoke } from "@/lib/remote";
+import {
+  runtimeInTauri,
+  runtimeInvoke,
+  runtimeLoadStore,
+  runtimeLocalStorage,
+  type RuntimeStore,
+} from "@/lib/runtime";
 import {
   chooseHit,
   EPISODE_SUFFIX,
@@ -96,7 +102,7 @@ const LS_PREFIX = "toki:player:map:";
 const NOT_FOUND: BinStatus = { found: false };
 
 function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return runtimeInTauri();
 }
 
 /** The desktop app, or a phone paired with it (server mode runs the same commands). */
@@ -109,8 +115,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   if (!isTauri()) {
     throw new Error("Player commands require the desktop app (Tauri).");
   }
-  const { invoke: inv } = await import("@tauri-apps/api/core");
-  return inv<T>(cmd, args);
+  return runtimeInvoke<T>(cmd, args);
 }
 
 function asBin(raw: unknown): BinStatus {
@@ -461,7 +466,7 @@ export async function playerGetPaused(): Promise<boolean | null> {
 
 // ─── Title map (no stream URLs) ─────────────────────────────────────────────
 
-type MapStore = Pick<Store, "get" | "set" | "save">;
+type MapStore = Pick<RuntimeStore, "get" | "set" | "save">;
 
 /** On a paired phone, title maps live on the computer so both stay in sync. */
 const remoteMapStore: MapStore = {
@@ -473,14 +478,14 @@ const remoteMapStore: MapStore = {
 async function mapStore(): Promise<MapStore | null> {
   if (inRemote()) return remoteMapStore;
   if (!isTauri()) return null;
-  return Store.load(MAP_STORE);
+  return runtimeLoadStore(MAP_STORE);
 }
 
 export async function getTitleMap(mediaId: number): Promise<TitleMap | null> {
   try {
     const store = await mapStore();
     if (!store) {
-      const raw = localStorage.getItem(LS_PREFIX + mediaId);
+      const raw = runtimeLocalStorage()?.getItem(LS_PREFIX + mediaId);
       if (!raw) return null;
       return JSON.parse(raw) as TitleMap;
     }
@@ -494,7 +499,7 @@ export async function setTitleMap(map: TitleMap): Promise<void> {
   try {
     const store = await mapStore();
     if (!store) {
-      localStorage.setItem(LS_PREFIX + map.anilistMediaId, JSON.stringify(map));
+      runtimeLocalStorage()?.setItem(LS_PREFIX + map.anilistMediaId, JSON.stringify(map));
       return;
     }
     await store.set(MAP_PREFIX + map.anilistMediaId, map);
@@ -518,7 +523,7 @@ export async function getPlayerSettings(): Promise<PlayerSettings> {
   try {
     const store = await mapStore();
     if (!store) {
-      const raw = localStorage.getItem(LS_SETTINGS);
+      const raw = runtimeLocalStorage()?.getItem(LS_SETTINGS);
       return raw ? (JSON.parse(raw) as PlayerSettings) : {};
     }
     return (await store.get<PlayerSettings>(SETTINGS_KEY)) ?? {};
@@ -530,9 +535,14 @@ export async function getPlayerSettings(): Promise<PlayerSettings> {
 export async function setPlayerSettings(settings: PlayerSettings): Promise<void> {
   const store = await mapStore();
   if (!store) {
-    localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));
+    runtimeLocalStorage()?.setItem(LS_SETTINGS, JSON.stringify(settings));
     return;
   }
   await store.set(SETTINGS_KEY, settings);
   await store.save();
+}
+
+/** Reset cached provider search results (intended for tests). */
+export function resetPlayerApi(): void {
+  searchCache.clear();
 }

@@ -22,6 +22,7 @@ import {
 import { AniListError } from "@/lib/anilist/client";
 import type { FuzzyDate, Media, MediaListEntry, MediaListStatus, ScoreFormat } from "@/lib/anilist/types";
 import type { WatchPrefs } from "@/lib/prefs";
+import { runtimeInvoke, runtimeParseXml, runtimeSetTimeout } from "@/lib/runtime";
 import { inTauri } from "@/lib/secrets";
 
 // ─── Scores ─────────────────────────────────────────────────────────────────
@@ -172,8 +173,7 @@ ${anime.join("\n")}
  */
 export async function saveExportFile(fileName: string, contents: string, mime: string): Promise<string | null> {
   if (inTauri()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    return invoke<string>("export_save", { fileName, contents });
+    return runtimeInvoke<string>("export_save", { fileName, contents });
   }
   const url = URL.createObjectURL(new Blob([contents], { type: mime }));
   const a = document.createElement("a");
@@ -223,10 +223,20 @@ async function readText(file: File): Promise<string> {
   return file.text();
 }
 
-export async function parseImportFile(file: File): Promise<ParsedImport> {
+export type ParseBackupDeps = {
+  fetchMediaSummaries?: typeof fetchMediaSummaries;
+};
+
+export type ParseMalXmlDeps = {
+  fetchMediaSummaries?: typeof fetchMediaSummaries;
+  DOMParser?: new () => Pick<DOMParser, "parseFromString">;
+  parseXml?: (text: string, mimeType?: DOMParserSupportedType) => Document;
+};
+
+export async function parseImportFile(file: File, deps?: ParseMalXmlDeps): Promise<ParsedImport> {
   const text = (await readText(file)).replace(/^﻿/, "").trim();
-  if (text.startsWith("{")) return parseBackup(text);
-  if (/<myanimelist[\s>]/.test(text)) return parseMalXml(text);
+  if (text.startsWith("{")) return parseBackup(text, deps);
+  if (/<myanimelist[\s>]/.test(text)) return parseMalXml(text, deps);
   throw new Error("Toki can read its own backups (.json) and MyAnimeList exports (.xml). This file is neither.");
 }
 
@@ -239,7 +249,7 @@ function fuzzy(v: unknown): FuzzyDate | null {
   return { year: num(d.year) || null, month: num(d.month) || null, day: num(d.day) || null };
 }
 
-async function parseBackup(text: string): Promise<ParsedImport> {
+export async function parseBackup(text: string, deps: ParseBackupDeps = {}): Promise<ParsedImport> {
   let raw: Partial<TokiBackup>;
   try {
     raw = JSON.parse(text) as Partial<TokiBackup>;
@@ -254,8 +264,9 @@ async function parseBackup(text: string): Promise<ParsedImport> {
     (e): e is BackupEntry => Boolean(e) && Number.isInteger(e.mediaId) && e.mediaId > 0 && STATUSES.includes(e.status),
   );
   // Snapshots make a backup self-contained; look up any that are missing.
+  const lookupMedia = deps.fetchMediaSummaries ?? fetchMediaSummaries;
   const missing = rows.filter((e) => !e.media?.title).map((e) => e.mediaId);
-  const looked = new Map((missing.length ? await fetchMediaSummaries(missing) : []).map((m) => [m.id, m]));
+  const looked = new Map((missing.length ? await lookupMedia(missing) : []).map((m) => [m.id, m]));
   const entries: MediaListEntry[] = [];
   let unmatched = raw.entries.length - rows.length;
   for (const e of rows) {
@@ -290,7 +301,7 @@ async function parseBackup(text: string): Promise<ParsedImport> {
 }
 
 /** MAL writes statuses as words, or as numbers in some exports. */
-function malStatus(raw: string, rewatching: boolean): MediaListStatus | null {
+export function malStatus(raw: string, rewatching: boolean): MediaListStatus | null {
   const s = raw.trim().toLowerCase();
   if (s === "watching" || s === "1") return "CURRENT";
   if (s === "completed" || s === "2") return rewatching ? "REPEATING" : "COMPLETED";
@@ -300,14 +311,18 @@ function malStatus(raw: string, rewatching: boolean): MediaListStatus | null {
   return null;
 }
 
-function parseMalDate(s: string): FuzzyDate | null {
+export function parseMalDate(s: string): FuzzyDate | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s.trim());
   if (!m || m[1] === "0000") return null;
   return { year: Number(m[1]), month: Number(m[2]) || null, day: Number(m[3]) || null };
 }
 
-async function parseMalXml(text: string): Promise<ParsedImport> {
-  const doc = new DOMParser().parseFromString(text, "application/xml");
+export async function parseMalXml(text: string, deps: ParseMalXmlDeps = {}): Promise<ParsedImport> {
+  const doc = deps.parseXml
+    ? deps.parseXml(text, "application/xml")
+    : deps.DOMParser
+      ? new deps.DOMParser().parseFromString(text, "application/xml")
+      : runtimeParseXml(text, "application/xml");
   if (doc.querySelector("parsererror")) throw new Error("That MyAnimeList export is damaged (not valid XML).");
   const field = (el: Element, name: string) => el.getElementsByTagName(name)[0]?.textContent?.trim() ?? "";
   const rows = [...doc.getElementsByTagName("anime")].map((el) => {
@@ -333,8 +348,9 @@ async function parseMalXml(text: string): Promise<ParsedImport> {
     );
   }
   const valid = rows.filter((r) => Number.isInteger(r.malId) && r.malId > 0 && r.status);
+  const lookupMedia = deps.fetchMediaSummaries ?? fetchMediaSummaries;
   const byMal = new Map<number, Media>();
-  for (const m of await fetchMediaSummaries(valid.map((r) => r.malId), "mal")) if (m.idMal) byMal.set(m.idMal, m);
+  for (const m of await lookupMedia(valid.map((r) => r.malId), "mal")) if (m.idMal) byMal.set(m.idMal, m);
   const now = Math.floor(Date.now() / 1000);
   const entries: MediaListEntry[] = [];
   for (const r of valid) {
@@ -404,7 +420,14 @@ export function resetUpload() {
   if (upload.status !== "running") setUpload(IDLE);
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Reset upload state, cancellation flag, and listeners unconditionally (intended for tests). */
+export function resetListTransfer(): void {
+  upload = IDLE;
+  cancelRequested = false;
+  uploadListeners.clear();
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => { runtimeSetTimeout(r, ms); });
 const PACE_MS = 700;
 
 /** Entries are POINT_10_DECIMAL (local lists, parsed imports). */

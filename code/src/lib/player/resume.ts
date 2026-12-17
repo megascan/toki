@@ -4,10 +4,10 @@
  * player store; a paired phone reads and writes it through server.rs, which
  * pins the record to the profile that phone was paired as.
  */
-import { Store } from "@tauri-apps/plugin-store";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getActiveProfileId } from "@/lib/profiles";
 import { inRemote, remoteInvoke } from "@/lib/remote";
+import { runtimeLoadStore, runtimeLocalStorage } from "@/lib/runtime";
 import { inTauri } from "@/lib/secrets";
 
 export type ResumePoint = {
@@ -45,8 +45,8 @@ export async function getResume(mediaId: number): Promise<ResumePoint | null> {
     if (inRemote()) return valid(await remoteInvoke("resume_get", { mediaId }));
     const k = key(mediaId);
     if (!k) return null;
-    if (!inTauri()) return valid(JSON.parse(localStorage.getItem(LS_PREFIX + k) ?? "null"));
-    return valid(await (await Store.load(STORE)).get(k));
+    if (!inTauri()) return valid(JSON.parse(runtimeLocalStorage()?.getItem(LS_PREFIX + k) ?? "null"));
+    return valid(await (await runtimeLoadStore(STORE)).get(k));
   } catch {
     return null;
   }
@@ -62,11 +62,11 @@ export async function setResume(mediaId: number, point: ResumePoint | null): Pro
     const k = key(mediaId);
     if (!k) return;
     if (!inTauri()) {
-      if (point) localStorage.setItem(LS_PREFIX + k, JSON.stringify(point));
-      else localStorage.removeItem(LS_PREFIX + k);
+      if (point) runtimeLocalStorage()?.setItem(LS_PREFIX + k, JSON.stringify(point));
+      else runtimeLocalStorage()?.removeItem(LS_PREFIX + k);
       return;
     }
-    const store = await Store.load(STORE);
+    const store = await runtimeLoadStore(STORE);
     if (point) await store.set(k, point);
     else await store.delete(k);
     await store.save();

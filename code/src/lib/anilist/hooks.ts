@@ -63,7 +63,7 @@ function listsKey(userId: number | undefined): ListsQueryKey {
   return ["anilist", "lists", userId] as const;
 }
 
-function patchCollectionEntry(
+export function patchCollectionEntry(
   data: AnimeListsData | undefined,
   entryId: number | undefined,
   mediaId: number | undefined,
@@ -112,7 +112,7 @@ function patchCollectionEntry(
   };
 }
 
-function removeCollectionEntry(
+export function removeCollectionEntry(
   data: AnimeListsData | undefined,
   entryId: number,
 ): AnimeListsData | undefined {
