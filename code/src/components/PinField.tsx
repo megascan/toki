@@ -52,7 +52,7 @@ export function PinField({
             key={i}
             className={cn(
               "flex size-12 items-center justify-center rounded-md border bg-surface text-xl transition-colors",
-              invalid ? "border-error" : i === value.length ? "border-accent peer-focus:border-accent" : "border-border",
+              invalid ? "border-error" : i === value.length ? "border-accent peer-focus:border-accent" : "border-border-control",
               disabled && "opacity-50",
             )}
           >

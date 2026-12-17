@@ -324,7 +324,7 @@ function LibraryHeader({
             disabled={syncing}
             aria-label="Sync with AniList"
             title="Sync with AniList"
-            className="flex size-8 pointer-coarse:size-11 items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-60"
+            className="flex size-8 pointer-coarse:size-11 items-center justify-center rounded-md border border-border-control text-text-secondary transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-60"
           >
             <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} aria-hidden />
           </button>
@@ -385,7 +385,7 @@ function Toolbar({
               onChange={(e) => onFilter(e.target.value)}
               onKeyDown={(e) => e.key === "Escape" && onFilter("")}
               placeholder="Filter your library"
-              className="h-8 w-full rounded-md border border-border bg-surface pl-8 pr-7 text-[13px] text-text placeholder:text-text-muted pointer-coarse:h-11 sm:w-52"
+              className="h-8 w-full rounded-md border border-border-control bg-surface pl-8 pr-7 text-[13px] text-text placeholder:text-text-muted pointer-coarse:h-11 sm:w-52"
             />
             {filter ? (
               <button
@@ -404,7 +404,7 @@ function Toolbar({
             <select
               value={sort}
               onChange={(e) => onSort(e.target.value as SortKey)}
-              className="h-8 w-full appearance-none rounded-md border border-border bg-surface pl-2.5 pr-7 text-[13px] text-text pointer-coarse:h-11"
+              className="h-8 w-full appearance-none rounded-md border border-border-control bg-surface pl-2.5 pr-7 text-[13px] text-text pointer-coarse:h-11"
             >
               {SORTS.map((s) => (
                 <option key={s.key} value={s.key}>
@@ -415,7 +415,7 @@ function Toolbar({
             <ChevronDown className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-text-muted" aria-hidden />
           </label>
 
-          <div className="flex rounded-md border border-border bg-surface p-0.5" role="radiogroup" aria-label="View">
+          <div className="flex rounded-md border border-border-control bg-surface p-0.5" role="radiogroup" aria-label="View">
             {(
               [
                 ["grid", LayoutGrid, "Grid"],
@@ -471,7 +471,7 @@ function StatusTab({
       )}
     >
       {label}
-      <span className={cn("text-xs tabular-nums", active ? "text-accent/80" : "text-text-muted")}>{count}</span>
+      <span className={cn("text-xs tabular-nums", active ? "text-accent" : "text-text-muted")}>{count}</span>
     </button>
   );
 }
