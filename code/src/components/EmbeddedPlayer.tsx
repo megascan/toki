@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { pickSegments, type SkipKind, type SkipSegment, type SkipTime } from "@/lib/player/aniskip";
+import { announce } from "@/lib/announcer";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
 import { PlaybackMenu, type PlaybackSettings } from "@/components/PlaybackMenu";
 import { webviewCanPlayStreams } from "@/lib/codecs";
@@ -652,9 +653,26 @@ export function EmbeddedPlayer({
 
   useEffect(() => {
     if (!toast) return;
+    announce(toast, "polite");
     const t = window.setTimeout(() => setToast(null), 1800);
     return () => window.clearTimeout(t);
   }, [toast]);
+
+  useEffect(() => {
+    if (!notice) return;
+    announce(notice, "polite");
+  }, [notice]);
+
+  useEffect(() => {
+    if (err) return;
+    if (!ready) {
+      announce("Loading stream…", "polite");
+      return;
+    }
+    if (!waiting) return;
+    const t = window.setTimeout(() => announce("Buffering…", "polite"), 400);
+    return () => window.clearTimeout(t);
+  }, [err, ready, waiting]);
 
   // ── Controls ──────────────────────────────────────────────────────────────
   const togglePlay = useCallback(() => {
@@ -870,8 +888,15 @@ export function EmbeddedPlayer({
 
   useEffect(() => {
     if (!seekFlash) return;
-    const t = window.setTimeout(() => setSeekFlash(null), 650);
-    return () => window.clearTimeout(t);
+    const { side, amount } = seekFlash;
+    const announceTimer = window.setTimeout(() => {
+      announce(side === "left" ? `Seeked back ${amount} seconds` : `Seeked forward ${amount} seconds`, "polite");
+    }, 350);
+    const clearTimer = window.setTimeout(() => setSeekFlash(null), 650);
+    return () => {
+      window.clearTimeout(announceTimer);
+      window.clearTimeout(clearTimer);
+    };
   }, [seekFlash]);
 
   useEffect(() => {

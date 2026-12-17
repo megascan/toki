@@ -17,6 +17,7 @@ import { Cover, NewBadge, ProgressBar } from "@/components/anime";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
 import { AnimeMenuHost, animeTarget } from "@/components/AnimeMenu";
 import { CodecSetupModal } from "@/components/CodecSetupModal";
+import { LiveAnnouncer } from "@/components/a11y";
 import { Toaster } from "@/components/Toaster";
 import { Img } from "@/components/Img";
 import { QuickSearch } from "@/components/QuickSearch";
@@ -71,6 +72,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       <CodecSetupModal />
       <AnimeMenuHost phone={phone} />
       <Toaster phone={phone} />
+      <LiveAnnouncer />
     </div>
   );
 }

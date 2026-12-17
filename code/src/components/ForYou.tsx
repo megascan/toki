@@ -60,7 +60,7 @@ export function ForYouSection({ i }: { i: number }) {
 
   const actions = (
     <>
-      <span className="mr-1 hidden text-xs text-text-muted @3xl:inline" role="status">
+      <span className="sr-only text-xs text-text-muted @3xl:not-sr-only @3xl:mr-1" role="status">
         {status}
       </span>
       <button type="button" onClick={() => void run()} disabled={running} className={linkBtn}>

@@ -36,7 +36,10 @@ export function InstallHint() {
   };
 
   return (
-    <div className="flex items-start gap-3 rounded-lg border border-accent/30 bg-accent/5 px-4 py-3" role="status">
+    <aside
+      className="flex items-start gap-3 rounded-lg border border-accent/30 bg-accent/5 px-4 py-3"
+      aria-label="Install Toki"
+    >
       <Smartphone className="mt-0.5 size-4 shrink-0 text-accent" aria-hidden />
       <div className="min-w-0 flex-1 text-sm text-text-secondary">
         <p className="font-semibold text-text">Put Toki on your home screen</p>
@@ -75,6 +78,6 @@ export function InstallHint() {
       >
         <X className="size-4" aria-hidden />
       </button>
-    </div>
+    </aside>
   );
 }

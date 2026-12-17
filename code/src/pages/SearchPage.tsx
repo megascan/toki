@@ -3,6 +3,7 @@ import { animeTarget } from "@/components/AnimeMenu";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowLeft, Search, SlidersHorizontal, X } from "lucide-react";
 import { Cover, PosterSkeletonGrid, StatusLabel } from "@/components/anime";
+import { StatusMessage } from "@/components/a11y";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
 import { CategoryGrid } from "@/components/CategoryGrid";
 import { PlanWatchButtons } from "@/components/PlanWatchButtons";
@@ -270,6 +271,12 @@ export function SearchPage() {
           </p>
         ) : null}
 
+        <StatusMessage as="p" srOnly>
+          {!browse.isLoading && !browse.isFetching && media.length === 0
+            ? "No matches. Nothing on AniList fits all of those filters."
+            : ""}
+        </StatusMessage>
+
         {browse.isLoading ? (
           <PosterSkeletonGrid count={18} />
         ) : media.length === 0 && !browse.isFetching ? (
@@ -295,9 +302,12 @@ export function SearchPage() {
           </div>
         )}
 
-        <div ref={sentinel} className="flex h-12 items-center justify-center text-sm text-text-muted">
+        <StatusMessage
+          ref={sentinel}
+          className="flex h-12 items-center justify-center text-sm text-text-muted"
+        >
           {browse.isFetchingNextPage ? "Loading more…" : !browse.hasNextPage && media.length > 0 ? "That's everything." : null}
-        </div>
+        </StatusMessage>
       </div>
     </div>
   );
@@ -617,9 +627,10 @@ function TagPicker({
               </button>
             ))}
           </div>
-        ) : q ? (
-          <p className="text-xs text-text-muted">No tags match “{query}”.</p>
         ) : null}
+        <StatusMessage as="p" srOnly={Boolean(matches.length || !q)} className="text-xs text-text-muted">
+          {!matches.length && q ? `No tags match “${query}”.` : ""}
+        </StatusMessage>
       </div>
     </Field>
   );
