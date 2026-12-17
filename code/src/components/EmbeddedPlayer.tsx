@@ -1208,7 +1208,7 @@ export function EmbeddedPlayer({
               <button
                 type="button"
                 onClick={() => setUpNextDismissed(true)}
-                className="rounded p-0.5 text-text-muted hover:text-text"
+                className="flex size-6 items-center justify-center rounded text-text-muted hover:text-text"
                 aria-label="Dismiss"
               >
                 <X className="size-4" aria-hidden />
@@ -1262,7 +1262,7 @@ export function EmbeddedPlayer({
           aria-valuenow={Math.round(shown)}
           aria-valuetext={`${formatTime(shown)} of ${formatTime(duration)}`}
           // touch-none: dragging the bar scrubs instead of scrolling the page.
-          className={cn("group/seek relative flex cursor-pointer touch-none items-center", touchUI ? "h-8" : "h-4")}
+          className={cn("group/seek relative flex cursor-pointer touch-none items-center", touchUI ? "h-8" : "h-6")}
           onPointerDown={(e) => {
             if (duration <= 0) return;
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -1329,7 +1329,7 @@ export function EmbeddedPlayer({
           />
           {hover && duration > 0 ? (
             <div
-              className="pointer-events-none absolute bottom-5 -translate-x-1/2 whitespace-nowrap rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums text-text"
+              className="pointer-events-none absolute bottom-6 -translate-x-1/2 whitespace-nowrap rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums text-text"
               style={{ left: hover.x }}
             >
               {formatTime(scrub ?? hover.t)}

@@ -10,7 +10,7 @@
  * Move with the arrows / thumbnails / ←→ (desktop) or a horizontal swipe /
  * dots (touch). No autoplay (design.md §29: no constant animation).
  */
-import { useRef, useState, type KeyboardEvent, type TouchEvent } from "react";
+import { useId, useRef, useState, type KeyboardEvent, type MutableRefObject, type TouchEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, ChevronLeft, ChevronRight, Flame, Play, Plus, Star } from "lucide-react";
 import { animeTarget } from "@/components/AnimeMenu";
@@ -44,6 +44,9 @@ export function HotHero() {
   const [picked, setPicked] = useState(0);
   const index = Math.min(picked, Math.max(0, shows.length - 1));
   const touch = useRef<{ x: number; y: number } | null>(null);
+  const baseId = useId();
+  const panelId = `${baseId}-panel`;
+  const headingId = `${baseId}-heading`;
 
   const go = (i: number) => setPicked((i + shows.length) % shows.length);
 
@@ -92,12 +95,18 @@ export function HotHero() {
       <div className="absolute inset-x-0 top-0 -z-10 h-24 bg-gradient-to-b from-bg/60 to-transparent" />
 
       <div className="mx-auto flex h-full w-full max-w-[1440px] flex-col justify-end px-6 pb-6 @5xl:px-8 @5xl:pb-8">
-        <div className="grid items-end gap-8 @4xl:grid-cols-[minmax(0,1fr)_auto]">
-          <Details key={show.id} media={show} rank={index + 1} entry={listed.get(show.id)} />
+        <div
+          id={panelId}
+          role="tabpanel"
+          aria-roledescription="slide"
+          aria-labelledby={headingId}
+          className="grid items-end gap-8 @4xl:grid-cols-[minmax(0,1fr)_auto]"
+        >
+          <Details key={show.id} media={show} rank={index + 1} entry={listed.get(show.id)} headingId={headingId} />
           <Poster key={`poster-${show.id}`} media={show} />
         </div>
 
-        <Picker shows={shows} index={index} onPick={go} />
+        <Picker shows={shows} index={index} onPick={go} baseId={baseId} panelId={panelId} />
       </div>
     </section>
   );
@@ -139,7 +148,17 @@ function Poster({ media: m }: { media: Media }) {
   );
 }
 
-function Details({ media: m, rank, entry }: { media: Media; rank: number; entry?: MediaListEntry }) {
+function Details({
+  media: m,
+  rank,
+  entry,
+  headingId,
+}: {
+  media: Media;
+  rank: number;
+  entry?: MediaListEntry;
+  headingId: string;
+}) {
   const title = mediaDisplayTitle(m);
   const next = m.nextAiringEpisode;
   const synopsis = cleanDescription(m.description);
@@ -164,13 +183,18 @@ function Details({ media: m, rank, entry }: { media: Media; rank: number; entry?
         ) : null}
       </div>
 
-      <Link
-        to="/media/$id"
-        params={{ id: String(m.id) }}
-        className="line-clamp-3 text-[34px] font-bold leading-[1.05] tracking-tight text-text drop-shadow-lg transition-colors hover:text-accent @3xl:text-[44px] @6xl:text-[56px]"
+      <h2
+        id={headingId}
+        className="text-[34px] font-bold leading-[1.05] tracking-tight text-text drop-shadow-lg @3xl:text-[44px] @6xl:text-[56px]"
       >
-        {title}
-      </Link>
+        <Link
+          to="/media/$id"
+          params={{ id: String(m.id) }}
+          className="line-clamp-3 transition-colors hover:text-accent"
+        >
+          {title}
+        </Link>
+      </h2>
 
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-text-secondary">
         {m.averageScore ? (
@@ -265,16 +289,58 @@ function HeroActions({ media, entry, title }: { media: Media; entry?: MediaListE
 }
 
 /** Desktop: arrows + key-art thumbnails. Touch: dots (and swipe). */
-function Picker({ shows, index, onPick }: { shows: Media[]; index: number; onPick: (i: number) => void }) {
+function Picker({
+  shows,
+  index,
+  onPick,
+  baseId,
+  panelId,
+}: {
+  shows: Media[];
+  index: number;
+  onPick: (i: number) => void;
+  baseId: string;
+  panelId: string;
+}) {
+  const desktopTabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const touchTabs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  function onTabListKeyDown(
+    e: KeyboardEvent<HTMLDivElement>,
+    refs: MutableRefObject<(HTMLButtonElement | null)[]>,
+  ) {
+    let next: number | null = null;
+    if (e.key === "ArrowRight") next = (index + 1) % shows.length;
+    else if (e.key === "ArrowLeft") next = (index - 1 + shows.length) % shows.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = shows.length - 1;
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    onPick(next);
+    refs.current[next]?.focus();
+  }
+
   return (
     <div className="mt-6 flex items-center justify-between gap-4">
-      <div className="flex items-center gap-1.5 pointer-coarse:hidden" role="tablist" aria-label="Trending shows">
+      <div
+        className="flex items-center gap-1.5 pointer-coarse:hidden"
+        role="tablist"
+        aria-label="Trending shows"
+        onKeyDown={(e) => onTabListKeyDown(e, desktopTabs)}
+      >
         {shows.map((m, i) => (
           <button
             key={m.id}
+            ref={(el) => {
+              desktopTabs.current[i] = el;
+            }}
+            id={`${baseId}-tab-desktop-${i}`}
             type="button"
             role="tab"
+            tabIndex={i === index ? 0 : -1}
             aria-selected={i === index}
+            aria-controls={panelId}
             aria-label={`${i + 1}: ${mediaDisplayTitle(m)}`}
             onClick={() => onPick(i)}
             className={cn(
@@ -286,25 +352,44 @@ function Picker({ shows, index, onPick }: { shows: Media[]; index: number; onPic
           </button>
         ))}
       </div>
-      <div className="hidden items-center gap-1 pointer-coarse:flex" role="tablist" aria-label="Trending shows">
+      <div
+        className="hidden items-center gap-1 pointer-coarse:flex"
+        role="tablist"
+        aria-label="Trending shows"
+        onKeyDown={(e) => onTabListKeyDown(e, touchTabs)}
+      >
         {shows.map((m, i) => (
           <button
             key={m.id}
+            ref={(el) => {
+              touchTabs.current[i] = el;
+            }}
+            id={`${baseId}-tab-touch-${i}`}
             type="button"
             role="tab"
+            tabIndex={i === index ? 0 : -1}
             aria-selected={i === index}
+            aria-controls={panelId}
             aria-label={`${i + 1}: ${mediaDisplayTitle(m)}`}
             onClick={() => onPick(i)}
-            className="flex h-8 items-center px-0.5"
+            className="flex min-h-8 min-w-6 items-center justify-center"
           >
-            <span className={cn("block h-1.5 rounded-full transition-[width,background-color] duration-200", i === index ? "w-6 bg-accent" : "w-1.5 bg-white/30")} />
+            <span
+              className={cn(
+                "block h-1.5 rounded-full transition-[width,background-color] duration-200",
+                i === index ? "w-6 bg-accent" : "w-1.5 bg-white/60 ring-1 ring-black/40",
+              )}
+            />
           </button>
         ))}
       </div>
 
       <div className="flex items-center gap-2">
-        <span className="text-xs tabular-nums text-text-secondary" aria-live="polite">
+        <span className="text-xs tabular-nums text-text-secondary" aria-hidden="true">
           {index + 1} / {shows.length}
+        </span>
+        <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          Slide {index + 1} of {shows.length}: {mediaDisplayTitle(shows[index])}
         </span>
         <HeroArrow dir={-1} onClick={() => onPick(index - 1)} />
         <HeroArrow dir={1} onClick={() => onPick(index + 1)} />

@@ -77,6 +77,12 @@ const SORTS: { key: SortKey; label: string }[] = [
 const desc = (a: number | null | undefined, b: number | null | undefined) => (b ?? -Infinity) - (a ?? -Infinity);
 const asc = (a: number | null | undefined, b: number | null | undefined) => (a ?? Infinity) - (b ?? Infinity);
 
+type SortDirection = "ascending" | "descending";
+
+function sortDirection(key: SortKey): SortDirection {
+  return key === "title" || key === "airing" ? "ascending" : "descending";
+}
+
 function sortEntries(entries: MediaListEntry[], key: SortKey): MediaListEntry[] {
   const out = [...entries];
   switch (key) {
@@ -557,25 +563,30 @@ function ListView({
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-surface" role="table">
       <div className="flex items-center gap-4 border-b border-border px-3 py-2" role="row">
-        {COLUMNS.map((c) => (
-          <div key={c.label} className={c.className} role="columnheader" aria-sort={c.sort === sort ? "descending" : undefined}>
-            {c.sort ? (
-              <button
-                type="button"
-                onClick={() => onSort(c.sort!)}
-                className={cn(
-                  "inline-flex items-center gap-0.5 text-[11px] font-semibold uppercase tracking-wide transition-colors",
-                  c.sort === sort ? "text-text" : "text-text-muted hover:text-text-secondary",
-                )}
-              >
-                {c.label}
-                {c.sort === sort ? <ChevronUp className="size-3 rotate-180" aria-hidden /> : null}
-              </button>
-            ) : (
-              <span className="toki-section-title">{c.label}</span>
-            )}
-          </div>
-        ))}
+        {COLUMNS.map((c) => {
+          const activeDir = c.sort === sort ? sortDirection(sort) : undefined;
+          return (
+            <div key={c.label} className={c.className} role="columnheader" aria-sort={activeDir}>
+              {c.sort ? (
+                <button
+                  type="button"
+                  onClick={() => onSort(c.sort!)}
+                  className={cn(
+                    "toki-target inline-flex min-h-6 items-center gap-0.5 py-1 text-[11px] font-semibold uppercase tracking-wide transition-colors",
+                    c.sort === sort ? "text-text" : "text-text-muted hover:text-text-secondary",
+                  )}
+                >
+                  {c.label}
+                  {activeDir ? (
+                    <ChevronUp className={cn("size-3", activeDir === "descending" && "rotate-180")} aria-hidden />
+                  ) : null}
+                </button>
+              ) : (
+                <span className="toki-section-title">{c.label}</span>
+              )}
+            </div>
+          );
+        })}
       </div>
       <div role="rowgroup">
         {entries.map((e) => (
