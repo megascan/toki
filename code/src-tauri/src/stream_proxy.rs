@@ -11,7 +11,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -24,15 +24,93 @@ pub struct ProxySession {
     pub port: u16,
     token: String,
     referrer: String,
+    agent: ureq::Agent,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+}
+
+impl ProxySession {
+    pub fn start(
+        agent: ureq::Agent,
+        stream_url: &str,
+        audio_url: Option<&str>,
+        referrer: Option<&str>,
+        subtitle_url: Option<&str>,
+    ) -> Result<(Self, String, Option<String>), String> {
+        let stream_url = stream_url.trim();
+        if !(stream_url.starts_with("http://") || stream_url.starts_with("https://")) {
+            return Err("Invalid stream URL".into());
+        }
+        let referrer = referrer.unwrap_or("").trim().to_string();
+
+        // Bind ephemeral port on loopback only.
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map_err(|e| format!("bind proxy: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("proxy addr: {e}"))?
+            .port();
+        // tiny_http needs ownership of the listener via from_listener
+        let server = Server::from_listener(listener, None).map_err(|e| format!("proxy server: {e}"))?;
+
+        let token = session_token()?;
+        let base = format!("http://127.0.0.1:{port}");
+        let origin = format!("{base}/{token}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let referrer_t = referrer.clone();
+        let token_t = token.clone();
+        let agent_t = agent.clone();
+
+        let join = thread::Builder::new()
+            .name("toki-stream-proxy".into())
+            .spawn(move || {
+                // tiny_http recv blocks; check stop between requests.
+                while !stop_t.load(Ordering::SeqCst) {
+                    // recv_timeout yields Ok(None) on timeout; errors are transient.
+                    if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(500)) {
+                        handle_one(&agent_t, req, &token_t, &referrer_t, &base, &stop_t);
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn proxy thread: {e}"))?;
+
+        let audio_url = audio_url
+            .map(str::trim)
+            .filter(|a| a.starts_with("http://") || a.starts_with("https://"));
+        let playlist_url = match audio_url {
+            Some(a) => format!("{origin}{}", master_path_for(stream_url, a)),
+            None => format!("{origin}{}", proxy_path_for(stream_url)),
+        };
+        let subtitle_path = subtitle_url.and_then(|s| {
+            let s = s.trim();
+            if s.starts_with("http://") || s.starts_with("https://") {
+                Some(format!("{origin}/s/{}", encode_target(s)))
+            } else {
+                None
+            }
+        });
+
+        let session = ProxySession {
+            port,
+            token,
+            referrer,
+            agent,
+            stop,
+            join: Some(join),
+        };
+        Ok((session, playlist_url, subtitle_path))
+    }
 }
 
 impl Drop for ProxySession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         // Wake the server with a local request so accept unblocks promptly.
-        let _ = ureq::get(&format!("http://127.0.0.1:{}/__toki_stop", self.port))
+        let _ = self
+            .agent
+            .get(&format!("http://127.0.0.1:{}/__toki_stop", self.port))
             .timeout(Duration::from_millis(200))
             .call();
         if let Some(h) = self.join.take() {
@@ -41,11 +119,76 @@ impl Drop for ProxySession {
     }
 }
 
-static PROXY: Mutex<Option<ProxySession>> = Mutex::new(None);
+pub struct StreamProxyService {
+    session: Mutex<Option<ProxySession>>,
+    agent: ureq::Agent,
+}
 
-/// Tests that start a stream share PROXY; they take this to run one at a time.
-#[cfg(test)]
-pub static TEST_STREAM: Mutex<()> = Mutex::new(());
+impl Default for StreamProxyService {
+    fn default() -> Self {
+        Self::new(crate::dns::stream_agent().clone())
+    }
+}
+
+impl StreamProxyService {
+    pub fn new(agent: ureq::Agent) -> Self {
+        Self {
+            session: Mutex::new(None),
+            agent,
+        }
+    }
+
+    pub fn start_proxy(
+        &self,
+        stream_url: &str,
+        audio_url: Option<&str>,
+        referrer: Option<&str>,
+        subtitle_url: Option<&str>,
+    ) -> Result<(String, Option<String>, u16), String> {
+        let (session, playlist_url, subtitle_path) =
+            ProxySession::start(self.agent.clone(), stream_url, audio_url, referrer, subtitle_url)?;
+        let port = session.port;
+        let mut slot = self.session.lock().map_err(|_| "proxy lock poisoned")?;
+        // Drop previous session (stops thread).
+        *slot = Some(session);
+        Ok((playlist_url, subtitle_path, port))
+    }
+
+    pub fn stop_proxy(&self) {
+        if let Ok(mut slot) = self.session.lock() {
+            *slot = None;
+        }
+    }
+
+    pub fn proxy_active(&self) -> bool {
+        self.session
+            .lock()
+            .ok()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn lan_reply(&self, path: &str, base: &str) -> Reply {
+        let session = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| (s.token.clone(), s.referrer.clone())));
+        match session {
+            Some((token, referrer)) => reply(&self.agent, path, &token, &referrer, base),
+            None => Reply::text(404, "no stream playing"),
+        }
+    }
+
+    pub(crate) fn master_with_audio(&self, url: &str, referrer: Option<&str>) -> Option<String> {
+        master_with_audio_with(&self.agent, url, referrer)
+    }
+}
+
+pub fn default_proxy() -> &'static Arc<StreamProxyService> {
+    static PROXY: OnceLock<Arc<StreamProxyService>> = OnceLock::new();
+    PROXY.get_or_init(|| Arc::new(StreamProxyService::default()))
+}
 
 fn encode_target(url: &str) -> String {
     URL_SAFE_NO_PAD.encode(url.as_bytes())
@@ -276,8 +419,9 @@ fn rewrite_hash_line(line: &str, base: &Url, origin: &str) -> Option<String> {
     }
 }
 
-fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), String> {
-    let mut req = crate::dns::stream_agent().get(target)
+fn fetch_upstream(agent: &ureq::Agent, target: &str, referrer: &str) -> Result<(String, Vec<u8>), String> {
+    let mut req = agent
+        .get(target)
         .set("User-Agent", UA)
         .set(
             "Accept",
@@ -309,12 +453,7 @@ fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), Str
     Ok((content_type, body))
 }
 
-/// Some sources (ani-cli 5.1's hianime) hand out one quality's playlist —
-/// `…/1080/index.m3u8` — whose segments are video only: the audio lives in
-/// separate renditions that only the master playlist (`…/master.m3u8`)
-/// declares. A player given the variant plays silently (and WebKit's MSE may
-/// not start at all), so when the master names an audio group, use it.
-pub(crate) fn master_with_audio(url: &str, referrer: Option<&str>) -> Option<String> {
+fn master_with_audio_with(agent: &ureq::Agent, url: &str, referrer: Option<&str>) -> Option<String> {
     let mut master = Url::parse(url).ok()?;
     let path = master.path().to_string();
     let (dir, file) = path.rsplit_once('/')?;
@@ -323,7 +462,7 @@ pub(crate) fn master_with_audio(url: &str, referrer: Option<&str>) -> Option<Str
         return None;
     }
     master.set_path(&format!("{parent}/master.m3u8"));
-    let (_, body) = fetch_upstream(master.as_str(), referrer.unwrap_or("")).ok()?;
+    let (_, body) = fetch_upstream(agent, master.as_str(), referrer.unwrap_or("")).ok()?;
     let text = String::from_utf8_lossy(&body);
     let separate_audio = text.lines().any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
     let variants_use_it = text.lines().any(|l| l.starts_with("#EXT-X-STREAM-INF") && l.contains("AUDIO="));
@@ -376,7 +515,7 @@ fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
 /// Answer one proxied GET. Media uses `/<token>/v/<target>`, subtitles use
 /// `/<token>/s/<target>`, and rewritten playlist
 /// URIs hang off `base` (`http://127.0.0.1:<port>`, or the LAN server's `/p`).
-fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
+fn reply(agent: &ureq::Agent, path: &str, token: &str, referrer: &str, base: &str) -> Reply {
     let target_prefix = format!("/{token}/v/");
     let subtitle_prefix = format!("/{token}/s/");
     let origin = format!("{base}/{token}");
@@ -403,7 +542,7 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
         Ok(t) => t,
         Err(e) => return Reply::text(400, e),
     };
-    match fetch_upstream(&target, referrer) {
+    match fetch_upstream(agent, &target, referrer) {
         Ok((ct, body)) if subtitle.is_some() => subtitle_reply(ct, body),
         Ok((ct, body)) if is_m3u8(&ct, &target, &body) => {
             let text = String::from_utf8_lossy(&body);
@@ -435,7 +574,14 @@ fn respond(request: tiny_http::Request, r: Reply) {
     let _ = request.respond(response);
 }
 
-fn handle_one(request: tiny_http::Request, token: &str, referrer: &str, base: &str, stop: &AtomicBool) {
+fn handle_one(
+    agent: &ureq::Agent,
+    request: tiny_http::Request,
+    token: &str,
+    referrer: &str,
+    base: &str,
+    stop: &AtomicBool,
+) {
     let url_path = request.url().to_string();
     if url_path.starts_with("/__toki_stop") {
         let _ = request.respond(Response::from_string("bye").with_status_code(StatusCode(200)));
@@ -454,20 +600,7 @@ fn handle_one(request: tiny_http::Request, token: &str, referrer: &str, base: &s
         return;
     }
 
-    respond(request, reply(&url_path, token, referrer, base));
-}
-
-/// The current stream, served through the LAN server (server.rs) instead of
-/// the loopback port. `path` is what followed the server's `/p` prefix.
-pub fn lan_reply(path: &str, base: &str) -> Reply {
-    let session = PROXY
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| (s.token.clone(), s.referrer.clone())));
-    match session {
-        Some((token, referrer)) => reply(path, &token, &referrer, base),
-        None => Reply::text(404, "no stream playing"),
-    }
+    respond(request, reply(agent, &url_path, token, referrer, base));
 }
 
 fn add_cors<R: std::io::Read>(response: &mut Response<R>) {
@@ -483,94 +616,6 @@ fn add_cors<R: std::io::Read>(response: &mut Response<R>) {
     ) {
         response.add_header(h);
     }
-}
-
-/// Start (or replace) the proxy for this stream. Returns playlist URL on localhost.
-pub fn start_proxy(
-    stream_url: &str,
-    audio_url: Option<&str>,
-    referrer: Option<&str>,
-    subtitle_url: Option<&str>,
-) -> Result<(String, Option<String>, u16), String> {
-    let stream_url = stream_url.trim();
-    if !(stream_url.starts_with("http://") || stream_url.starts_with("https://")) {
-        return Err("Invalid stream URL".into());
-    }
-    let referrer = referrer.unwrap_or("").trim().to_string();
-
-    // Bind ephemeral port on loopback only.
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .map_err(|e| format!("bind proxy: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("proxy addr: {e}"))?
-        .port();
-    // tiny_http needs ownership of the listener via from_listener
-    let server = Server::from_listener(listener, None).map_err(|e| format!("proxy server: {e}"))?;
-
-    let token = session_token()?;
-    let base = format!("http://127.0.0.1:{port}");
-    let origin = format!("{base}/{token}");
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_t = Arc::clone(&stop);
-    let referrer_t = referrer.clone();
-    let token_t = token.clone();
-
-    let join = thread::Builder::new()
-        .name("toki-stream-proxy".into())
-        .spawn(move || {
-            // tiny_http recv blocks; check stop between requests.
-            while !stop_t.load(Ordering::SeqCst) {
-                // recv_timeout yields Ok(None) on timeout; errors are transient.
-                if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(500)) {
-                    handle_one(req, &token_t, &referrer_t, &base, &stop_t);
-                }
-            }
-        })
-        .map_err(|e| format!("spawn proxy thread: {e}"))?;
-
-    let audio_url = audio_url.map(str::trim).filter(|a| a.starts_with("http://") || a.starts_with("https://"));
-    let playlist_url = match audio_url {
-        Some(a) => format!("{origin}{}", master_path_for(stream_url, a)),
-        None => format!("{origin}{}", proxy_path_for(stream_url)),
-    };
-    let subtitle_path = subtitle_url.and_then(|s| {
-        let s = s.trim();
-        if s.starts_with("http://") || s.starts_with("https://") {
-            Some(format!("{origin}/s/{}", encode_target(s)))
-        } else {
-            None
-        }
-    });
-
-    let session = ProxySession {
-        port,
-        token,
-        referrer,
-        stop,
-        join: Some(join),
-    };
-
-    let mut slot = PROXY.lock().map_err(|_| "proxy lock poisoned")?;
-    // Drop previous session (stops thread).
-    *slot = Some(session);
-
-    Ok((playlist_url, subtitle_path, port))
-}
-
-pub fn stop_proxy() {
-    if let Ok(mut slot) = PROXY.lock() {
-        *slot = None;
-    }
-}
-
-pub fn proxy_active() -> bool {
-    PROXY
-        .lock()
-        .ok()
-        .map(|g| g.is_some())
-        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -619,17 +664,21 @@ mod tests {
 
     #[test]
     fn synth_master_routes_both_tracks_through_proxy() {
+        let agent = ureq::AgentBuilder::new().build();
         let token = "tok";
         let base = "http://127.0.0.1:9";
         let path = format!("/{token}{}", master_path_for("https://cdn.x/v.m3u8", "https://cdn.x/a.m3u8"));
-        let r = reply(&path, token, "", base);
+        let r = reply(&agent, &path, token, "", base);
         assert_eq!(r.status, 200);
         let body = String::from_utf8(r.body).unwrap();
         let audio = format!("URI=\"{base}/{token}{}\"", proxy_path_for("https://cdn.x/a.m3u8"));
         assert!(body.contains(&audio), "{body}");
         assert!(body.contains(&format!("{base}/{token}{}", proxy_path_for("https://cdn.x/v.m3u8"))));
         assert!(body.contains("AUDIO=\"aud\""));
-        assert_eq!(reply(&format!("/other{}", master_path_for("https://a/", "https://b/")), token, "", base).status, 404);
+        assert_eq!(
+            reply(&agent, &format!("/other{}", master_path_for("https://a/", "https://b/")), token, "", base).status,
+            404
+        );
     }
 
     #[test]
@@ -643,19 +692,16 @@ mod tests {
 
     #[test]
     fn rejects_requests_without_session_token() {
-        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
         let target = "https://example.invalid/index.m3u8";
-        let (playlist, _, port) = start_proxy(target, None, None, None).expect("start");
-        let tokenless = format!("http://127.0.0.1:{port}{}", proxy_path_for(target));
+        let (session, playlist, _) = ProxySession::start(agent.clone(), target, None, None, None).expect("start");
+        let tokenless = format!("http://127.0.0.1:{}{}", session.port, proxy_path_for(target));
         assert_ne!(playlist, tokenless, "playlist URL must carry the token");
-        match ureq::get(&tokenless)
-            .timeout(Duration::from_secs(5))
-            .call()
-        {
+        match agent.get(&tokenless).timeout(Duration::from_secs(5)).call() {
             Err(ureq::Error::Status(code, _)) => assert_eq!(code, 404),
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
-        stop_proxy();
+        drop(session);
     }
 }
 
@@ -663,36 +709,87 @@ mod tests {
 mod master_tests {
     use super::*;
 
-    #[test]
-    fn only_quality_variant_paths_are_considered() {
-        // Not ".../<digits>/<name>.m3u8": returns None without any network request.
-        assert_eq!(master_with_audio("https://cdn.example/a/index.m3u8", None), None);
-        assert_eq!(master_with_audio("https://cdn.example/a/hd/index.m3u8", None), None);
-        assert_eq!(master_with_audio("https://cdn.example/a/1080/video.mp4", None), None);
-        assert_eq!(master_with_audio("not a url", None), None);
+    fn fake_ts_segment() -> Vec<u8> {
+        let mut data = vec![0u8; 376];
+        data[0] = 0x47;
+        data[188] = 0x47;
+        data
     }
 
-    /// `TOKI_TEST_VARIANT=<…/1080/index.m3u8> TOKI_TEST_REF=<referrer> cargo test --lib master_live -- --ignored`
     #[test]
-    #[ignore]
+    fn only_quality_variant_paths_are_considered() {
+        let proxy = StreamProxyService::new(ureq::AgentBuilder::new().build());
+        // Not ".../<digits>/<name>.m3u8": returns None without any network request.
+        assert_eq!(proxy.master_with_audio("https://cdn.example/a/index.m3u8", None), None);
+        assert_eq!(proxy.master_with_audio("https://cdn.example/a/hd/index.m3u8", None), None);
+        assert_eq!(proxy.master_with_audio("https://cdn.example/a/1080/video.mp4", None), None);
+        assert_eq!(proxy.master_with_audio("not a url", None), None);
+    }
+
+    #[test]
     fn master_live() {
-        let url = std::env::var("TOKI_TEST_VARIANT").expect("TOKI_TEST_VARIANT");
-        let referrer = std::env::var("TOKI_TEST_REF").ok();
-        let m = master_with_audio(&url, referrer.as_deref());
-        eprintln!("master = {m:?}");
-        assert!(m.as_deref().is_some_and(|m| m.ends_with("/master.m3u8")));
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let saw_ref = Arc::new(Mutex::new(None::<String>));
+        let saw_ref_t = Arc::clone(&saw_ref);
+        let srv = Arc::clone(&server);
+        let handle = thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                let ref_hdr = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("referer"))
+                    .map(|h| h.value.as_str().to_string());
+                *saw_ref_t.lock().unwrap() = ref_hdr;
+                let body = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Japanese\",URI=\"audio/index.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO=\"aud\"\n1080/index.m3u8\n";
+                let _ = req.respond(Response::from_string(body));
+            }
+        });
+
+        let proxy = StreamProxyService::new(ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build());
+        let variant = format!("http://127.0.0.1:{port}/show/1080/index.m3u8");
+        let m = proxy.master_with_audio(&variant, Some("https://embed.example/"));
+        assert_eq!(m.as_deref(), Some(format!("http://127.0.0.1:{port}/show/master.m3u8").as_str()));
+        assert_eq!(saw_ref.lock().unwrap().as_deref(), Some("https://embed.example/"));
+
+        server.unblock();
+        let _ = handle.join();
     }
 
     /// The master's audio renditions (`#EXT-X-MEDIA … URI="…"`) must go back through the proxy too.
     #[test]
-    #[ignore]
     fn master_audio_through_proxy() {
-        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
-        let url = std::env::var("TOKI_TEST_VARIANT").expect("TOKI_TEST_VARIANT");
-        let referrer = std::env::var("TOKI_TEST_REF").ok();
-        let master = master_with_audio(&url, referrer.as_deref()).expect("master");
-        let (playlist, _, _) = start_proxy(&master, None, referrer.as_deref(), None).expect("start");
-        let body = ureq::get(&playlist).call().expect("master via proxy").into_string().unwrap();
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let srv = Arc::clone(&server);
+        let ts = fake_ts_segment();
+        let handle = thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                match req.url() {
+                    "/show/master.m3u8" => {
+                        let body = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Japanese\",URI=\"audio/index.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO=\"aud\"\n1080/index.m3u8\n";
+                        let _ = req.respond(Response::from_string(body));
+                    }
+                    "/show/audio/index.m3u8" => {
+                        let _ = req.respond(Response::from_string("#EXTM3U\n#EXTINF:4,\nseg0.ts\n"));
+                    }
+                    "/show/audio/seg0.ts" => {
+                        let _ = req.respond(Response::from_data(ts.clone()));
+                    }
+                    _ => {
+                        let _ = req.respond(Response::from_string("not found").with_status_code(StatusCode(404)));
+                    }
+                }
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let proxy = StreamProxyService::new(agent.clone());
+        let variant = format!("http://127.0.0.1:{port}/show/1080/index.m3u8");
+        let master = proxy.master_with_audio(&variant, Some("https://embed.example/")).expect("master");
+        let (session, playlist, _) =
+            ProxySession::start(agent.clone(), &master, None, Some("https://embed.example/"), None).expect("start");
+        let body = agent.get(&playlist).call().expect("master via proxy").into_string().unwrap();
         let audio = body
             .lines()
             .find(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO"))
@@ -700,13 +797,18 @@ mod master_tests {
             .and_then(|r| r.split('"').next())
             .expect("audio rendition URI")
             .to_string();
-        eprintln!("audio uri = {audio}");
         assert!(audio.starts_with("http://127.0.0.1"), "audio URI not proxied: {audio}");
-        let audio_pl = ureq::get(&audio).call().expect("audio playlist").into_string().unwrap();
+        let audio_pl = agent.get(&audio).call().expect("audio playlist").into_string().unwrap();
         let seg = audio_pl.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("audio segment");
-        let r = ureq::get(seg).call().expect("audio segment via proxy");
-        eprintln!("audio segment ct = {:?}", r.header("content-type"));
-        stop_proxy();
+        let r = agent.get(seg).call().expect("audio segment via proxy");
+        assert_eq!(r.header("content-type"), Some("video/mp2t"));
+        let mut buf = Vec::new();
+        r.into_reader().read_to_end(&mut buf).unwrap();
+        assert!(is_mpeg_ts(&buf));
+
+        drop(session);
+        server.unblock();
+        let _ = handle.join();
     }
 }
 
@@ -714,77 +816,149 @@ mod master_tests {
 mod live_tests {
     use super::*;
 
+    fn fake_ts_segment(fill: u8) -> Vec<u8> {
+        let mut data = vec![fill; 376];
+        data[0] = 0x47;
+        data[188] = 0x47;
+        data
+    }
+
     #[test]
     fn live_proxy_serves_playlist() {
-        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
-        let url = std::env::var("TOKI_TEST_M3U8").unwrap_or_default();
-        let referrer = std::env::var("TOKI_TEST_REF").unwrap_or_default();
-        if url.is_empty() {
-            eprintln!("skip: set TOKI_TEST_M3U8");
-            return;
-        }
-        let (playlist, _, port) = start_proxy(&url, None, Some(&referrer), None).expect("start");
-        eprintln!("playlist={playlist} port={port}");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let body = ureq::get(&playlist)
-            .timeout(std::time::Duration::from_secs(20))
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let saw_headers = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let saw_headers_t = Arc::clone(&saw_headers);
+        let srv = Arc::clone(&server);
+        let seg_bytes = fake_ts_segment(0x11);
+        let handle = thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                let referer = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("referer"))
+                    .map(|h| h.value.as_str().to_string());
+                let origin = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("origin"))
+                    .map(|h| h.value.as_str().to_string());
+                saw_headers_t.lock().unwrap().push((referer, origin));
+                match req.url() {
+                    "/hls/index.m3u8" => {
+                        let _ = req.respond(Response::from_string("#EXTM3U\n#EXTINF:4,\nseg0.ts\n"));
+                    }
+                    "/hls/seg0.ts" => {
+                        let _ = req.respond(Response::from_data(seg_bytes.clone()));
+                    }
+                    _ => {
+                        let _ = req.respond(Response::from_string("not found").with_status_code(StatusCode(404)));
+                    }
+                }
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let url = format!("http://127.0.0.1:{port}/hls/index.m3u8");
+        let (session, playlist, _) =
+            ProxySession::start(agent.clone(), &url, None, Some("https://embed.example/watch"), None).expect("start");
+        let body = agent
+            .get(&playlist)
+            .timeout(Duration::from_secs(5))
             .call()
             .expect("get playlist")
             .into_string()
             .expect("str");
-        eprintln!("body_len={} head={}", body.len(), body.chars().take(80).collect::<String>());
         assert!(body.contains("#EXTM3U"), "{body}");
-        assert!(body.contains("127.0.0.1"), "segments should be rewritten: {}", &body[..body.len().min(200)]);
-        // fetch first media line
+        assert!(body.contains("127.0.0.1"), "segments should be rewritten: {body}");
+
         let media = body.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("media line");
-        let seg = ureq::get(media)
-            .timeout(std::time::Duration::from_secs(30))
-            .call()
-            .expect("seg");
+        let seg = agent.get(media).timeout(Duration::from_secs(5)).call().expect("seg");
+        assert_eq!(seg.header("content-type"), Some("video/mp2t"));
         let mut buf = Vec::new();
-        seg.into_reader().take(64).read_to_end(&mut buf).ok();
-        eprintln!("seg_status_bytes={}", buf.len());
-        assert!(!buf.is_empty());
-        stop_proxy();
+        seg.into_reader().read_to_end(&mut buf).unwrap();
+        assert!(is_mpeg_ts(&buf));
+
+        let seen = saw_headers.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen
+            .iter()
+            .all(|(r, o)| r.as_deref() == Some("https://embed.example/watch") && o.as_deref() == Some("https://embed.example")));
+
+        drop(session);
+        server.unblock();
+        let _ = handle.join();
     }
 
-    /// ani-cli 5.2 split streams: resolve live, then walk master → audio/video → one segment each, plus subs.
-    /// Set `TOKI_TEST_QUERY` and `TOKI_TEST_EPISODE` to check a specific episode.
+    /// Split audio + video streams with subtitles: walk master → audio/video → one segment each, plus subs.
     #[test]
-    #[ignore]
     fn split_audio_live() {
-        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
-        let query = std::env::var("TOKI_TEST_QUERY").unwrap_or_else(|_| "Frieren".into());
-        let episode = std::env::var("TOKI_TEST_EPISODE").map_or(1, |value| value.parse::<u32>().expect("episode number"));
-        let r: crate::player::ResolveArgs = serde_json::from_value(serde_json::json!({
-            "query": query, "episode": episode, "quality": "best", "selectNth": 1
-        }))
-        .unwrap();
-        let res = crate::player::player_resolve(r).expect("resolve");
-        eprintln!("audio={:?} sub={:?} ref={:?}", res.audio_url.is_some(), res.subtitle_url.is_some(), res.referrer);
-        let (playlist, sub, _) =
-            start_proxy(&res.url, res.audio_url.as_deref(), res.referrer.as_deref(), res.subtitle_url.as_deref()).expect("start");
-        let master = ureq::get(&playlist).call().expect("master").into_string().unwrap();
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let srv = Arc::clone(&server);
+        let video_ts = fake_ts_segment(0x22);
+        let audio_ts = fake_ts_segment(0x33);
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,500\r\nHello Frieren\r\n";
+        let handle = thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                match req.url() {
+                    "/vid/index.m3u8" => {
+                        let _ = req.respond(Response::from_string("#EXTM3U\n#EXTINF:4,\nv0.ts\n"));
+                    }
+                    "/vid/v0.ts" => {
+                        let _ = req.respond(Response::from_data(video_ts.clone()));
+                    }
+                    "/aud/index.m3u8" => {
+                        let _ = req.respond(Response::from_string("#EXTM3U\n#EXTINF:4,\na0.ts\n"));
+                    }
+                    "/aud/a0.ts" => {
+                        let _ = req.respond(Response::from_data(audio_ts.clone()));
+                    }
+                    "/subs/en.srt" => {
+                        let _ = req.respond(Response::from_string(srt));
+                    }
+                    _ => {
+                        let _ = req.respond(Response::from_string("not found").with_status_code(StatusCode(404)));
+                    }
+                }
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let video_url = format!("http://127.0.0.1:{port}/vid/index.m3u8");
+        let audio_url = format!("http://127.0.0.1:{port}/aud/index.m3u8");
+        let sub_url = format!("http://127.0.0.1:{port}/subs/en.srt");
+        let (session, playlist, sub) = ProxySession::start(
+            agent.clone(),
+            &video_url,
+            Some(&audio_url),
+            Some("https://embed.example/"),
+            Some(&sub_url),
+        )
+        .expect("start");
+
+        let master = agent.get(&playlist).call().expect("master").into_string().unwrap();
         let first_segment = |pl: &str| -> Vec<u8> {
-            let body = ureq::get(pl).call().expect("playlist").into_string().unwrap();
+            let body = agent.get(pl).call().expect("playlist").into_string().unwrap();
             let seg = body.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("segment").to_string();
-            let resp = ureq::get(&seg).call().expect("segment fetch");
-            eprintln!("segment ct={:?}", resp.header("content-type"));
+            let resp = agent.get(&seg).call().expect("segment fetch");
             let mut buf = Vec::new();
             resp.into_reader().take(1 << 20).read_to_end(&mut buf).unwrap();
             buf
         };
-        if res.audio_url.is_some() {
-            let audio = master.split("URI=\"").nth(1).and_then(|r| r.split('"').next()).expect("audio uri");
-            let video = master.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("video uri");
-            assert!(is_mpeg_ts(&first_segment(audio)));
-            assert!(is_mpeg_ts(&first_segment(video)));
-        }
+        let audio = master.split("URI=\"").nth(1).and_then(|r| r.split('"').next()).expect("audio uri");
+        let video = master.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("video uri");
+        assert!(is_mpeg_ts(&first_segment(audio)));
+        assert!(is_mpeg_ts(&first_segment(video)));
+
         let sub = sub.expect("subtitle URL");
-        let resp = ureq::get(&sub).call().expect("sub");
+        let resp = agent.get(&sub).call().expect("sub");
         assert!(resp.header("content-type").unwrap_or("").contains("vtt"));
         let body = resp.into_string().unwrap();
         assert!(body.trim_start_matches('\u{feff}').starts_with("WEBVTT") && body.contains(" --> "));
-        stop_proxy();
+
+        drop(session);
+        server.unblock();
+        let _ = handle.join();
     }
 }

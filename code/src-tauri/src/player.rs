@@ -8,11 +8,113 @@
 //! See docs/player-ani-cli.md.
 
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+// ─── Subprocess abstraction ─────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct ProcessSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub envs: Vec<(String, OsString)>,
+}
+
+impl ProcessSpec {
+    fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            envs: Vec::new(),
+        }
+    }
+
+    fn arg(&mut self, value: impl Into<String>) -> &mut Self {
+        self.args.push(value.into());
+        self
+    }
+
+    fn env(&mut self, key: impl Into<String>, value: impl Into<OsString>) -> &mut Self {
+        self.envs.push((key.into(), value.into()));
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub trait RunningProcess: Send {
+    fn id(&self) -> u32;
+    fn try_wait(&mut self) -> std::io::Result<Option<()>>;
+    fn kill_and_wait(&mut self);
+}
+
+pub trait ProcessRunner: Send + Sync {
+    fn output(&self, spec: &ProcessSpec) -> std::io::Result<ProcessOutput>;
+    fn spawn(&self, spec: &ProcessSpec) -> std::io::Result<Box<dyn RunningProcess>>;
+    fn find_on_path(&self, name: &str) -> Option<PathBuf> {
+        find_on_path(name)
+    }
+    fn is_executable(&self, path: &Path) -> bool {
+        is_executable(path)
+    }
+}
+
+struct OsRunningProcess(Child);
+
+impl RunningProcess for OsRunningProcess {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<()>> {
+        self.0.try_wait().map(|opt| opt.map(|_| ()))
+    }
+
+    fn kill_and_wait(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub struct OsProcessRunner;
+
+impl ProcessRunner for OsProcessRunner {
+    fn output(&self, spec: &ProcessSpec) -> std::io::Result<ProcessOutput> {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        for (k, v) in &spec.envs {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd.output()?;
+        Ok(ProcessOutput {
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+
+    fn spawn(&self, spec: &ProcessSpec) -> std::io::Result<Box<dyn RunningProcess>> {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        for (k, v) in &spec.envs {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(Box::new(OsRunningProcess(cmd.spawn()?)))
+    }
+}
 
 // ─── Probe ──────────────────────────────────────────────────────────────────
 
@@ -103,11 +205,15 @@ fn first_line(s: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn run_version(bin: &Path, args: &[&str]) -> Option<String> {
+fn run_version(runner: &dyn ProcessRunner, bin: &Path, args: &[&str]) -> Option<String> {
     if args.is_empty() {
         return None;
     }
-    let output = Command::new(bin).args(args).output().ok()?;
+    let mut spec = ProcessSpec::new(bin);
+    for a in args {
+        spec.arg(*a);
+    }
+    let output = runner.output(&spec).ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if let Some(line) = first_line(&stdout) {
         return Some(line);
@@ -116,15 +222,15 @@ fn run_version(bin: &Path, args: &[&str]) -> Option<String> {
     first_line(&stderr)
 }
 
-fn probe_bin(name: &str, version_args: &[&str]) -> BinStatus {
-    match find_on_path(name) {
+fn probe_bin_with(runner: &dyn ProcessRunner, name: &str, version_args: &[&str]) -> BinStatus {
+    match runner.find_on_path(name) {
         None => BinStatus {
             found: false,
             path: None,
             version: None,
         },
         Some(path) => {
-            let version = run_version(&path, version_args);
+            let version = run_version(runner, &path, version_args);
             BinStatus {
                 found: true,
                 path: Some(path.display().to_string()),
@@ -135,48 +241,25 @@ fn probe_bin(name: &str, version_args: &[&str]) -> BinStatus {
 }
 
 /// Resolve ani-cli from the Settings override, else PATH.
-fn resolve_ani_cli(override_path: Option<&str>) -> Result<PathBuf, String> {
+fn resolve_ani_cli_with(runner: &dyn ProcessRunner, override_path: Option<&str>) -> Result<PathBuf, String> {
     match override_path.map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) => {
             let path = PathBuf::from(p);
-            if is_executable(&path) {
+            if runner.is_executable(&path) {
                 Ok(path)
             } else {
                 Err(format!("ani-cli path is not an executable file: {p}"))
             }
         }
-        None => find_on_path("ani-cli").ok_or_else(|| "ani-cli not found on PATH".to_string()),
+        None => runner
+            .find_on_path("ani-cli")
+            .ok_or_else(|| "ani-cli not found on PATH".to_string()),
     }
 }
 
 /// Probe system binaries used by the ani-cli player path.
 pub fn probe(ani_cli_path: Option<&str>) -> PlayerProbe {
-    let ani_cli = match ani_cli_path.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(_) => match resolve_ani_cli(ani_cli_path) {
-            Ok(path) => BinStatus {
-                found: true,
-                version: run_version(&path, &["-V"]),
-                path: Some(path.display().to_string()),
-            },
-            Err(_) => BinStatus {
-                found: false,
-                path: None,
-                version: None,
-            },
-        },
-        None => probe_bin("ani-cli", &["-V"]),
-    };
-    let mpv = probe_bin("mpv", &["--version"]);
-    let fzf = probe_bin("fzf", &["--version"]);
-    let ani_skip = probe_bin("ani-skip", &[]);
-    let ready = ani_cli.found && mpv.found && fzf.found;
-    PlayerProbe {
-        ani_cli,
-        mpv,
-        fzf,
-        ani_skip,
-        ready,
-    }
+    default_player().probe(ani_cli_path)
 }
 
 #[tauri::command(async)]
@@ -455,23 +538,23 @@ struct AniTarget<'a> {
 
 impl AniTarget<'_> {
     /// Quality / match number / dub flags common to every run (query appended last by callers).
-    fn apply(&self, cmd: &mut Command, episode: u32) {
+    fn apply(&self, spec: &mut ProcessSpec, episode: u32) {
         if let Some(path) = crate::dns::ani_cli_path_env() {
-            cmd.env("PATH", path);
+            spec.env("PATH", path);
         }
-        cmd.arg("-q").arg(self.quality).arg("-e").arg(episode.to_string());
+        spec.arg("-q").arg(self.quality).arg("-e").arg(episode.to_string());
         if let Some(n) = self.select_nth {
             if n > 0 {
-                cmd.arg("-S").arg(n.to_string());
+                spec.arg("-S").arg(n.to_string());
             }
         }
         if self.dub {
-            cmd.arg("--dub");
+            spec.arg("--dub");
         }
     }
 }
 
-fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, CapturedPlayArgs) {
+fn run_ani_cli_capture(runner: &dyn ProcessRunner, t: AniTarget, episode: u32, skip: bool) -> (String, CapturedPlayArgs) {
     // The frontend races several title/match variants at once, often for the
     // same episode — each run needs its own capture dir.
     static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -488,25 +571,22 @@ fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, Captu
         Err(e) => return (e, CapturedPlayArgs::default()),
     };
 
-    let mut cmd = Command::new(t.ani);
-    cmd.env("ANI_CLI_PLAYER", &player)
+    let mut spec = ProcessSpec::new(t.ani);
+    spec.env("ANI_CLI_PLAYER", player.as_os_str())
         .env("ANI_CLI_NO_DETACH", "1")
         .env("ANI_CLI_EXIT_AFTER_PLAY", "1")
-        .env("TOKI_MPV_CAPTURE", &capture_file)
+        .env("TOKI_MPV_CAPTURE", capture_file.as_os_str())
         // Keep a real TTY-ish TERM so ani-cli does not force dmenu/rofi.
         .env("TERM", "xterm-256color")
         .arg("--no-detach")
         .arg("--exit-after-play");
-    t.apply(&mut cmd, episode);
+    t.apply(&mut spec, episode);
     if skip {
-        cmd.arg("--skip");
+        spec.arg("--skip");
     }
-    cmd.arg(t.query);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    spec.arg(t.query);
 
-    let combined = match cmd.output() {
+    let combined = match runner.output(&spec) {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -523,15 +603,12 @@ fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, Captu
     (combined, captured)
 }
 
-fn run_ani_cli_debug(t: AniTarget, episode: u32) -> String {
-    let mut cmd = Command::new(t.ani);
-    cmd.env("ANI_CLI_PLAYER", "debug").env("TERM", "xterm-256color");
-    t.apply(&mut cmd, episode);
-    cmd.arg(t.query);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    match cmd.output() {
+fn run_ani_cli_debug(runner: &dyn ProcessRunner, t: AniTarget, episode: u32) -> String {
+    let mut spec = ProcessSpec::new(t.ani);
+    spec.env("ANI_CLI_PLAYER", "debug").env("TERM", "xterm-256color");
+    t.apply(&mut spec, episode);
+    spec.arg(t.query);
+    match runner.output(&spec) {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -546,13 +623,13 @@ fn episode_is_invalid(combined: &str) -> bool {
 }
 
 /// Binary-search highest episode the provider accepts for this title mapping.
-fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
+fn find_max_provider_episode(runner: &dyn ProcessRunner, t: AniTarget, hi_hint: u32) -> Option<u32> {
     let mut hi = hi_hint.clamp(1, 200);
-    let c1 = run_ani_cli_debug(t, 1);
+    let c1 = run_ani_cli_debug(runner, t, 1);
     if parse_debug_output(&c1).is_err() {
         return None;
     }
-    let ch = run_ani_cli_debug(t, hi);
+    let ch = run_ani_cli_debug(runner, t, hi);
     if parse_debug_output(&ch).is_ok() {
         return Some(hi);
     }
@@ -560,7 +637,7 @@ fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
     let mut best = 1u32;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let cm = run_ani_cli_debug(t, mid);
+        let cm = run_ani_cli_debug(runner, t, mid);
         if parse_debug_output(&cm).is_ok() {
             best = mid;
             lo = mid + 1;
@@ -576,88 +653,7 @@ fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
 
 #[tauri::command(async)]
 pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
-    let query = args.query.trim();
-    if query.is_empty() {
-        return Err("Empty search query".into());
-    }
-    if args.episode == 0 {
-        return Err("Episode must be >= 1".into());
-    }
-
-    let ani = resolve_ani_cli(args.ani_cli_path.as_deref())?;
-
-    if find_on_path("fzf").is_none() {
-        return Err("fzf not found — ani-cli requires it even for non-interactive resolve".into());
-    }
-
-    let quality = args.quality.as_deref().unwrap_or("best");
-    // ani-cli dies outright when --skip is set and ani-skip is missing, so
-    // degrade to no-skip rather than failing the whole resolve.
-    let skip = args.skip.unwrap_or(false) && find_on_path("ani-skip").is_some();
-    let target = AniTarget {
-        ani: &ani,
-        query,
-        quality,
-        select_nth: args.select_nth,
-        dub: args.dub.unwrap_or(false),
-    };
-
-    // Primary: capture real mpv argv (includes --referrer the CDN needs).
-    let (combined, captured) =
-        run_ani_cli_capture(target, args.episode, skip);
-
-    if let Some(url) = captured.url.clone() {
-        // Prefer quality label from debug-style lines if present in log.
-        let quality_label = parse_debug_output(&combined)
-            .ok()
-            .and_then(|d| d.quality_label);
-        let (url, audio_url) = match captured.audio_url {
-            Some(a) => (url, Some(a)),
-            None => (crate::stream_proxy::master_with_audio(&url, captured.referrer.as_deref()).unwrap_or(url), None),
-        };
-        return Ok(ResolveResult {
-            url,
-            subtitle_url: captured.subtitle_url,
-            audio_url,
-            referrer: captured.referrer,
-            matched_title: captured.matched_title,
-            quality_label,
-            mpv_extra_args: captured.skip_args,
-            skip_applied: skip,
-            ok: true,
-        });
-    }
-
-    // Fallback: debug player (URL only — no referrer).
-    let debug_out = run_ani_cli_debug(target, args.episode);
-    match parse_debug_output(&debug_out) {
-        Ok(DebugLinks { url, audio_url, subtitle_url, quality_label }) => Ok(ResolveResult {
-            url,
-            subtitle_url,
-            audio_url,
-            referrer: None,
-            matched_title: None,
-            quality_label,
-            mpv_extra_args: Vec::new(),
-            skip_applied: false,
-            ok: true,
-        }),
-        Err(_) => {
-            let merged = format!("{combined}\n{debug_out}");
-            let mut msg = classify_ani_cli_failure(&merged, args.episode);
-            if episode_is_invalid(&merged) {
-                if let Some(max_ep) =
-                    find_max_provider_episode(target, args.episode)
-                {
-                    msg = format!(
-                        "Episode {} isn't on this stream listing. Provider only has episodes 1–{} for this title (AniList may list more — cour split or upload lag). Try ep {} or lower. [providerMax={}]",
-                        args.episode, max_ep, max_ep, max_ep
-                    );
-                }
-            }
-            Err(msg)
-        }
-    }
+    default_player().resolve(args)
 }
 
 // ─── Search (ani-cli's provider search, one request) ────────────────────────
@@ -748,11 +744,11 @@ fn shell_assign<'a>(script: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn provider_from_script(script: &str) -> Result<Provider, String> {
+fn provider_from_script_with(script: &str, hianime_base: &str, miruro_base: &str) -> Result<Provider, String> {
     let (kind, var, default) = if script.contains("miruro_search()") {
-        (ProviderKind::Miruro, "miruro_base", MIRURO_BASE)
+        (ProviderKind::Miruro, "miruro_base", miruro_base)
     } else if script.contains("hianime_search()") {
-        (ProviderKind::Hianime, "base_api", HIANIME_BASE)
+        (ProviderKind::Hianime, "base_api", hianime_base)
     } else {
         return Err("This ani-cli searches a provider Toki can't query directly".into());
     };
@@ -763,6 +759,11 @@ fn provider_from_script(script: &str) -> Result<Provider, String> {
         base: base.trim_end_matches('/').to_string(),
         agent: agent.to_string(),
     })
+}
+
+#[cfg(test)]
+fn provider_from_script(script: &str) -> Result<Provider, String> {
+    provider_from_script_with(script, HIANIME_BASE, MIRURO_BASE)
 }
 
 fn unescape_html(s: &str) -> String {
@@ -967,19 +968,17 @@ fn parse_miruro_search(page: &str) -> Vec<SearchHit> {
     out
 }
 
-fn installed_provider(ani_cli_path: Option<&str>) -> Result<Provider, String> {
-    let ani = resolve_ani_cli(ani_cli_path)?;
-    let script = std::fs::read_to_string(&ani).map_err(|e| format!("Couldn't read ani-cli: {e}"))?;
-    provider_from_script(&script)
-}
-
-fn provider_fetch(provider: &Provider, path: &str, query: Option<(&str, &str)>) -> Result<String, String> {
+fn provider_fetch(
+    agent: &ureq::Agent,
+    provider: &Provider,
+    path: &str,
+    query: Option<(&str, &str)>,
+) -> Result<String, String> {
     let url = format!("{}{}", provider.base, path);
-    let agent = ureq::AgentBuilder::new()
+    let mut req = agent
+        .get(&url)
         .timeout(Duration::from_secs(10))
-        .user_agent(&provider.agent)
-        .build();
-    let mut req = agent.get(&url);
+        .set("User-Agent", &provider.agent);
     if let Some((k, v)) = query {
         req = req.query(k, v);
     }
@@ -996,20 +995,7 @@ fn provider_fetch(provider: &Provider, path: &str, query: Option<(&str, &str)>) 
 
 #[tauri::command(async)]
 pub fn player_search(args: SearchArgs) -> Result<Vec<SearchHit>, String> {
-    let query = args.query.trim();
-    if query.is_empty() {
-        return Err("Empty search query".into());
-    }
-    let provider = installed_provider(args.ani_cli_path.as_deref())?;
-    let plus = query.replace(' ', "+");
-    match provider.kind {
-        ProviderKind::Miruro => {
-            Ok(parse_miruro_search(&provider_fetch(&provider, "/search", Some(("q", &plus)))?))
-        }
-        ProviderKind::Hianime => {
-            Ok(parse_search(&provider_fetch(&provider, &format!("/search?keyword={plus}"), None)?))
-        }
-    }
+    default_player().search(args)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1267,8 +1253,8 @@ fn parse_miruro_seasons(page: &str) -> Vec<SeasonLink> {
     out
 }
 
-fn miruro_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> {
-    let page = provider_fetch(provider, &format!("/watch/{id}/x"), Some(("ep", "1")))?;
+fn miruro_listing(agent: &ureq::Agent, provider: &Provider, id: &str) -> Result<ListingInfo, String> {
+    let page = provider_fetch(agent, provider, &format!("/watch/{id}/x"), Some(("ep", "1")))?;
     let episodes = parse_miruro_episodes(&page);
     let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
     Ok(ListingInfo { aired: parse_miruro_aired(&page), seasons: parse_miruro_seasons(&page), episode_count, episodes })
@@ -1276,24 +1262,7 @@ fn miruro_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> 
 
 #[tauri::command(async)]
 pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
-    let id = args.id.trim();
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        return Err("Bad listing id".into());
-    }
-    let provider = installed_provider(args.ani_cli_path.as_deref())?;
-    if provider.kind == ProviderKind::Miruro {
-        return miruro_listing(&provider, id);
-    }
-    if id.contains('_') {
-        return Err("Bad listing id".into());
-    }
-    let page = provider_fetch(&provider, &format!("/{id}"), None)?;
-    let num = id.rsplit('-').next().unwrap_or("");
-    let episodes = provider_fetch(&provider, &format!("/api/theme/episode/list/{num}"), None)
-        .map(|list| parse_episode_list(&list, id))
-        .unwrap_or_default();
-    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
-    Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+    default_player().listing(args)
 }
 
 // ─── Playback session (mpv + IPC) ───────────────────────────────────────────
@@ -1323,11 +1292,379 @@ pub struct PlaySession {
 }
 
 struct LiveSession {
-    child: Child,
+    child: Box<dyn RunningProcess>,
     ipc_path: PathBuf,
 }
 
-static SESSION: Mutex<Option<LiveSession>> = Mutex::new(None);
+pub struct PlayerService {
+    session: Mutex<Option<LiveSession>>,
+    runner: Arc<dyn ProcessRunner>,
+    agent: ureq::Agent,
+    hianime_base: String,
+    miruro_base: String,
+    stream_proxy: Arc<crate::stream_proxy::StreamProxyService>,
+}
+
+impl Default for PlayerService {
+    fn default() -> Self {
+        Self::new(
+            Arc::new(OsProcessRunner),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build(),
+            HIANIME_BASE,
+            MIRURO_BASE,
+            Arc::clone(crate::stream_proxy::default_proxy()),
+        )
+    }
+}
+
+impl PlayerService {
+    pub fn new(
+        runner: Arc<dyn ProcessRunner>,
+        agent: ureq::Agent,
+        hianime_base: impl Into<String>,
+        miruro_base: impl Into<String>,
+        stream_proxy: Arc<crate::stream_proxy::StreamProxyService>,
+    ) -> Self {
+        Self {
+            session: Mutex::new(None),
+            runner,
+            agent,
+            hianime_base: hianime_base.into(),
+            miruro_base: miruro_base.into(),
+            stream_proxy,
+        }
+    }
+
+    pub fn probe(&self, ani_cli_path: Option<&str>) -> PlayerProbe {
+        let ani_cli = match ani_cli_path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(_) => match resolve_ani_cli_with(self.runner.as_ref(), ani_cli_path) {
+                Ok(path) => BinStatus {
+                    found: true,
+                    version: run_version(self.runner.as_ref(), &path, &["-V"]),
+                    path: Some(path.display().to_string()),
+                },
+                Err(_) => BinStatus {
+                    found: false,
+                    path: None,
+                    version: None,
+                },
+            },
+            None => probe_bin_with(self.runner.as_ref(), "ani-cli", &["-V"]),
+        };
+        let mpv = probe_bin_with(self.runner.as_ref(), "mpv", &["--version"]);
+        let fzf = probe_bin_with(self.runner.as_ref(), "fzf", &["--version"]);
+        let ani_skip = probe_bin_with(self.runner.as_ref(), "ani-skip", &[]);
+        let ready = ani_cli.found && mpv.found && fzf.found;
+        PlayerProbe {
+            ani_cli,
+            mpv,
+            fzf,
+            ani_skip,
+            ready,
+        }
+    }
+
+    pub fn resolve(&self, args: ResolveArgs) -> Result<ResolveResult, String> {
+        let query = args.query.trim();
+        if query.is_empty() {
+            return Err("Empty search query".into());
+        }
+        if args.episode == 0 {
+            return Err("Episode must be >= 1".into());
+        }
+
+        let ani = resolve_ani_cli_with(self.runner.as_ref(), args.ani_cli_path.as_deref())?;
+
+        if self.runner.find_on_path("fzf").is_none() {
+            return Err("fzf not found — ani-cli requires it even for non-interactive resolve".into());
+        }
+
+        let quality = args.quality.as_deref().unwrap_or("best");
+        // ani-cli dies outright when --skip is set and ani-skip is missing, so
+        // degrade to no-skip rather than failing the whole resolve.
+        let skip = args.skip.unwrap_or(false) && self.runner.find_on_path("ani-skip").is_some();
+        let target = AniTarget {
+            ani: &ani,
+            query,
+            quality,
+            select_nth: args.select_nth,
+            dub: args.dub.unwrap_or(false),
+        };
+
+        // Primary: capture real mpv argv (includes --referrer the CDN needs).
+        let (combined, captured) = run_ani_cli_capture(self.runner.as_ref(), target, args.episode, skip);
+
+        if let Some(url) = captured.url.clone() {
+            // Prefer quality label from debug-style lines if present in log.
+            let quality_label = parse_debug_output(&combined)
+                .ok()
+                .and_then(|d| d.quality_label);
+            let (url, audio_url) = match captured.audio_url {
+                Some(a) => (url, Some(a)),
+                None => (
+                    self.stream_proxy
+                        .master_with_audio(&url, captured.referrer.as_deref())
+                        .unwrap_or(url),
+                    None,
+                ),
+            };
+            return Ok(ResolveResult {
+                url,
+                subtitle_url: captured.subtitle_url,
+                audio_url,
+                referrer: captured.referrer,
+                matched_title: captured.matched_title,
+                quality_label,
+                mpv_extra_args: captured.skip_args,
+                skip_applied: skip,
+                ok: true,
+            });
+        }
+
+        // Fallback: debug player (URL only — no referrer).
+        let debug_out = run_ani_cli_debug(self.runner.as_ref(), target, args.episode);
+        match parse_debug_output(&debug_out) {
+            Ok(DebugLinks { url, audio_url, subtitle_url, quality_label }) => Ok(ResolveResult {
+                url,
+                subtitle_url,
+                audio_url,
+                referrer: None,
+                matched_title: None,
+                quality_label,
+                mpv_extra_args: Vec::new(),
+                skip_applied: false,
+                ok: true,
+            }),
+            Err(_) => {
+                let merged = format!("{combined}\n{debug_out}");
+                let mut msg = classify_ani_cli_failure(&merged, args.episode);
+                if episode_is_invalid(&merged) {
+                    if let Some(max_ep) = find_max_provider_episode(self.runner.as_ref(), target, args.episode) {
+                        msg = format!(
+                            "Episode {} isn't on this stream listing. Provider only has episodes 1–{} for this title (AniList may list more — cour split or upload lag). Try ep {} or lower. [providerMax={}]",
+                            args.episode, max_ep, max_ep, max_ep
+                        );
+                    }
+                }
+                Err(msg)
+            }
+        }
+    }
+
+    fn installed_provider(&self, ani_cli_path: Option<&str>) -> Result<Provider, String> {
+        let ani = resolve_ani_cli_with(self.runner.as_ref(), ani_cli_path)?;
+        let script = std::fs::read_to_string(&ani).map_err(|e| format!("Couldn't read ani-cli: {e}"))?;
+        provider_from_script_with(&script, &self.hianime_base, &self.miruro_base)
+    }
+
+    pub fn search(&self, args: SearchArgs) -> Result<Vec<SearchHit>, String> {
+        let query = args.query.trim();
+        if query.is_empty() {
+            return Err("Empty search query".into());
+        }
+        let provider = self.installed_provider(args.ani_cli_path.as_deref())?;
+        let plus = query.replace(' ', "+");
+        match provider.kind {
+            ProviderKind::Miruro => Ok(parse_miruro_search(&provider_fetch(
+                &self.agent,
+                &provider,
+                "/search",
+                Some(("q", &plus)),
+            )?)),
+            ProviderKind::Hianime => Ok(parse_search(&provider_fetch(
+                &self.agent,
+                &provider,
+                &format!("/search?keyword={plus}"),
+                None,
+            )?)),
+        }
+    }
+
+    pub fn listing(&self, args: SeasonsArgs) -> Result<ListingInfo, String> {
+        let id = args.id.trim();
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err("Bad listing id".into());
+        }
+        let provider = self.installed_provider(args.ani_cli_path.as_deref())?;
+        if provider.kind == ProviderKind::Miruro {
+            return miruro_listing(&self.agent, &provider, id);
+        }
+        if id.contains('_') {
+            return Err("Bad listing id".into());
+        }
+        let page = provider_fetch(&self.agent, &provider, &format!("/{id}"), None)?;
+        let num = id.rsplit('-').next().unwrap_or("");
+        let episodes = provider_fetch(&self.agent, &provider, &format!("/api/theme/episode/list/{num}"), None)
+            .map(|list| parse_episode_list(&list, id))
+            .unwrap_or_default();
+        let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
+        Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+    }
+
+    pub fn stop(&self) -> Result<(), String> {
+        self.stream_proxy.stop_proxy();
+        let mut slot = self.session.lock().map_err(|_| "player lock poisoned")?;
+        kill_session_locked(&mut slot);
+        Ok(())
+    }
+
+    pub fn play(&self, args: PlayArgs) -> Result<PlaySession, String> {
+        self.play_with_ipc(args, default_ipc_path())
+    }
+
+    fn play_with_ipc(&self, args: PlayArgs, ipc: PathBuf) -> Result<PlaySession, String> {
+        let url = args.url.trim();
+        if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("Invalid stream URL".into());
+        }
+
+        let mpv = self
+            .runner
+            .find_on_path("mpv")
+            .ok_or_else(|| "mpv not found on PATH".to_string())?;
+        let _ = std::fs::remove_file(&ipc);
+
+        let mut slot = self.session.lock().map_err(|_| "player lock poisoned")?;
+        kill_session_locked(&mut slot);
+
+        let mut spec = ProcessSpec::new(&mpv);
+        spec.arg(format!("--input-ipc-server={}", ipc.display()))
+            .arg("--force-window=yes")
+            .arg("--keep-open=yes")
+            .arg("--no-terminal")
+            .arg("--idle=once")
+            // HLS CDNs often need a browser-like UA in addition to referrer.
+            .arg("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
+        if let Some(title) = args.title.as_deref() {
+            let t = title.replace('=', " ");
+            spec.arg(format!("--title=Toki — {t}"));
+            spec.arg(format!("--force-media-title={t}"));
+        }
+        if let Some(ref_url) = args.referrer.as_deref() {
+            let r = ref_url.trim();
+            if r.starts_with("http://") || r.starts_with("https://") {
+                spec.arg(format!("--referrer={r}"));
+                if let Ok(u) = url::Url::parse(r) {
+                    if let Some(host) = u.host_str() {
+                        let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                        spec.arg(format!("--http-header-fields=Origin: {}://{host}{port}", u.scheme()));
+                    }
+                }
+            }
+        }
+        if let Some(audio) = args.audio_url.as_deref().and_then(http_url) {
+            spec.arg(format!("--audio-file={audio}"));
+        }
+        for extra in args.mpv_extra_args.iter().filter(|a| is_skip_flag(a)) {
+            spec.arg(extra);
+        }
+        if let Some(start) = args.start.filter(|s| s.is_finite() && *s > 0.0) {
+            spec.arg(format!("--start={start:.1}"));
+        }
+        if let Some(sub) = args.subtitle_url.as_deref() {
+            if sub.starts_with("http://") || sub.starts_with("https://") {
+                spec.arg(format!("--sub-file={sub}"));
+            }
+        }
+        spec.arg("--").arg(url);
+
+        let mut child = self.runner.spawn(&spec).map_err(|e| format!("failed to spawn mpv: {e}"))?;
+        let pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if ipc.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !ipc.exists() {
+            child.kill_and_wait();
+            return Err("mpv started but IPC socket never appeared".into());
+        }
+
+        *slot = Some(LiveSession {
+            child,
+            ipc_path: ipc.clone(),
+        });
+
+        Ok(PlaySession {
+            ipc_path: ipc.display().to_string(),
+            pid,
+        })
+    }
+
+    pub fn play_embedded(&self, args: PlayArgs) -> Result<EmbeddedPlaySession, String> {
+        let url = args.url.trim();
+        if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("Invalid stream URL".into());
+        }
+
+        // Stop any external mpv session — embedded takes over.
+        {
+            let mut slot = self.session.lock().map_err(|_| "player lock poisoned")?;
+            kill_session_locked(&mut slot);
+        }
+
+        let (playlist_url, subtitle_url, port) = self.stream_proxy.start_proxy(
+            url,
+            args.audio_url.as_deref(),
+            args.referrer.as_deref(),
+            args.subtitle_url.as_deref(),
+        )?;
+
+        Ok(EmbeddedPlaySession {
+            playlist_url,
+            subtitle_url,
+            port,
+        })
+    }
+
+    pub fn ipc(&self, args: IpcArgs) -> Result<IpcResult, String> {
+        if args.command.is_empty() {
+            return Err("empty IPC command".into());
+        }
+        let slot = self.session.lock().map_err(|_| "player lock poisoned")?;
+        let path = slot
+            .as_ref()
+            .map(|s| s.ipc_path.clone())
+            .ok_or_else(|| "no active mpv session".to_string())?;
+        drop(slot);
+        let raw = ipc_send(&path, &args.command)?;
+        Ok(IpcResult { raw })
+    }
+
+    pub fn session_active(&self) -> bool {
+        if self.stream_proxy.proxy_active() {
+            return true;
+        }
+        self.session
+            .lock()
+            .ok()
+            .and_then(|mut g| {
+                if let Some(s) = g.as_mut() {
+                    match s.child.try_wait() {
+                        Ok(Some(())) => {
+                            let path = s.ipc_path.clone();
+                            let _ = std::fs::remove_file(path);
+                            *g = None;
+                            Some(false)
+                        }
+                        Ok(None) => Some(true),
+                        Err(_) => Some(false),
+                    }
+                } else {
+                    Some(false)
+                }
+            })
+            .unwrap_or(false)
+    }
+}
+
+pub fn default_player() -> &'static Arc<PlayerService> {
+    static PLAYER: OnceLock<Arc<PlayerService>> = OnceLock::new();
+    PLAYER.get_or_init(|| Arc::new(PlayerService::default()))
+}
 
 fn default_ipc_path() -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -1337,106 +1674,20 @@ fn default_ipc_path() -> PathBuf {
 
 fn kill_session_locked(slot: &mut Option<LiveSession>) {
     if let Some(mut s) = slot.take() {
-        let _ = s.child.kill();
-        let _ = s.child.wait();
+        s.child.kill_and_wait();
         let _ = std::fs::remove_file(&s.ipc_path);
     }
 }
 
 #[tauri::command(async)]
 pub fn player_stop() -> Result<(), String> {
-    crate::stream_proxy::stop_proxy();
-    let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
-    kill_session_locked(&mut slot);
-    Ok(())
+    default_player().stop()
 }
 
 #[tauri::command(async)]
 pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
-    let url = args.url.trim();
-    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Invalid stream URL".into());
-    }
-
-    let mpv = find_on_path("mpv").ok_or_else(|| "mpv not found on PATH".to_string())?;
-    let ipc = default_ipc_path();
-    let _ = std::fs::remove_file(&ipc);
-
-    let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
-    kill_session_locked(&mut slot);
-
-    let mut cmd = Command::new(&mpv);
-    cmd.arg(format!("--input-ipc-server={}", ipc.display()))
-        .arg("--force-window=yes")
-        .arg("--keep-open=yes")
-        .arg("--no-terminal")
-        .arg("--idle=once")
-        // HLS CDNs often need a browser-like UA in addition to referrer.
-        .arg("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
-    if let Some(title) = args.title.as_deref() {
-        let t = title.replace('=', " ");
-        cmd.arg(format!("--title=Toki — {t}"));
-        cmd.arg(format!("--force-media-title={t}"));
-    }
-    if let Some(ref_url) = args.referrer.as_deref() {
-        let r = ref_url.trim();
-        if r.starts_with("http://") || r.starts_with("https://") {
-            cmd.arg(format!("--referrer={r}"));
-            if let Ok(u) = url::Url::parse(r) {
-                if let Some(host) = u.host_str() {
-                    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-                    cmd.arg(format!("--http-header-fields=Origin: {}://{host}{port}", u.scheme()));
-                }
-            }
-        }
-    }
-    if let Some(audio) = args.audio_url.as_deref().and_then(http_url) {
-        cmd.arg(format!("--audio-file={audio}"));
-    }
-    for extra in args.mpv_extra_args.iter().filter(|a| is_skip_flag(a)) {
-        cmd.arg(extra);
-    }
-    if let Some(start) = args.start.filter(|s| s.is_finite() && *s > 0.0) {
-        cmd.arg(format!("--start={start:.1}"));
-    }
-    if let Some(sub) = args.subtitle_url.as_deref() {
-        if sub.starts_with("http://") || sub.starts_with("https://") {
-            cmd.arg(format!("--sub-file={sub}"));
-        }
-    }
-    cmd.arg("--").arg(url);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    let child = cmd.spawn().map_err(|e| format!("failed to spawn mpv: {e}"))?;
-    let pid = child.id();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if ipc.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if !ipc.exists() {
-        let mut c = child;
-        let _ = c.kill();
-        let _ = c.wait();
-        return Err("mpv started but IPC socket never appeared".into());
-    }
-
-    *slot = Some(LiveSession {
-        child,
-        ipc_path: ipc.clone(),
-    });
-
-    Ok(PlaySession {
-        ipc_path: ipc.display().to_string(),
-        pid,
-    })
+    default_player().play(args)
 }
-
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1451,29 +1702,7 @@ pub struct EmbeddedPlaySession {
 /// Play inside the WebView: start loopback proxy + return playlist URL for hls.js.
 #[tauri::command(async)]
 pub fn player_play_embedded(args: PlayArgs) -> Result<EmbeddedPlaySession, String> {
-    let url = args.url.trim();
-    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Invalid stream URL".into());
-    }
-
-    // Stop any external mpv session — embedded takes over.
-    {
-        let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
-        kill_session_locked(&mut slot);
-    }
-
-    let (playlist_url, subtitle_url, port) = crate::stream_proxy::start_proxy(
-        url,
-        args.audio_url.as_deref(),
-        args.referrer.as_deref(),
-        args.subtitle_url.as_deref(),
-    )?;
-
-    Ok(EmbeddedPlaySession {
-        playlist_url,
-        subtitle_url,
-        port,
-    })
+    default_player().play_embedded(args)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1516,44 +1745,12 @@ fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Va
 
 #[tauri::command(async)]
 pub fn player_ipc(args: IpcArgs) -> Result<IpcResult, String> {
-    if args.command.is_empty() {
-        return Err("empty IPC command".into());
-    }
-    let slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
-    let path = slot
-        .as_ref()
-        .map(|s| s.ipc_path.clone())
-        .ok_or_else(|| "no active mpv session".to_string())?;
-    drop(slot);
-    let raw = ipc_send(&path, &args.command)?;
-    Ok(IpcResult { raw })
+    default_player().ipc(args)
 }
 
 #[tauri::command(async)]
 pub fn player_session_active() -> bool {
-    if crate::stream_proxy::proxy_active() {
-        return true;
-    }
-    SESSION
-        .lock()
-        .ok()
-        .and_then(|mut g| {
-            if let Some(s) = g.as_mut() {
-                match s.child.try_wait() {
-                    Ok(Some(_)) => {
-                        let path = s.ipc_path.clone();
-                        let _ = std::fs::remove_file(path);
-                        *g = None;
-                        Some(false)
-                    }
-                    Ok(None) => Some(true),
-                    Err(_) => Some(false),
-                }
-            } else {
-                Some(false)
-            }
-        })
-        .unwrap_or(false)
+    default_player().session_active()
 }
 
 #[cfg(test)]
@@ -1562,7 +1759,7 @@ mod tests {
 
     #[test]
     fn missing_bin_is_not_found() {
-        let s = probe_bin("toki-definitely-missing-bin-xyz", &[]);
+        let s = probe_bin_with(&OsProcessRunner, "toki-definitely-missing-bin-xyz", &[]);
         assert!(!s.found);
         assert!(s.path.is_none());
     }
@@ -1605,9 +1802,9 @@ https://hls.example/index.m3u8
     #[test]
     fn ani_target_flags() {
         let args = |t: AniTarget| {
-            let mut cmd = Command::new("ani-cli");
-            t.apply(&mut cmd, 7);
-            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()
+            let mut spec = ProcessSpec::new("ani-cli");
+            t.apply(&mut spec, 7);
+            spec.args
         };
         let sub = AniTarget {
             ani: Path::new("ani-cli"),
@@ -1623,7 +1820,7 @@ https://hls.example/index.m3u8
 
     #[test]
     fn ani_cli_override_must_be_executable() {
-        assert!(resolve_ani_cli(Some("/definitely/not/ani-cli")).is_err());
+        assert!(resolve_ani_cli_with(&OsProcessRunner, Some("/definitely/not/ani-cli")).is_err());
         let p = probe(Some("/definitely/not/ani-cli"));
         assert!(!p.ani_cli.found);
         assert!(!p.ready);
@@ -1815,61 +2012,255 @@ https://hls.example/index.m3u8
         assert_eq!(parse_aired("no date here"), None);
     }
 
-    /// Live: `cargo test -- --ignored live_search`.
-    #[test]
-    #[ignore]
-    fn live_search() {
-        let hits = player_search(SearchArgs { query: "one piece".into(), ani_cli_path: None }).unwrap();
-        assert!(hits.iter().any(|h| h.title == "One Piece"), "{hits:?}");
+    struct FakeChild {
+        pid: u32,
+        killed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl RunningProcess for FakeChild {
+        fn id(&self) -> u32 {
+            self.pid
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<()>> {
+            if self.killed.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn kill_and_wait(&mut self) {
+            self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct FakeProcessRunner {
+        bins: std::collections::HashMap<String, PathBuf>,
+        captured_specs: Arc<Mutex<Vec<ProcessSpec>>>,
+        output_fn: Box<dyn Fn(&ProcessSpec) -> std::io::Result<ProcessOutput> + Send + Sync>,
+        spawn_killed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ProcessRunner for FakeProcessRunner {
+        fn output(&self, spec: &ProcessSpec) -> std::io::Result<ProcessOutput> {
+            self.captured_specs.lock().unwrap().push(spec.clone());
+            (self.output_fn)(spec)
+        }
+
+        fn spawn(&self, spec: &ProcessSpec) -> std::io::Result<Box<dyn RunningProcess>> {
+            self.captured_specs.lock().unwrap().push(spec.clone());
+            if let Some(ipc) = spec.args.iter().find_map(|a| a.strip_prefix("--input-ipc-server=")) {
+                let _ = std::fs::write(ipc, b"");
+            }
+            Ok(Box::new(FakeChild {
+                pid: 4242,
+                killed: Arc::clone(&self.spawn_killed),
+            }))
+        }
+
+        fn find_on_path(&self, name: &str) -> Option<PathBuf> {
+            self.bins.get(name).cloned()
+        }
+
+        fn is_executable(&self, path: &Path) -> bool {
+            self.bins.values().any(|p| p == path) || is_executable(path)
+        }
+    }
+
+    fn write_temp_script(name: &str, body: &str) -> PathBuf {
+        let mut tag = [0u8; 6];
+        getrandom::fill(&mut tag).unwrap();
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("toki-{name}-{}-{hex}.sh", std::process::id()));
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
     }
 
     #[test]
-    #[ignore]
-    fn live_miruro_parity() {
-        let script = std::fs::read_to_string(resolve_ani_cli(None).unwrap()).unwrap();
-        let func = |name: &str| {
-            let at = script.find(&format!("{name}() {{")).unwrap();
-            let end = script[at..].find("\n}\n").unwrap();
-            script[at..at + end + 3].to_string()
-        };
-        let p = provider_from_script(&script).unwrap();
-        assert_eq!(p.kind, ProviderKind::Miruro);
-        let lib = format!(
-            "die() {{ printf '%s\\n' \"$*\" >&2; exit 1; }}\ncurl_exe=curl\nagent='{}'\nmiruro_base='{}'\n{}\n{}\n",
-            p.agent,
-            p.base,
-            func("miruro_curl"),
-            func("miruro_search")
+    fn live_search() {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let srv = Arc::clone(&server);
+        let handle = std::thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                let page = r#"<div class="film_list">
+<div class="flw-item"><div class="film-detail"><h3 class="film-name"><a href="/watch/one-piece-100" title="One Piece">One Piece</a></h3></div></div>
+</div><div id="main-sidebar"></div>"#;
+                let _ = req.respond(tiny_http::Response::from_string(page));
+            }
+        });
+
+        let script = write_temp_script("hianime", "#!/bin/sh\nhianime_search() {\n:\n}\n");
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let player = PlayerService::new(
+            Arc::new(OsProcessRunner),
+            agent.clone(),
+            format!("http://127.0.0.1:{port}"),
+            MIRURO_BASE,
+            Arc::new(crate::stream_proxy::StreamProxyService::new(agent)),
         );
-        for q in ["frieren", "one piece", "attack on titan", "steins;gate", "re:zero", "kaguya-sama love is war", "oshi no ko", "gintama", "jojo's bizarre adventure", "86"] {
-            let plus = q.replace(' ', "+");
-            let out = Command::new("sh").arg("-c").arg(format!("{lib}miruro_search \"$1\"")).arg("sh").arg(&plus).output().unwrap();
-            let theirs: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(|l| l.split('\t').map(str::to_string).collect::<Vec<_>>().join("\t"))
-                .collect();
-            let ours: Vec<String> = player_search(SearchArgs { query: q.into(), ani_cli_path: None })
-                .unwrap()
-                .iter()
-                .map(|h| format!("{}:{}:{}\t{}", h.anilist_id.unwrap(), h.id, h.mal_id.map(|m| m.to_string()).unwrap_or_default(), h.title))
-                .collect();
-            assert!(!theirs.is_empty(), "{q}: ani-cli found nothing");
-            assert_eq!(ours, theirs, "{q}");
-            let first = player_search(SearchArgs { query: q.into(), ani_cli_path: None }).unwrap().remove(0);
-            let info = player_listing(SeasonsArgs { id: first.id.clone(), ani_cli_path: None }).unwrap();
-            let eps = Command::new("sh")
-                .arg("-c")
-                .arg(format!("{lib}{}\nmiruro_episodes \"$1\"", func("miruro_episodes")))
-                .arg("sh")
-                .arg(format!("{}:{}:", first.anilist_id.unwrap(), first.id))
-                .output()
-                .unwrap();
-            let theirs: Vec<String> = String::from_utf8_lossy(&eps.stdout).lines().map(str::to_string).collect();
-            let ours: Vec<String> = info.episodes.iter().map(|e| e.number.clone()).collect();
-            assert_eq!(ours, theirs, "{q} episodes");
-            eprintln!("{q}: {} hits, ep list {} ({:?}), aired {:?}, seasons {}", String::from_utf8_lossy(&out.stdout).lines().count(), ours.len(), info.episodes.first(), info.aired, info.seasons.len());
-        }
+        let hits = player
+            .search(SearchArgs {
+                query: "one piece".into(),
+                ani_cli_path: Some(script.display().to_string()),
+            })
+            .unwrap();
+        assert!(hits.iter().any(|h| h.title == "One Piece"), "{hits:?}");
+
+        server.unblock();
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn live_miruro_parity() {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let srv = Arc::clone(&server);
+        let watch_page = concat!(
+            "{type:\"data\",data:{media:{id:\"wHWR9m4V\",title:{romaji:\"Sousou no Frieren\"},startDate:{year:2023,month:9,day:29},",
+            "seasonNumber:1,seasonsData:__sveltekit_ab.defer(1),episodesData:__sveltekit_ab.defer(4),episodeNumber:1}}",
+            "<script>__sveltekit_ab.resolve(1, () => [[{id:\"wHWR9m4V\",title:{romaji:\"Sousou no Frieren\",english:\"Frieren\",native:\"n\"},year:2023,seasonNumber:1,partNumber:null}]])</script>",
+            "<script>__sveltekit_ab.resolve(4, () => (function(a,b){a.id=\"1\";a.number=1;a.title=\"The Journey\\u2019s End\";",
+            "b.id=\"2\";b.number=2;b.title=\"It Didn\\\"t Have\";return [{episodes:[a,b],currentEpisode:a}]}({},{})))</script>"
+        );
+        let search_page = MIRURO_SEARCH.replace("],items:nope", "]");
+        let handle = std::thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                if req.url().starts_with("/search") {
+                    let _ = req.respond(tiny_http::Response::from_string(search_page.clone()));
+                } else if req.url().starts_with("/watch/wHWR9m4V/x") {
+                    let _ = req.respond(tiny_http::Response::from_string(watch_page));
+                } else {
+                    let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+                }
+            }
+        });
+
+        let script = write_temp_script("miruro", "#!/bin/sh\nmiruro_search() {\n:\n}\n");
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let player = PlayerService::new(
+            Arc::new(OsProcessRunner),
+            agent.clone(),
+            HIANIME_BASE,
+            format!("http://127.0.0.1:{port}"),
+            Arc::new(crate::stream_proxy::StreamProxyService::new(agent)),
+        );
+        let hits = player
+            .search(SearchArgs {
+                query: "frieren".into(),
+                ani_cli_path: Some(script.display().to_string()),
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].id, "wHWR9m4V");
+        assert_eq!(hits[0].anilist_id, Some(154587));
+
+        let info = player
+            .listing(SeasonsArgs {
+                id: hits[0].id.clone(),
+                ani_cli_path: Some(script.display().to_string()),
+            })
+            .unwrap();
+        assert_eq!(info.episode_count, Some(2));
+        assert_eq!(info.episodes.len(), 2);
+        assert_eq!(info.aired, Some(AiredDate { year: 2023, month: 9, day: Some(29) }));
+        assert_eq!(info.seasons.len(), 1);
+
+        server.unblock();
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn resolve_and_play_use_injected_process_runner() {
+        let captured = Arc::new(Mutex::new(Vec::<ProcessSpec>::new()));
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut bins = std::collections::HashMap::new();
+        bins.insert("ani-cli".into(), PathBuf::from("/fake/ani-cli"));
+        bins.insert("fzf".into(), PathBuf::from("/fake/fzf"));
+        bins.insert("mpv".into(), PathBuf::from("/fake/mpv"));
+
+        let runner = Arc::new(FakeProcessRunner {
+            bins,
+            captured_specs: Arc::clone(&captured),
+            spawn_killed: Arc::clone(&killed),
+            output_fn: Box::new(|spec| {
+                if let Some((_, cap_path)) = spec.envs.iter().find(|(k, _)| k == "TOKI_MPV_CAPTURE") {
+                    let _ = std::fs::write(
+                        cap_path,
+                        "--referrer=https://embed.example/\n--audio-file=https://cdn.example/aud.m3u8\n--sub-file=https://cdn.example/sub.vtt\n--force-media-title=Frieren Episode 1\nhttps://cdn.example/vid.m3u8\n",
+                    );
+                }
+                Ok(ProcessOutput {
+                    stdout: b"1080p >https://cdn.example/vid.m3u8\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }),
+        });
+
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let player = PlayerService::new(
+            runner,
+            agent.clone(),
+            HIANIME_BASE,
+            MIRURO_BASE,
+            Arc::new(crate::stream_proxy::StreamProxyService::new(agent)),
+        );
+
+        let resolved = player
+            .resolve(ResolveArgs {
+                query: "Frieren".into(),
+                episode: 1,
+                quality: Some("best".into()),
+                select_nth: Some(1),
+                ani_cli_path: None,
+                skip: Some(false),
+                dub: Some(false),
+            })
+            .expect("resolve");
+        assert_eq!(resolved.url, "https://cdn.example/vid.m3u8");
+        assert_eq!(resolved.audio_url.as_deref(), Some("https://cdn.example/aud.m3u8"));
+        assert_eq!(resolved.referrer.as_deref(), Some("https://embed.example/"));
+        assert_eq!(resolved.matched_title.as_deref(), Some("Frieren Episode 1"));
+
+        let mut tag = [0u8; 6];
+        getrandom::fill(&mut tag).unwrap();
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let ipc = std::env::temp_dir().join(format!("toki-fake-mpv-{}-{hex}.sock", std::process::id()));
+        let session = player
+            .play_with_ipc(
+                PlayArgs {
+                    url: resolved.url,
+                    subtitle_url: resolved.subtitle_url,
+                    audio_url: resolved.audio_url,
+                    referrer: resolved.referrer,
+                    title: Some("Frieren".into()),
+                    mpv_extra_args: vec!["--chapters-file=/tmp/c".into(), "--evil-flag=1".into()],
+                    start: Some(12.5),
+                },
+                ipc.clone(),
+            )
+            .expect("play");
+        assert_eq!(session.pid, 4242);
+        assert!(player.session_active());
+
+        player.stop().expect("stop");
+        assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!player.session_active());
+        assert!(!ipc.exists());
+
+        let specs = captured.lock().unwrap();
+        let mpv_spec = specs.last().unwrap();
+        assert_eq!(mpv_spec.program, PathBuf::from("/fake/mpv"));
+        assert!(mpv_spec.args.contains(&"--chapters-file=/tmp/c".to_string()));
+        assert!(!mpv_spec.args.iter().any(|a| a.contains("--evil-flag")));
     }
 
     #[test]

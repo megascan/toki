@@ -30,7 +30,117 @@ const MAX_IMAGE: u64 = 20 * 1024 * 1024;
 /// Only re-stamp a hit's mtime (the LRU clock) when it's older than this.
 const TOUCH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-static DIR: OnceLock<PathBuf> = OnceLock::new();
+static CACHE: OnceLock<ImageCache> = OnceLock::new();
+
+pub struct ImageCache {
+    dir: PathBuf,
+    agent: ureq::Agent,
+    #[cfg(test)]
+    allow_test_hosts: Vec<String>,
+    #[cfg(test)]
+    allow_http: bool,
+}
+
+impl ImageCache {
+    pub fn new(dir: PathBuf, agent: ureq::Agent) -> Self {
+        Self {
+            dir,
+            agent,
+            #[cfg(test)]
+            allow_test_hosts: Vec::new(),
+            #[cfg(test)]
+            allow_http: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_hosts(dir: PathBuf, agent: ureq::Agent, hosts: Vec<String>, allow_http: bool) -> Self {
+        Self {
+            dir,
+            agent,
+            allow_test_hosts: hosts,
+            allow_http,
+        }
+    }
+
+    fn url_allowed(&self, url: &Url) -> bool {
+        if allowed(url) {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            let scheme_ok = url.scheme() == "https" || (self.allow_http && url.scheme() == "http");
+            let host = url.host_str().unwrap_or_default();
+            if scheme_ok && self.allow_test_hosts.iter().any(|h| h == host) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cached bytes for an AniList image URL, downloading on a miss. Err is (HTTP status, reason).
+    pub fn get(&self, raw: &str) -> Result<Vec<u8>, (u16, String)> {
+        let url = Url::parse(raw).map_err(|_| (400, "not a URL".to_string()))?;
+        if !self.url_allowed(&url) {
+            return Err((403, "only AniList images are cached".into()));
+        }
+        let file = path_for(&self.dir, url.as_str());
+
+        if let Ok(bytes) = fs::read(&file) {
+            touch(&file);
+            return Ok(bytes);
+        }
+
+        let resp = self
+            .agent
+            .get(url.as_str())
+            .timeout(Duration::from_secs(20))
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::Status(code, _) => (code, format!("AniList returned {code}")),
+                other => (502, other.to_string()),
+            })?;
+        if !resp.content_type().starts_with("image/") {
+            return Err((502, format!("not an image ({})", resp.content_type())));
+        }
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .take(MAX_IMAGE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| (502, e.to_string()))?;
+        if bytes.len() as u64 > MAX_IMAGE {
+            return Err((502, "image too large".into()));
+        }
+
+        // Write-then-rename so a half-written file is never served.
+        if let Some(parent) = file.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+        let saved = fs::File::create(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|_| fs::rename(&tmp, &file));
+        if let Err(e) = saved {
+            let _ = fs::remove_file(&tmp);
+            eprintln!("toki: couldn't cache {url}: {e}");
+        }
+        Ok(bytes)
+    }
+
+    pub fn stats(&self) -> ImageCacheStats {
+        let (files, _) = scan(&self.dir);
+        ImageCacheStats {
+            bytes: files.iter().map(|f| f.1).sum(),
+            files: files.len() as u64,
+            max_bytes: MAX_BYTES,
+        }
+    }
+
+    pub fn clear(&self) -> Result<(), String> {
+        for shard in fs::read_dir(&self.dir).map_err(|e| e.to_string())?.flatten() {
+            let _ = fs::remove_dir_all(shard.path());
+        }
+        Ok(())
+    }
+}
 
 /// Resolve the cache directory and prune it in the background.
 pub fn init(app: &AppHandle) {
@@ -43,7 +153,8 @@ pub fn init(app: &AppHandle) {
         eprintln!("toki: image cache unavailable: {e}");
         return;
     }
-    let _ = DIR.set(dir.clone());
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+    let _ = CACHE.set(ImageCache::new(dir.clone(), agent));
     std::thread::spawn(move || prune(&dir, MAX_BYTES));
 }
 
@@ -81,48 +192,8 @@ fn touch(file: &Path) {
 
 /// Cached bytes for an AniList image URL, downloading on a miss. Err is (HTTP status, reason).
 fn get(raw: &str) -> Result<Vec<u8>, (u16, String)> {
-    let url = Url::parse(raw).map_err(|_| (400, "not a URL".to_string()))?;
-    if !allowed(&url) {
-        return Err((403, "only AniList images are cached".into()));
-    }
-    let dir = DIR.get().ok_or((503, "image cache unavailable".to_string()))?;
-    let file = path_for(dir, url.as_str());
-
-    if let Ok(bytes) = fs::read(&file) {
-        touch(&file);
-        return Ok(bytes);
-    }
-
-    let resp = ureq::get(url.as_str())
-        .timeout(Duration::from_secs(20))
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(code, _) => (code, format!("AniList returned {code}")),
-            other => (502, other.to_string()),
-        })?;
-    if !resp.content_type().starts_with("image/") {
-        return Err((502, format!("not an image ({})", resp.content_type())));
-    }
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(MAX_IMAGE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| (502, e.to_string()))?;
-    if bytes.len() as u64 > MAX_IMAGE {
-        return Err((502, "image too large".into()));
-    }
-
-    // Write-then-rename so a half-written file is never served.
-    if let Some(parent) = file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    let saved = fs::File::create(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|_| fs::rename(&tmp, &file));
-    if let Err(e) = saved {
-        let _ = fs::remove_file(&tmp);
-        eprintln!("toki: couldn't cache {url}: {e}");
-    }
-    Ok(bytes)
+    let cache = CACHE.get().ok_or((503, "image cache unavailable".to_string()))?;
+    cache.get(raw)
 }
 
 /// `tokiimg://` handler. Disk and network work happen off the webview's thread.
@@ -192,26 +263,26 @@ pub struct ImageCacheStats {
 
 #[tauri::command(async)]
 pub fn image_cache_stats() -> ImageCacheStats {
-    let (files, _) = DIR.get().map(|d| scan(d)).unwrap_or_default();
-    ImageCacheStats {
-        bytes: files.iter().map(|f| f.1).sum(),
-        files: files.len() as u64,
+    CACHE.get().map(ImageCache::stats).unwrap_or(ImageCacheStats {
+        bytes: 0,
+        files: 0,
         max_bytes: MAX_BYTES,
-    }
+    })
 }
 
 #[tauri::command(async)]
 pub fn image_cache_clear() -> Result<(), String> {
-    let dir = DIR.get().ok_or("image cache unavailable")?;
-    for shard in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-        let _ = fs::remove_dir_all(shard.path());
-    }
-    Ok(())
+    let cache = CACHE.get().ok_or("image cache unavailable")?;
+    cache.clear()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use tiny_http::{Header, Response as HttpResponse, Server, StatusCode};
 
     #[test]
     fn only_anilist_https_hosts() {
@@ -232,23 +303,63 @@ mod tests {
         assert_eq!(sniff(b"<html>"), "application/octet-stream");
     }
 
-    /// Hits the real CDN: `cargo test --lib image_cache -- --ignored`.
     #[test]
-    #[ignore]
     fn downloads_once_then_serves_from_disk() {
-        let dir = std::env::temp_dir().join(format!("toki-img-net-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_t = Arc::clone(&hits);
+        let srv = Arc::clone(&server);
+        let jpeg_bytes = b"\xFF\xD8\xFF\xE0mock-jpeg-data".to_vec();
+        let jpeg_t = jpeg_bytes.clone();
+        let handle = thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                if req.url() == "/cover.jpg" {
+                    hits_t.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = HttpResponse::from_data(jpeg_t.clone());
+                    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]) {
+                        resp.add_header(h);
+                    }
+                    let _ = req.respond(resp);
+                } else {
+                    let _ = req.respond(HttpResponse::from_string("not found").with_status_code(StatusCode(404)));
+                }
+            }
+        });
+
+        let mut tag = [0u8; 6];
+        getrandom::fill(&mut tag).unwrap();
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("toki-img-net-{}-{hex}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        DIR.set(dir.clone()).unwrap();
-        let url = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-qQTzQnEJJ3oB.jpg";
-        let first = get(url).unwrap();
+
+        let cache = ImageCache::with_test_hosts(
+            dir.clone(),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build(),
+            vec!["127.0.0.1".into()],
+            true,
+        );
+        let url = format!("http://127.0.0.1:{port}/cover.jpg");
+        let first = cache.get(&url).unwrap();
+        assert_eq!(first, jpeg_bytes);
         assert_eq!(sniff(&first), "image/jpeg");
-        assert_eq!(fs::read(path_for(&dir, url)).unwrap(), first);
-        // Same bytes from disk, even with the network unreachable for this host.
-        let second = get(url).unwrap();
+        assert_eq!(fs::read(path_for(&dir, &url)).unwrap(), first);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second request is served from disk without hitting the server again.
+        let second = cache.get(&url).unwrap();
         assert_eq!(first, second);
-        assert_eq!(get("https://example.com/x.jpg").unwrap_err().0, 403);
-        assert!(get("https://s4.anilist.co/file/does-not-exist.jpg").is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        assert_eq!(cache.stats().files, 1);
+        assert_eq!(cache.get("https://example.com/x.jpg").unwrap_err().0, 403);
+        assert_eq!(cache.get(&format!("http://127.0.0.1:{port}/missing.jpg")).unwrap_err().0, 404);
+
+        cache.clear().unwrap();
+        assert_eq!(cache.stats().files, 0);
+
+        server.unblock();
+        let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
     }
 
