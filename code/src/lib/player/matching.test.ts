@@ -7,7 +7,6 @@ import {
   dateFit,
   daysFromStart,
   defaultQueryFromTitles,
-  episodeTitleFit,
   episodeTitleFor,
   episodeTitleTokens,
   findEpisodeByTitle,
@@ -358,7 +357,9 @@ describe("dateFit, seasonLabelFit, and episode title matching", () => {
     expect(episodeTitleTokens("Episode 1 - The Melancholy of Haruhi Suzumiya I")).toEqual(
       episodeTitleTokens("The Melancholy of Haruhi Suzumiya Part One"),
     );
-    expect(episodeTitleFit("Mystérique Sign", "Mysterique Sign")).toBe(1);
+    expect(episodeTitleTokens("Mystérique Sign")).toEqual(
+      episodeTitleTokens("Mysterique Sign"),
+    );
 
     expect(
       episodeTitleFor(
