@@ -170,7 +170,7 @@ export function SearchPage() {
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && update({ q: text.trim() || undefined }, true)}
               placeholder="Search titles in any language…"
-              className="h-11 w-full rounded-md border border-border bg-surface pl-10 pr-9 text-[15px] text-text placeholder:text-text-muted"
+              className="h-11 w-full rounded-md border border-border-control bg-surface pl-10 pr-9 text-[15px] text-text placeholder:text-text-muted"
               autoFocus={!COARSE_POINTER}
             />
             {text ? (
@@ -192,7 +192,7 @@ export function SearchPage() {
             <select
               value={sort}
               onChange={(e) => update({ sort: e.target.value as BrowseSort })}
-              className="h-11 rounded-md border border-border bg-surface px-3 text-sm text-text"
+              className="h-11 rounded-md border border-border-control bg-surface px-3 text-sm text-text"
             >
               {SORTS.filter((s) => s.key !== "relevance" || filters.q).map((s) => (
                 <option key={s.key} value={s.key}>
@@ -209,7 +209,7 @@ export function SearchPage() {
               "inline-flex h-11 items-center gap-2 rounded-md border px-3.5 text-sm font-medium transition-colors",
               panelOpen
                 ? "border-accent/50 bg-accent/10 text-accent"
-                : "border-border bg-surface text-text-secondary hover:bg-surface-hover hover:text-text",
+                : "border-border-control bg-surface text-text-secondary hover:bg-surface-hover hover:text-text",
             )}
           >
             <SlidersHorizontal className="size-4" aria-hidden />
