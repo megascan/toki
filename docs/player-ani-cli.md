@@ -192,7 +192,7 @@ UI Play
 
 - `player_play` (`code/src-tauri/src/player.rs`) spawns `mpv` directly with `--input-ipc-server=<tmp>/toki-mpv-<pid>.sock`.
 - `ipc_send` and `player_ipc` (`code/src-tauri/src/player.rs`) exchange newline-delimited JSON commands over the Unix domain socket (2s read/write timeout).
-- Frontend wrappers in `code/src/lib/player/api.ts` (`playerIpc`, `playerTogglePause`, `playerGetTimePos`, `playerGetDuration`, `playerGetPaused`) expose `mpv` JSON IPC queries to the UI.
+- Frontend wrappers in `code/src/lib/player/api.ts` (`playerIpc`, `playerGetTimePos`, `playerGetDuration`) expose `mpv` JSON IPC queries to the UI.
 - `MediaPage` polls `playerGetTimePos()` and `playerGetDuration()` every 15s (`MPV_POLL_MS`) while an external `mpv` session is active, and performs one final read inside `onStop()` before stopping the session, saving or clearing the resume point.
 - **Non-Unix fallback:** On non-Unix platforms (Windows), `ipc_send` returns an error (`"mpv IPC on Windows is not wired yet"`), so IPC polling gracefully yields `null` until Windows named-pipe IPC is implemented.
 - Always offer explicit **Mark watched** / **+1**; never auto-bump AniList progress on process exit code alone.
