@@ -22,8 +22,9 @@ import {
 import { AniListError } from "@/lib/anilist/client";
 import type { FuzzyDate, Media, MediaListEntry, MediaListStatus, ScoreFormat } from "@/lib/anilist/types";
 import type { WatchPrefs } from "@/lib/prefs";
-import { runtimeInvoke, runtimeParseXml, runtimeSetTimeout } from "@/lib/runtime";
+import { runtimeInvoke, runtimeParseXml } from "@/lib/runtime";
 import { inTauri } from "@/lib/secrets";
+import { sleep } from "@/lib/utils";
 
 // ─── Scores ─────────────────────────────────────────────────────────────────
 // Exports always carry 0–10 with one decimal (POINT_10_DECIMAL), whatever the
@@ -427,7 +428,6 @@ export function resetListTransfer(): void {
   uploadListeners.clear();
 }
 
-const sleep = (ms: number) => new Promise<void>((r) => { runtimeSetTimeout(r, ms); });
 const PACE_MS = 700;
 
 /** Entries are POINT_10_DECIMAL (local lists, parsed imports). */

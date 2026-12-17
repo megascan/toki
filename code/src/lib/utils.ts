@@ -1,8 +1,15 @@
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { runtimeSetTimeout } from "@/lib/runtime";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    runtimeSetTimeout(resolve, ms);
+  });
 }
 
 export function statusLabel(status: string): string {
