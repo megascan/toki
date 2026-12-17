@@ -1452,8 +1452,12 @@ pub struct EmbeddedPlaySession {
 #[tauri::command(async)]
 pub fn player_play_embedded(args: PlayArgs) -> Result<EmbeddedPlaySession, String> {
     let url = args.url.trim();
-    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Invalid stream URL".into());
+    crate::stream_proxy::validate_stream_url(url).map_err(|_| "Invalid stream URL".to_string())?;
+    if let Some(audio) = args.audio_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::stream_proxy::validate_stream_url(audio).map_err(|_| "Invalid audio URL".to_string())?;
+    }
+    if let Some(sub) = args.subtitle_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::stream_proxy::validate_stream_url(sub).map_err(|_| "Invalid subtitle URL".to_string())?;
     }
 
     // Stop any external mpv session — embedded takes over.

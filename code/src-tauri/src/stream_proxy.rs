@@ -9,7 +9,7 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::io::Read;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -51,14 +51,40 @@ fn encode_target(url: &str) -> String {
     URL_SAFE_NO_PAD.encode(url.as_bytes())
 }
 
+/// Validate that a stream/subtitle/redirect URL uses http(s) and does not target
+/// loopback, private, link-local, or local/internal hostnames.
+pub(crate) fn validate_stream_url(raw: &str) -> Result<Url, String> {
+    let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid url: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("target must be http(s)".into());
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if !crate::dns::is_public_ip(IpAddr::V4(v4)) {
+                return Err("target IP is not public".into());
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if !crate::dns::is_public_ip(IpAddr::V6(v6)) {
+                return Err("target IP is not public".into());
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            if crate::dns::is_blocked_host(domain) {
+                return Err("target host is not public".into());
+            }
+        }
+        None => return Err("target missing host".into()),
+    }
+    Ok(parsed)
+}
+
 fn decode_target(s: &str) -> Result<String, String> {
     let bytes = URL_SAFE_NO_PAD
         .decode(s.trim())
         .map_err(|e| format!("bad target encoding: {e}"))?;
     let u = String::from_utf8(bytes).map_err(|e| format!("bad target utf8: {e}"))?;
-    if !(u.starts_with("http://") || u.starts_with("https://")) {
-        return Err("target must be http(s)".into());
-    }
+    validate_stream_url(&u)?;
     Ok(u)
 }
 
@@ -207,12 +233,22 @@ fn absolute_from(base: &Url, maybe_rel: &str) -> Option<String> {
         return None;
     }
     if t.starts_with("http://") || t.starts_with("https://") {
+        validate_stream_url(t).ok()?;
         return Some(t.to_string());
     }
-    base.join(t).ok().map(|u| u.to_string())
+    let joined = base.join(t).ok()?;
+    validate_stream_url(joined.as_str()).ok()?;
+    Some(joined.to_string())
+}
+
+enum HashLineRewrite {
+    Unchanged,
+    Rewritten(String),
+    Drop,
 }
 
 /// Rewrite m3u8 so media/playlist URIs go back through this proxy.
+/// Non-public or unsafe URI targets are stripped.
 fn rewrite_m3u8(body: &str, base: &Url, origin: &str) -> String {
     let mut out = String::with_capacity(body.len() + 256);
     for line in body.lines() {
@@ -223,28 +259,31 @@ fn rewrite_m3u8(body: &str, base: &Url, origin: &str) -> String {
         }
         if trimmed.starts_with('#') {
             // Rewrite URI="..." attributes (keyframes, media, etc.)
-            if let Some(rewritten) = rewrite_hash_line(line, base, origin) {
-                out.push_str(&rewritten);
-            } else {
-                out.push_str(line);
+            match rewrite_hash_line(line, base, origin) {
+                HashLineRewrite::Rewritten(rewritten) => {
+                    out.push_str(&rewritten);
+                    out.push('\n');
+                }
+                HashLineRewrite::Unchanged => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                HashLineRewrite::Drop => {}
             }
-            out.push('\n');
             continue;
         }
         if let Some(abs) = absolute_from(base, trimmed) {
             out.push_str(&format!("{origin}{}", proxy_path_for(&abs)));
-        } else {
-            out.push_str(line);
+            out.push('\n');
         }
-        out.push('\n');
     }
     out
 }
 
-fn rewrite_hash_line(line: &str, base: &Url, origin: &str) -> Option<String> {
+fn rewrite_hash_line(line: &str, base: &Url, origin: &str) -> HashLineRewrite {
     // Only touch lines that contain URI="
     if !line.contains("URI=\"") {
-        return None;
+        return HashLineRewrite::Unchanged;
     }
     let mut result = String::new();
     let mut rest = line;
@@ -258,55 +297,133 @@ fn rewrite_hash_line(line: &str, base: &Url, origin: &str) -> Option<String> {
                 result.push_str(&format!("{origin}{}", proxy_path_for(&abs)));
                 changed = true;
             } else {
-                result.push_str(uri);
+                // Drop tag lines referencing non-public or invalid URIs so they never leak through.
+                return HashLineRewrite::Drop;
             }
             result.push('"');
             rest = &rest[end + 1..];
         } else {
-            result.push_str(rest);
-            rest = "";
-            break;
+            return HashLineRewrite::Drop;
         }
     }
     result.push_str(rest);
     if changed {
-        Some(result)
+        HashLineRewrite::Rewritten(result)
     } else {
-        None
+        HashLineRewrite::Unchanged
     }
 }
 
-fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), String> {
-    let mut req = crate::dns::stream_agent().get(target)
-        .set("User-Agent", UA)
-        .set(
-            "Accept",
-            "*/*",
-        )
-        .timeout(Duration::from_secs(30));
-    if !referrer.is_empty() {
-        req = req.set("Referer", referrer);
-        // Some CDNs also check Origin
-        if let Ok(u) = Url::parse(referrer) {
-            let origin = format!(
-                "{}://{}",
-                u.scheme(),
-                u.host_str().unwrap_or_default()
-            );
-            req = req.set("Origin", &origin);
+const MAX_REDIRECTS: usize = 5;
+
+#[derive(Debug)]
+enum UpstreamError {
+    Blocked(String),
+    Fetch(String),
+}
+
+impl UpstreamError {
+    fn status(&self) -> u16 {
+        match self {
+            UpstreamError::Blocked(_) => 403,
+            UpstreamError::Fetch(_) => 502,
         }
     }
-    let resp = req.call().map_err(|e| format!("upstream fetch: {e}"))?;
-    let content_type = resp
-        .header("content-type")
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let mut body = Vec::new();
-    resp.into_reader()
-        .take(64 * 1024 * 1024)
-        .read_to_end(&mut body)
-        .map_err(|e| format!("upstream read: {e}"))?;
-    Ok((content_type, body))
+
+    fn message(self) -> String {
+        match self {
+            UpstreamError::Blocked(m) | UpstreamError::Fetch(m) => m,
+        }
+    }
+}
+
+fn is_permission_denied_transport(err: &ureq::Error) -> bool {
+    if let ureq::Error::Transport(t) = err {
+        let mut src = std::error::Error::source(t);
+        while let Some(e) = src {
+            if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                    return true;
+                }
+            }
+            src = e.source();
+        }
+        let msg = t.to_string();
+        if msg.contains("blocked non-public") {
+            return true;
+        }
+    }
+    false
+}
+
+fn fetch_upstream_with(
+    agent: &ureq::Agent,
+    target: &str,
+    referrer: &str,
+) -> Result<(String, Vec<u8>), UpstreamError> {
+    let mut current = validate_stream_url(target).map_err(UpstreamError::Blocked)?;
+
+    for hop in 0..=MAX_REDIRECTS {
+        let mut req = agent
+            .get(current.as_str())
+            .set("User-Agent", UA)
+            .set("Accept", "*/*")
+            .timeout(Duration::from_secs(30));
+        if !referrer.is_empty() {
+            req = req.set("Referer", referrer);
+            // Some CDNs also check Origin
+            if let Ok(u) = Url::parse(referrer) {
+                let origin = format!(
+                    "{}://{}",
+                    u.scheme(),
+                    u.host_str().unwrap_or_default()
+                );
+                req = req.set("Origin", &origin);
+            }
+        }
+        let resp = req.call().map_err(|e| {
+            if is_permission_denied_transport(&e) {
+                UpstreamError::Blocked(format!("upstream blocked: {e}"))
+            } else {
+                UpstreamError::Fetch(format!("upstream fetch: {e}"))
+            }
+        })?;
+
+        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                return Err(UpstreamError::Fetch(
+                    "upstream fetch: too many redirects".into(),
+                ));
+            }
+            let loc = resp
+                .header("location")
+                .ok_or_else(|| UpstreamError::Fetch("upstream fetch: redirect missing Location".into()))?;
+            let next = current
+                .join(loc.trim())
+                .map_err(|e| UpstreamError::Blocked(format!("unsafe redirect: {e}")))?;
+            validate_stream_url(next.as_str())
+                .map_err(|e| UpstreamError::Blocked(format!("unsafe redirect: {e}")))?;
+            current = next;
+            continue;
+        }
+
+        let content_type = resp
+            .header("content-type")
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let mut body = Vec::new();
+        resp.into_reader()
+            .take(64 * 1024 * 1024)
+            .read_to_end(&mut body)
+            .map_err(|e| UpstreamError::Fetch(format!("upstream read: {e}")))?;
+        return Ok((content_type, body));
+    }
+
+    Err(UpstreamError::Fetch("upstream fetch: too many redirects".into()))
+}
+
+fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), UpstreamError> {
+    fetch_upstream_with(crate::dns::stream_agent(), target, referrer)
 }
 
 /// Some sources (ani-cli 5.1's hianime) hand out one quality's playlist —
@@ -315,7 +432,7 @@ fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), Str
 /// declares. A player given the variant plays silently (and WebKit's MSE may
 /// not start at all), so when the master names an audio group, use it.
 pub(crate) fn master_with_audio(url: &str, referrer: Option<&str>) -> Option<String> {
-    let mut master = Url::parse(url).ok()?;
+    let mut master = validate_stream_url(url).ok()?;
     let path = master.path().to_string();
     let (dir, file) = path.rsplit_once('/')?;
     let (parent, quality) = dir.rsplit_once('/')?;
@@ -420,7 +537,7 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
         Ok((_, body)) if is_ass(&body) => Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes()),
         Ok((_, body)) if is_mpeg_ts(&body) => Reply { status: 200, content_type: Some("video/mp2t".into()), body },
         Ok((ct, body)) => Reply { status: 200, content_type: Some(ct), body },
-        Err(e) => Reply::text(502, e),
+        Err(e) => Reply::text(e.status(), e.message()),
     }
 }
 
@@ -493,9 +610,21 @@ pub fn start_proxy(
     subtitle_url: Option<&str>,
 ) -> Result<(String, Option<String>, u16), String> {
     let stream_url = stream_url.trim();
-    if !(stream_url.starts_with("http://") || stream_url.starts_with("https://")) {
-        return Err("Invalid stream URL".into());
-    }
+    validate_stream_url(stream_url).map_err(|_| "Invalid stream URL".to_string())?;
+    let audio_url = match audio_url.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => {
+            validate_stream_url(a).map_err(|_| "Invalid audio URL".to_string())?;
+            Some(a)
+        }
+        None => None,
+    };
+    let subtitle_url = match subtitle_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            validate_stream_url(s).map_err(|_| "Invalid subtitle URL".to_string())?;
+            Some(s)
+        }
+        None => None,
+    };
     let referrer = referrer.unwrap_or("").trim().to_string();
 
     // Bind ephemeral port on loopback only.
@@ -530,19 +659,11 @@ pub fn start_proxy(
         })
         .map_err(|e| format!("spawn proxy thread: {e}"))?;
 
-    let audio_url = audio_url.map(str::trim).filter(|a| a.starts_with("http://") || a.starts_with("https://"));
     let playlist_url = match audio_url {
         Some(a) => format!("{origin}{}", master_path_for(stream_url, a)),
         None => format!("{origin}{}", proxy_path_for(stream_url)),
     };
-    let subtitle_path = subtitle_url.and_then(|s| {
-        let s = s.trim();
-        if s.starts_with("http://") || s.starts_with("https://") {
-            Some(format!("{origin}/s/{}", encode_target(s)))
-        } else {
-            None
-        }
-    });
+    let subtitle_path = subtitle_url.map(|s| format!("{origin}/s/{}", encode_target(s)));
 
     let session = ProxySession {
         port,
@@ -656,6 +777,195 @@ mod tests {
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
         stop_proxy();
+    }
+
+    #[test]
+    fn rewrite_m3u8_strips_non_public_targets_and_keeps_multi_cdn() {
+        let base = Url::parse("https://cdn-a.example/a/b/index.m3u8").unwrap();
+        let body = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Good\",URI=\"https://cdn-b.example/audio.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"b\",NAME=\"Evil\",URI=\"http://127.0.0.1:8080/secret.m3u8\"
+#EXT-X-KEY:METHOD=AES-128,URI=\"http://169.254.169.254/latest/meta-data/\"
+#EXTINF:4,
+seg0.ts
+#EXTINF:4,
+http://127.0.0.1:8080/internal.ts
+#EXTINF:4,
+http://10.0.0.1/private.ts
+#EXTINF:4,
+https://cdn-c.example/seg1.ts
+";
+        let out = rewrite_m3u8(body, &base, "http://127.0.0.1:9/tok");
+        assert!(out.contains(&proxy_path_for("https://cdn-b.example/audio.m3u8")));
+        assert!(out.contains(&proxy_path_for("https://cdn-a.example/a/b/seg0.ts")));
+        assert!(out.contains(&proxy_path_for("https://cdn-c.example/seg1.ts")));
+        assert!(!out.contains("127.0.0.1:8080"), "{out}");
+        assert!(!out.contains("169.254.169.254"), "{out}");
+        assert!(!out.contains("10.0.0.1"), "{out}");
+        assert!(!out.contains("Evil"), "{out}");
+    }
+
+    #[test]
+    fn rejects_non_public_targets_without_connecting() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let canary = Server::http("127.0.0.1:0").unwrap();
+        let canary_port = canary.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_t = Arc::clone(&hits);
+        thread::spawn(move || {
+            for req in canary.incoming_requests() {
+                hits_t.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(Response::from_string("SECRET"));
+            }
+        });
+
+        let canary_url = format!("http://127.0.0.1:{canary_port}/toki-ssrf-canary");
+        let playlist_src = format!("http://127.0.0.1:{canary_port}/1080/index.m3u8");
+
+        // Check A: start_proxy and master_with_audio reject loopback URLs.
+        assert!(start_proxy(&playlist_src, None, None, None).is_err());
+        assert!(start_proxy("http://10.0.0.1/index.m3u8", None, None, None).is_err());
+        assert!(start_proxy("http://169.254.169.254/latest/meta-data/", None, None, None).is_err());
+        assert!(start_proxy("http://localhost:8080/index.m3u8", None, None, None).is_err());
+        assert!(start_proxy("http://printer.local/index.m3u8", None, None, None).is_err());
+        assert!(start_proxy("http://metadata.google.internal/index.m3u8", None, None, None).is_err());
+        assert!(start_proxy("file:///etc/passwd", None, None, None).is_err());
+        assert!(start_proxy("https://cdn.example/v.m3u8", Some(&canary_url), None, None).is_err());
+        assert!(start_proxy("https://cdn.example/v.m3u8", None, None, Some(&canary_url)).is_err());
+        assert_eq!(master_with_audio(&playlist_src, None), None);
+
+        // Start a valid proxy session so lan_reply has an active token.
+        let (playlist, _, _) = start_proxy("https://cdn.example/index.m3u8", None, None, None).expect("start");
+        let token = playlist.split('/').nth(3).expect("token").to_string();
+
+        // Check B: reply and lan_reply reject encoded loopback / RFC1918 / link-local URLs with 400.
+        for bad in [
+            canary_url.as_str(),
+            "http://10.0.0.1/secret",
+            "http://172.16.0.1/secret",
+            "http://192.168.1.1/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:80/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://localhost/secret",
+            "file:///etc/passwd",
+        ] {
+            let path = format!("/{token}/v/{}", URL_SAFE_NO_PAD.encode(bad.as_bytes()));
+            let r = lan_reply(&path, "http://127.0.0.1:7330/p");
+            assert_eq!(r.status, 400, "expected 400 for {bad}");
+            let r2 = reply(&path, &token, "", "http://127.0.0.1:9");
+            assert_eq!(r2.status, 400, "expected 400 for {bad}");
+        }
+
+        stop_proxy();
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "canary must receive zero hits");
+    }
+
+    #[test]
+    fn fetch_upstream_blocks_unsafe_redirects_and_allows_public_redirects() {
+        use std::sync::atomic::AtomicUsize;
+
+        let canary = Server::http("127.0.0.1:0").unwrap();
+        let canary_port = canary.server_addr().to_ip().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_hits_t = Arc::clone(&canary_hits);
+        thread::spawn(move || {
+            for req in canary.incoming_requests() {
+                canary_hits_t.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(Response::from_string("SECRET"));
+            }
+        });
+
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let upstream_port = upstream.server_addr().to_ip().unwrap().port();
+        thread::spawn(move || {
+            for req in upstream.incoming_requests() {
+                let url = req.url().to_string();
+                let resp = match url.as_str() {
+                    "/to-loopback" => Response::from_string("")
+                        .with_status_code(StatusCode(302))
+                        .with_header(
+                            Header::from_bytes(
+                                &b"Location"[..],
+                                format!("http://127.0.0.1:{canary_port}/toki-ssrf-canary").into_bytes(),
+                            )
+                            .unwrap(),
+                        ),
+                    "/to-file" => Response::from_string("")
+                        .with_status_code(StatusCode(302))
+                        .with_header(
+                            Header::from_bytes(&b"Location"[..], &b"file:///etc/passwd"[..]).unwrap(),
+                        ),
+                    "/to-rel" => Response::from_string("")
+                        .with_status_code(StatusCode(302))
+                        .with_header(
+                            Header::from_bytes(&b"Location"[..], &b"/final"[..]).unwrap(),
+                        ),
+                    "/loop" => Response::from_string("")
+                        .with_status_code(StatusCode(302))
+                        .with_header(
+                            Header::from_bytes(&b"Location"[..], &b"/loop"[..]).unwrap(),
+                        ),
+                    "/final" => Response::from_string("OK_PUBLIC"),
+                    _ => Response::from_string("").with_status_code(StatusCode(404)),
+                };
+                let _ = req.respond(resp);
+            }
+        });
+
+        // Test agent with redirects(0) that resolves `public-cdn.test` to the mock upstream.
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .resolver(move |netloc: &str| {
+                if netloc == format!("public-cdn.test:{upstream_port}") {
+                    return Ok(vec![SocketAddr::from(([127, 0, 0, 1], upstream_port))]);
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked in test resolver",
+                ))
+            })
+            .build();
+
+        // 302 to 127.0.0.1 must be rejected with zero canary hits.
+        let err = fetch_upstream_with(
+            &agent,
+            &format!("http://public-cdn.test:{upstream_port}/to-loopback"),
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.status(), 403);
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        // 302 to non-http scheme must be rejected.
+        let err = fetch_upstream_with(
+            &agent,
+            &format!("http://public-cdn.test:{upstream_port}/to-file"),
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err.status(), 403);
+
+        // Redirect loop > MAX_REDIRECTS must fail.
+        assert!(fetch_upstream_with(
+            &agent,
+            &format!("http://public-cdn.test:{upstream_port}/loop"),
+            "",
+        )
+        .is_err());
+
+        // Valid relative redirect on public host succeeds.
+        let (_, body) = fetch_upstream_with(
+            &agent,
+            &format!("http://public-cdn.test:{upstream_port}/to-rel"),
+            "",
+        )
+        .expect("relative public redirect should succeed");
+        assert_eq!(body, b"OK_PUBLIC");
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
     }
 }
 
