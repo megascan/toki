@@ -62,7 +62,7 @@ function DiscoverCard({
 
   return (
     <article {...animeTarget(media)} className="flex h-full gap-3.5 rounded-lg border border-border bg-surface p-3 transition-colors hover:bg-surface-hover">
-      <Link to="/media/$id" params={{ id: String(media.id) }} className="shrink-0" tabIndex={-1} aria-hidden {...hover.trigger}>
+      <Link to="/media/$id" params={{ id: String(media.id) }} className="shrink-0" tabIndex={-1} aria-hidden {...hover.pointerTrigger}>
         <Cover entry={{ media }} className="h-[120px] w-20 rounded-md" />
       </Link>
       {hover.card}
@@ -79,6 +79,7 @@ function DiscoverCard({
             to="/media/$id"
             params={{ id: String(media.id) }}
             className="line-clamp-2 text-sm font-semibold leading-snug text-text transition-colors hover:text-accent"
+            {...hover.focusTrigger}
           >
             {title}
           </Link>

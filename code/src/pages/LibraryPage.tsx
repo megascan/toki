@@ -612,7 +612,7 @@ function ListRow({
       className="flex items-center gap-4 border-b border-border px-3 py-2 transition-colors last:border-b-0 hover:bg-surface-hover"
     >
       <div role="cell" className="flex min-w-0 flex-1 items-center gap-3">
-        <Link to="/media/$id" params={{ id: String(m.id) }} tabIndex={-1} aria-hidden className="shrink-0" {...hover.trigger}>
+        <Link to="/media/$id" params={{ id: String(m.id) }} tabIndex={-1} aria-hidden className="shrink-0" {...hover.pointerTrigger}>
           <Cover entry={entry} size="medium" className="h-14 w-10 rounded" />
         </Link>
         {hover.card}
@@ -622,6 +622,7 @@ function ListRow({
               to="/media/$id"
               params={{ id: String(m.id) }}
               className="truncate text-[13px] font-semibold text-text transition-colors hover:text-accent"
+              {...hover.focusTrigger}
             >
               {title}
             </Link>
