@@ -2252,9 +2252,18 @@ https://ic.example/a/sub.jpeg
     fn ipc_command_allowlist_accepts_safe_playback_commands() {
         let allowed = [
             vec![serde_json::json!("cycle"), serde_json::json!("pause")],
-            vec![serde_json::json!("get_property"), serde_json::json!("time-pos")],
-            vec![serde_json::json!("get_property"), serde_json::json!("duration")],
-            vec![serde_json::json!("get_property"), serde_json::json!("pause")],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("time-pos"),
+            ],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("duration"),
+            ],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("pause"),
+            ],
         ];
         for cmd in &allowed {
             assert!(
@@ -2380,8 +2389,7 @@ https://ic.example/a/sub.jpeg
                         let mut line = String::new();
                         if reader.read_line(&mut line).is_ok() && !line.is_empty() {
                             received_srv.lock().unwrap().push(line.trim().to_string());
-                            let _ = stream
-                                .write_all(b"{\"data\":false,\"error\":\"success\"}\n");
+                            let _ = stream.write_all(b"{\"data\":false,\"error\":\"success\"}\n");
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2424,7 +2432,10 @@ https://ic.example/a/sub.jpeg
         }
 
         let safe_res = player_ipc(IpcArgs {
-            command: vec![serde_json::json!("get_property"), serde_json::json!("pause")],
+            command: vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("pause"),
+            ],
         });
         assert!(safe_res.is_ok(), "safe command failed: {safe_res:?}");
         assert_eq!(safe_res.unwrap().raw["error"], "success");
@@ -2456,7 +2467,13 @@ https://ic.example/a/sub.jpeg
         let _ = server.join();
 
         let seen = received.lock().unwrap();
-        assert_eq!(seen.len(), 2, "only allowlisted commands should reach socket: {seen:?}");
-        assert!(seen.iter().all(|l| !l.contains("run") && !l.contains("load-script")));
+        assert_eq!(
+            seen.len(),
+            2,
+            "only allowlisted commands should reach socket: {seen:?}"
+        );
+        assert!(seen
+            .iter()
+            .all(|l| !l.contains("run") && !l.contains("load-script")));
     }
 }

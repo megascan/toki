@@ -692,7 +692,9 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
                 return Ok(Value::Object(serde_json::Map::new()));
             }
             let store = player_store()?;
-            Ok(resume_many_from(profile_id, &media_ids, |key| store.get(key)))
+            Ok(resume_many_from(profile_id, &media_ids, |key| {
+                store.get(key)
+            }))
         }
         "resume_set" => {
             let key = resume_key(profile_id, arg(&args, "mediaId")?);
@@ -877,10 +879,19 @@ mod tests {
     #[test]
     fn resume_many_deduplicates_isolates_profile_and_skips_missing() {
         let store: HashMap<String, Value> = HashMap::from([
-            (resume_key(7, 10), json!({ "episode": 2, "at": 420, "duration": 1440, "updatedAt": 1 })),
+            (
+                resume_key(7, 10),
+                json!({ "episode": 2, "at": 420, "duration": 1440, "updatedAt": 1 }),
+            ),
             (resume_key(7, 20), Value::Null),
-            (resume_key(8, 10), json!({ "episode": 9, "at": 900, "duration": 1440, "updatedAt": 2 })),
-            (resume_key(8, 30), json!({ "episode": 4, "at": 300, "duration": 1440, "updatedAt": 3 })),
+            (
+                resume_key(8, 10),
+                json!({ "episode": 9, "at": 900, "duration": 1440, "updatedAt": 2 }),
+            ),
+            (
+                resume_key(8, 30),
+                json!({ "episode": 4, "at": 300, "duration": 1440, "updatedAt": 3 }),
+            ),
         ]);
         let mut requested_keys = Vec::new();
         let out = resume_many_from(7, &[10, 20, 10, 30, 40, 20], |k| {
@@ -985,7 +996,10 @@ mod tests {
             "only allowlisted commands"
         );
         assert_eq!(
-            status(ureq::post(&format!("{base}/api/invoke/resume_get_many")).send_string(r#"{"mediaIds":[1,2]}"#)),
+            status(
+                ureq::post(&format!("{base}/api/invoke/resume_get_many"))
+                    .send_string(r#"{"mediaIds":[1,2]}"#)
+            ),
             401,
             "resume_get_many requires pairing key"
         );
