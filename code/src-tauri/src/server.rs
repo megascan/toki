@@ -622,13 +622,44 @@ fn player_store() -> Result<Arc<tauri_plugin_store::Store<tauri::Wry>>, String> 
     APP.get().ok_or("app not ready")?.store(PLAYER_STORE).map_err(|e| e.to_string())
 }
 
+fn resolve_profile_token<F>(
+    fallback_token: Option<String>,
+    fallback_meta: Option<&Value>,
+    read_keyring: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Result<Option<String>, String>,
+{
+    let prefer_fallback = fallback_token.is_some()
+        && fallback_meta
+            .and_then(|v| v.get("source"))
+            .and_then(Value::as_str)
+            == Some("fallback");
+    if prefer_fallback {
+        return fallback_token;
+    }
+    if let Ok(Some(t)) = read_keyring() {
+        return Some(t);
+    }
+    fallback_token
+}
+
 /// The profile's AniList token, read where lib/anilist/auth.ts keeps it.
 fn profile_token(id: u64) -> Option<String> {
     let key = format!("anilist_access_token:{id}");
-    if let Ok(Some(t)) = secrets::secret_get(key.clone()) {
-        return Some(t);
-    }
-    APP.get()?.store(AUTH_STORE).ok()?.get(&key).and_then(|v| v.as_str().map(String::from))
+    let meta_key = format!("meta:{key}");
+    let (fallback_token, fallback_meta) = APP
+        .get()
+        .and_then(|app| app.store(AUTH_STORE).ok())
+        .map(|store| {
+            let token = store.get(&key).and_then(|v| v.as_str().map(String::from));
+            let meta = store.get(&meta_key);
+            (token, meta)
+        })
+        .unwrap_or((None, None));
+    resolve_profile_token(fallback_token, fallback_meta.as_ref(), || {
+        secrets::secret_get(key.clone())
+    })
 }
 
 /// Install metadata. A valid key goes into `start_url`, so the home-screen
@@ -819,5 +850,33 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[test]
+    fn profile_token_precedence() {
+        // Fallback metadata prefers newer fallback token over stale keyring entry
+        // and avoids calling the keyring altogether.
+        let meta = json!({ "source": "fallback", "updatedAt": 200 });
+        let tok = resolve_profile_token(Some("new-fallback".into()), Some(&meta), || {
+            panic!("should not query keyring when fallback has precedence")
+        });
+        assert_eq!(tok.as_deref(), Some("new-fallback"));
+
+        // When metadata says keyring (or is absent), keyring wins when available.
+        let keyring_meta = json!({ "source": "keyring", "updatedAt": 300 });
+        let tok = resolve_profile_token(Some("old-fallback".into()), Some(&keyring_meta), || {
+            Ok(Some("from-keyring".into()))
+        });
+        assert_eq!(tok.as_deref(), Some("from-keyring"));
+
+        // When keyring times out / errors, falls back to plaintext store.
+        let tok = resolve_profile_token(Some("fallback-only".into()), None, || {
+            Err("credential store timed out after 2s".into())
+        });
+        assert_eq!(tok.as_deref(), Some("fallback-only"));
+
+        // When fallback store is unreadable (None), working keyring still returns token.
+        let tok = resolve_profile_token(None, None, || Ok(Some("from-keyring".into())));
+        assert_eq!(tok.as_deref(), Some("from-keyring"));
     }
 }

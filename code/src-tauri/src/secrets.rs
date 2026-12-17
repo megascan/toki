@@ -8,9 +8,13 @@
 //! available (e.g. a Linux session without a Secret Service daemon).
 
 use keyring::Entry;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 const SERVICE: &str = "com.toki.app";
 const ALLOWED_KEYS: &[&str] = &["anilist_access_token", "discord_webhook_url"];
+const KEYRING_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn allowed(key: &str) -> bool {
     let (base, profile) = match key.split_once(':') {
@@ -25,41 +29,75 @@ fn allowed(key: &str) -> bool {
         })
 }
 
-fn entry(key: &str) -> Result<Entry, String> {
+fn validate_key(key: &str) -> Result<(), String> {
     if !allowed(key) {
         return Err(format!("secret key not allowed: {key}"));
     }
+    Ok(())
+}
+
+fn entry(key: &str) -> Result<Entry, String> {
+    validate_key(key)?;
     Entry::new(SERVICE, key).map_err(|e| format!("credential store: {e}"))
 }
 
-/// `Ok(None)` when nothing is stored; `Err` when the store itself is unusable.
+fn run_with_timeout<T, F>(timeout: Duration, op: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("toki-keyring".into())
+        .spawn(move || {
+            let _ = tx.send(op());
+        })
+        .map_err(|e| format!("credential store thread: {e}"))?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("credential store timed out after {}s", timeout.as_secs()))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("credential store worker exited unexpectedly".into())
+        }
+    }
+}
+
+/// `Ok(None)` when nothing is stored; `Err` when the store itself is unusable or times out.
 #[tauri::command(async)]
 pub fn secret_get(key: String) -> Result<Option<String>, String> {
-    match entry(&key)?.get_password() {
+    validate_key(&key)?;
+    run_with_timeout(KEYRING_TIMEOUT, move || match entry(&key)?.get_password() {
         Ok(v) => Ok(Some(v)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(format!("credential store: {e}")),
-    }
+    })
 }
 
 #[tauri::command(async)]
 pub fn secret_set(key: String, value: String) -> Result<(), String> {
-    entry(&key)?
-        .set_password(&value)
-        .map_err(|e| format!("credential store: {e}"))
+    validate_key(&key)?;
+    run_with_timeout(KEYRING_TIMEOUT, move || {
+        entry(&key)?
+            .set_password(&value)
+            .map_err(|e| format!("credential store: {e}"))
+    })
 }
 
 #[tauri::command(async)]
 pub fn secret_delete(key: String) -> Result<(), String> {
-    match entry(&key)?.delete_credential() {
+    validate_key(&key)?;
+    run_with_timeout(KEYRING_TIMEOUT, move || match entry(&key)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("credential store: {e}")),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn rejects_unlisted_keys() {
@@ -81,6 +119,35 @@ mod tests {
         assert!(!allowed("anilist_access_token:1:2"));
         assert!(!allowed("anilist_access_token:1234567890123"));
         assert!(!allowed("ssh_private_key:1"));
+    }
+
+    #[test]
+    fn times_out_stalled_keyring_operation() {
+        let start = Instant::now();
+        let err = run_with_timeout::<Option<String>, _>(KEYRING_TIMEOUT, || {
+            thread::sleep(Duration::from_secs(10));
+            Ok(Some("late".into()))
+        })
+        .expect_err("10s stall must time out");
+        let elapsed = start.elapsed();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_secs(3),
+            "expected ~2s timeout, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn returns_fast_keyring_result() {
+        let val = run_with_timeout(KEYRING_TIMEOUT, || Ok(Some("tok".to_string()))).unwrap();
+        assert_eq!(val.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn reports_panicking_worker() {
+        let err = run_with_timeout::<(), _>(KEYRING_TIMEOUT, || panic!("boom"))
+            .expect_err("panicking worker should return Err");
+        assert!(err.contains("exited unexpectedly"), "unexpected error: {err}");
     }
 
     /// Hits the real OS store: `cargo test -- --ignored keyring_round_trip`.

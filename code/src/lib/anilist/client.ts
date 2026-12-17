@@ -12,6 +12,32 @@ export class AniListError extends Error {
   }
 }
 
+export type UnauthorizedEvent = {
+  token: string;
+  error: AniListError;
+};
+
+type UnauthorizedListener = (event: UnauthorizedEvent) => void;
+
+const unauthorizedListeners = new Set<UnauthorizedListener>();
+
+export function onAniListUnauthorized(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function emitUnauthorized(event: UnauthorizedEvent): void {
+  for (const listener of unauthorizedListeners) {
+    try {
+      listener(event);
+    } catch (e) {
+      console.error("toki: unauthorized listener failed", e);
+    }
+  }
+}
+
 type GraphQlPayload<T> = {
   data?: T;
   errors?: Array<{ message: string; status?: number }>;
@@ -68,10 +94,14 @@ async function anilistRequestOnce<T>(
 
   if (!res.ok) {
     const gqlMsg = json?.errors?.map((e) => e.message).join("; ");
-    throw new AniListError(
+    const err = new AniListError(
       gqlMsg ? `AniList HTTP ${res.status}: ${gqlMsg}` : `AniList HTTP ${res.status}`,
       res.status,
     );
+    if (res.status === 401 && accessToken) {
+      emitUnauthorized({ token: accessToken, error: err });
+    }
+    throw err;
   }
 
   if (!json) {
@@ -79,10 +109,15 @@ async function anilistRequestOnce<T>(
   }
   if (json.errors?.length) {
     const statusHint = json.errors.find((e) => e.status)?.status;
-    throw new AniListError(
+    const status = statusHint ?? res.status;
+    const err = new AniListError(
       json.errors.map((e) => e.message).join("; "),
-      statusHint ?? res.status,
+      status,
     );
+    if (status === 401 && accessToken) {
+      emitUnauthorized({ token: accessToken, error: err });
+    }
+    throw err;
   }
   if (!json.data) {
     throw new AniListError("AniList returned no data", res.status);
