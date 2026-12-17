@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
@@ -22,6 +22,7 @@ import {
 } from "@/components/anime";
 import { MarkWatchedButton, canMarkNext } from "@/components/MarkWatched";
 import { OfflineNotice } from "@/components/OfflineNotice";
+import { Rise } from "@/components/Rise";
 import { SectionHeading, Shelf } from "@/components/Shelf";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/RadioGroup";
 import { Tabs, TabsList, TabsPanel, TabsTrigger } from "@/components/ui/Tabs";
@@ -234,7 +235,7 @@ export function LibraryPage() {
           ) : view === "list" ? (
             <div className="space-y-8">
               {sections.map((sec, i) => (
-                <Rise key={sec.status} i={i}>
+                <Rise key={sec.status} i={i} cap={6}>
                   <section className="space-y-3" aria-label={statusLabel(sec.status)}>
                     {!status ? <SectionHeading title={statusLabel(sec.status)} count={sec.entries.length} /> : null}
                     <ListView
@@ -252,7 +253,7 @@ export function LibraryPage() {
           ) : (
             <div className="space-y-10">
               {gridGroups.map((g, i) => (
-                <Rise key={g.key} i={i}>
+                <Rise key={g.key} i={i} cap={6}>
                   <section className="space-y-4" aria-label={g.title}>
                     {gridGroups.length > 1 || !status ? (
                       <SectionHeading title={g.title} count={g.entries.length} subtitle={g.subtitle} />
@@ -265,14 +266,6 @@ export function LibraryPage() {
           )}
         </TabsPanel>
       </Tabs>
-    </div>
-  );
-}
-
-function Rise({ i, children }: { i: number; children: ReactNode }) {
-  return (
-    <div className="toki-rise" style={{ "--i": Math.min(i, 6) } as CSSProperties}>
-      {children}
     </div>
   );
 }
@@ -508,7 +501,7 @@ function Overview({
   return (
     <div className="space-y-10">
       {sections.map((sec, i) => (
-        <Rise key={sec.status} i={i}>
+        <Rise key={sec.status} i={i} cap={6}>
           <Shelf
             title={statusLabel(sec.status)}
             count={sec.entries.length}
