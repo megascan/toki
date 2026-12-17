@@ -26,6 +26,7 @@ import { useAllEntries } from "@/lib/anilist/hooks";
 import type { MediaListEntry } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { useAutoScan, useVisiblePicks } from "@/lib/discover/hooks";
+import { isModalOpen } from "@/lib/focus";
 import { useMediaQuery } from "@/lib/media-query";
 import { cn } from "@/lib/utils";
 
@@ -57,8 +58,9 @@ export function AppShell({ children }: { children: ReactNode }) {
       <div className={cn("flex min-w-0 flex-1 flex-col", phone ? "pt-[env(safe-area-inset-top)]" : "pb-2 pr-2")}>
         <Toolbar canToggle={!narrow} collapsed={collapsed} onToggle={toggleSidebar} compact={phone} />
         <main
+          tabIndex={-1}
           className={cn(
-            "@container flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-border bg-bg",
+            "@container flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-border bg-bg focus:outline-none",
             phone ? "border-t" : "rounded-lg border",
           )}
         >
@@ -93,6 +95,7 @@ function useShortcuts(toggleSidebar: () => void) {
   const router = useRouter();
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (isModalOpen()) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
         toggleSidebar();

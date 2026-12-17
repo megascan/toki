@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Loader2, MonitorPlay, RotateCw, X } from "lucide-react";
+import { ModalSurface } from "@/components/ModalSurface";
 import { codecProbe, restartApp, webviewCanPlayStreams, type CodecProbe } from "@/lib/codecs";
+import { focusElement } from "@/lib/focus";
 import { cn } from "@/lib/utils";
 
 const POLL_MS = 3000;
@@ -36,6 +38,8 @@ export function CodecSetupModal() {
   const [copied, setCopied] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [afterRestart] = useState(consumeRecentRestart);
+  const notNowRef = useRef<HTMLButtonElement>(null);
+  const restartRef = useRef<HTMLButtonElement>(null);
 
   const recheck = useCallback(async () => {
     try {
@@ -76,14 +80,15 @@ export function CodecSetupModal() {
     setOpen(false);
   }, []);
 
+  const visible = !canPlay && open && !probeFailed;
+  const installed = probe?.ready ?? false;
+
+  // Move focus to Restart Toki deterministically when codecs finish installing while open.
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") dismiss();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, dismiss]);
+    if (visible && installed) {
+      focusElement(restartRef.current);
+    }
+  }, [visible, installed]);
 
   useEffect(() => {
     if (!copied) return;
@@ -91,10 +96,6 @@ export function CodecSetupModal() {
     return () => window.clearTimeout(t);
   }, [copied]);
 
-  // Browser preview has no backend to check against; nothing to offer there.
-  if (canPlay || !open || probeFailed) return null;
-
-  const installed = probe?.ready ?? false;
   // Installed, restarted, and the WebView still can't decode: don't loop on "Restart".
   const stuck = installed && afterRestart;
   const command = stuck ? CLEAR_CACHE_COMMAND : probe?.installCommand;
@@ -121,14 +122,15 @@ export function CodecSetupModal() {
   }
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-6 backdrop-blur-sm">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="codec-title"
-        aria-describedby="codec-desc"
-        className="toki-step-in w-full max-w-lg rounded-lg border border-border bg-surface p-5 shadow-2xl"
-      >
+    <ModalSurface
+      open={visible}
+      onClose={dismiss}
+      labelledBy="codec-title"
+      describedBy="codec-desc"
+      initialFocusRef={installed ? restartRef : notNowRef}
+      variant="dialog"
+    >
+      <div>
         <div className="flex items-start gap-3">
           <div
             className={cn(
@@ -253,13 +255,13 @@ export function CodecSetupModal() {
             <span />
           )}
           <div className="flex gap-2">
-            <button type="button" autoFocus={!installed} onClick={dismiss} className="toki-btn">
+            <button ref={notNowRef} type="button" onClick={dismiss} className="toki-btn">
               Not now
             </button>
             {installed ? (
               <button
+                ref={restartRef}
                 type="button"
-                autoFocus
                 disabled={restarting}
                 onClick={() => void restart()}
                 className="toki-btn-primary flex items-center gap-1.5"
@@ -274,7 +276,7 @@ export function CodecSetupModal() {
           <p className="mt-3 text-[11px] text-text-muted">Open in mpv works without these.</p>
         ) : null}
       </div>
-    </div>
+    </ModalSurface>
   );
 }
 

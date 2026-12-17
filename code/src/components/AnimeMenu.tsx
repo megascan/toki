@@ -30,11 +30,13 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Cover } from "@/components/anime";
+import { ModalSurface } from "@/components/ModalSurface";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
 import { useBumpProgress, useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
 import type { Media, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
 import { useListedMap } from "@/lib/discover/hooks";
+import { focusElement, focusMainLandmark } from "@/lib/focus";
 import { toast } from "@/lib/toast";
 import { cn, statusLabel } from "@/lib/utils";
 
@@ -56,22 +58,78 @@ export function animeTarget(media: MenuMedia): { "data-anime-id": number } {
 
 // ─── Host ───────────────────────────────────────────────────────────────────
 
-type Opened = { media: MenuMedia; x: number; y: number; sheet: boolean; trigger: HTMLElement };
+type Opened = {
+  media: MenuMedia;
+  x: number;
+  y: number;
+  sheet: boolean;
+  trigger: HTMLElement;
+  container: HTMLElement | null;
+  index: number;
+};
+
+function focusCardTrigger(el: HTMLElement | null | undefined): boolean {
+  if (!el || !el.isConnected) return false;
+  const target = el.matches("a, button, [tabindex]")
+    ? el
+    : el.querySelector<HTMLElement>("a, button, [tabindex]");
+  return focusElement(target);
+}
+
+function findCardContainer(el: HTMLElement): HTMLElement | null {
+  let parent = el.parentElement;
+  while (parent && parent !== document.body) {
+    if (parent.querySelectorAll("[data-anime-id]").length > 1 || /^(UL|OL|SECTION|MAIN)$/.test(parent.tagName)) {
+      return parent;
+    }
+    parent = parent.parentElement;
+  }
+  return el.parentElement;
+}
+
+/** Restore focus to the triggering card, or to an adjacent card if it unmounted, or `<main>`. */
+function restoreCardFocus(opened: Opened): void {
+  if (focusCardTrigger(opened.trigger)) return;
+  if (opened.container?.isConnected) {
+    const cards = [...opened.container.querySelectorAll<HTMLElement>("[data-anime-id]")];
+    if (cards.length > 0) {
+      const idx = Math.min(Math.max(0, opened.index), cards.length - 1);
+      if (focusCardTrigger(cards[idx])) return;
+    }
+  }
+  focusMainLandmark();
+}
 
 const HOLD_MS = 500;
 const HOLD_SLOP = 10;
 
 export function AnimeMenuHost({ phone }: { phone: boolean }) {
   const [menu, setMenu] = useState<Opened | null>(null);
+  const pendingRestoreRef = useRef<Opened | null>(null);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  useEffect(() => setMenu(null), [pathname]);
+  useEffect(() => {
+    pendingRestoreRef.current = null;
+    setMenu(null);
+  }, [pathname]);
+
+  // Restore focus AFTER AnimeMenu / ModalSurface unmounts and closes its <dialog>.
+  useLayoutEffect(() => {
+    if (!menu && pendingRestoreRef.current) {
+      const target = pendingRestoreRef.current;
+      pendingRestoreRef.current = null;
+      restoreCardFocus(target);
+    }
+  }, [menu]);
 
   useEffect(() => {
     const find = (t: EventTarget | null) => (t instanceof Element ? t.closest<HTMLElement>("[data-anime-id]") : null);
     const openFor = (el: HTMLElement, x: number, y: number, sheet: boolean) => {
       const media = registry.get(Number(el.dataset.animeId));
       if (!media) return false;
-      setMenu({ media, x, y, sheet, trigger: el });
+      const container = findCardContainer(el);
+      const cards = container ? [...container.querySelectorAll<HTMLElement>("[data-anime-id]")] : [];
+      const index = cards.indexOf(el);
+      setMenu({ media, x, y, sheet, trigger: el, container, index });
       return true;
     };
 
@@ -162,8 +220,8 @@ export function AnimeMenuHost({ phone }: { phone: boolean }) {
       key={`${menu.media.id}:${menu.x}:${menu.y}`}
       opened={menu}
       onClose={(refocus) => {
+        if (refocus) pendingRestoreRef.current = menu;
         setMenu(null);
-        if (refocus) menu.trigger.querySelector<HTMLElement>("a, button")?.focus();
       }}
     />
   );
@@ -206,13 +264,19 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
     setPos({ left, top, ready: true });
   }, [sheet, opened.x, opened.y]);
 
-  // Focus the first item once it's visible (hidden elements can't take focus).
-  useEffect(() => {
-    if (pos.ready) ref.current?.querySelector<HTMLElement>("[role^='menuitem']:not([disabled])")?.focus();
-  }, [pos.ready]);
+  // Focus the first item once it's visible (both desktop popup and mobile sheet).
+  useLayoutEffect(() => {
+    if (sheet) {
+      focusElement(ref.current?.querySelector<HTMLElement>("button:not([disabled])"));
+    } else if (pos.ready) {
+      ref.current?.querySelector<HTMLElement>("[role^='menuitem']:not([disabled])")?.focus();
+    }
+  }, [sheet, pos.ready]);
 
-  // Dismiss on outside press, scroll, resize, or leaving the window.
+  // Desktop popup: dismiss on outside press, scroll, resize, or leaving the window.
+  // Mobile sheet handles backdrop click and Escape natively via ModalSurface.
   useEffect(() => {
+    if (sheet) return;
     const outside = (e: Event) => {
       if (!ref.current?.contains(e.target as Node)) onClose();
     };
@@ -232,9 +296,9 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
       window.removeEventListener("resize", close);
       window.removeEventListener("blur", close);
     };
-  }, [onClose]);
+  }, [sheet, onClose]);
 
-  function onKeyDown(e: ReactKeyboardEvent) {
+  function onMenuKeyDown(e: ReactKeyboardEvent) {
     const items = [...(ref.current?.querySelectorAll<HTMLElement>("[role^='menuitem']:not([disabled])") ?? [])];
     const i = items.indexOf(document.activeElement as HTMLElement);
     const go = (n: number) => items[(n + items.length) % items.length]?.focus();
@@ -247,10 +311,49 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
     e.preventDefault();
   }
 
+  function onSheetKeyDown(e: ReactKeyboardEvent<HTMLDialogElement>) {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+    const items = [...(ref.current?.querySelectorAll<HTMLElement>("button:not([disabled])") ?? [])];
+    if (!items.length) return;
+    const i = items.indexOf(document.activeElement as HTMLElement);
+    const go = (n: number) => items[(n + items.length) % items.length]?.focus();
+    if (e.key === "ArrowDown") go(i < 0 ? 0 : i + 1);
+    else if (e.key === "ArrowUp") go(i < 0 ? items.length - 1 : i - 1);
+    else if (e.key === "Home") go(0);
+    else if (e.key === "End") go(items.length - 1);
+    e.preventDefault();
+  }
+
   // ── Actions ──
 
+  function watchForCardUnmount() {
+    const check = () => {
+      if (opened.trigger.isConnected) return false;
+      if (!document.activeElement || document.activeElement === document.body) {
+        restoreCardFocus(opened);
+      }
+      return true;
+    };
+    if (check()) return;
+    const observer = new MutationObserver(() => {
+      if (check()) cleanup();
+    });
+    const onInteract = () => cleanup();
+    const timer = window.setTimeout(() => cleanup(), 2000);
+    function cleanup() {
+      observer.disconnect();
+      window.clearTimeout(timer);
+      document.removeEventListener("pointerdown", onInteract, true);
+      document.removeEventListener("keydown", onInteract, true);
+    }
+    observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("pointerdown", onInteract, true);
+    document.addEventListener("keydown", onInteract, true);
+  }
+
   async function setStatus(status: MediaListStatus) {
-    onClose();
+    onClose(true);
+    watchForCardUnmount();
     const completing = status === "COMPLETED" && total != null;
     try {
       if (entry) {
@@ -272,7 +375,8 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
   }
 
   async function remove(e: MediaListEntry) {
-    onClose();
+    onClose(true);
+    watchForCardUnmount();
     const snapshot = { mediaId: media.id, status: e.status, progress: e.progress, score: e.score, notes: e.notes };
     try {
       await del.mutateAsync(e.id);
@@ -378,7 +482,7 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
           label="Copy title"
           sheet={sheet}
           onSelect={() => {
-            onClose();
+            onClose(true);
             void navigator.clipboard.writeText(title).then(
               () => toast("Copied the title."),
               () => toast("Couldn't copy the title.", { tone: "error" }),
@@ -397,14 +501,15 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
 
   if (sheet) {
     return (
-      <div className="fixed inset-0 z-[70]" onKeyDown={onKeyDown}>
-        <div className="absolute inset-0 bg-black/55 [animation:toki-step-in_160ms_ease-out_both]" onClick={() => onClose()} aria-hidden />
-        <div
-          ref={ref}
-          role="menu"
-          aria-label={title}
-          className="toki-step-in absolute inset-x-0 bottom-0 max-h-[85vh] overflow-y-auto rounded-t-xl border-t border-border bg-surface pb-[calc(env(safe-area-inset-bottom)+0.5rem)] pt-2"
-        >
+      <ModalSurface
+        open
+        onClose={() => onClose(true)}
+        label={title}
+        variant="sheet"
+        restoreFocus={false}
+        onKeyDown={onSheetKeyDown}
+      >
+        <div ref={ref}>
           <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-border" aria-hidden />
           {body}
           <div className="sticky bottom-0 bg-surface px-3 pb-1 pt-2">
@@ -417,7 +522,7 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
             </button>
           </div>
         </div>
-      </div>
+      </ModalSurface>
     );
   }
 
@@ -426,7 +531,7 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
       ref={ref}
       role="menu"
       aria-label={title}
-      onKeyDown={onKeyDown}
+      onKeyDown={onMenuKeyDown}
       onContextMenu={(e) => e.preventDefault()}
       style={{ left: pos.left, top: pos.top, visibility: pos.ready ? "visible" : "hidden" }}
       className="toki-step-in fixed z-[70] w-64 rounded-lg border border-border bg-surface p-1 shadow-xl shadow-black/50"
@@ -463,13 +568,14 @@ function Item({
   return (
     <button
       type="button"
-      role={checked === undefined ? "menuitem" : "menuitemradio"}
-      aria-checked={checked}
-      tabIndex={-1}
+      role={sheet ? undefined : checked === undefined ? "menuitem" : "menuitemradio"}
+      aria-checked={sheet ? undefined : checked}
+      aria-pressed={sheet && checked !== undefined ? checked : undefined}
+      tabIndex={sheet ? undefined : -1}
       onClick={onSelect}
       className={cn(
-        "flex w-full items-center gap-2.5 rounded-md text-left outline-none transition-colors duration-100",
-        sheet ? "h-11 px-2 text-[15px]" : "h-8 px-2.5 text-[13px]",
+        "flex w-full items-center gap-2.5 rounded-md text-left transition-colors duration-100",
+        sheet ? "h-11 px-2 text-[15px]" : "h-8 px-2.5 text-[13px] outline-none",
         danger
           ? "text-error hover:bg-error/10 focus-visible:bg-error/10"
           : "text-text hover:bg-surface-hover focus-visible:bg-surface-hover",
@@ -499,15 +605,15 @@ function StepButton({
   return (
     <button
       type="button"
-      role="menuitem"
-      tabIndex={-1}
+      role={big ? undefined : "menuitem"}
+      tabIndex={big ? undefined : -1}
       aria-label={label}
       title={label}
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        "flex items-center justify-center rounded-md border border-border text-text-secondary outline-none transition-colors hover:border-accent/50 hover:text-accent focus-visible:border-accent/50 focus-visible:text-accent disabled:pointer-events-none disabled:opacity-35",
-        big ? "size-10" : "size-7",
+        "flex items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:border-accent/50 hover:text-accent focus-visible:border-accent/50 focus-visible:text-accent disabled:pointer-events-none disabled:opacity-35",
+        big ? "size-10" : "size-7 outline-none",
       )}
     >
       <Icon className={big ? "size-4" : "size-3.5"} aria-hidden />
