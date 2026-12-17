@@ -469,11 +469,11 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
           spellCheck={false}
           autoComplete="off"
           className={cn(
-            "h-9 w-full border border-border bg-surface pl-9 text-[13px] pointer-coarse:h-11 text-text transition-[background-color,border-color,border-radius] duration-150 placeholder:text-text-muted",
+            "h-9 w-full border border-border-control bg-surface pl-9 text-[13px] pointer-coarse:h-11 text-text transition-[background-color,border-color,border-radius] duration-150 placeholder:text-text-muted",
             "hover:bg-surface-hover focus:bg-surface focus:outline-none focus-visible:outline-none",
             attached
-              ? "rounded-t-lg rounded-b-none border-text-muted/30"
-              : "rounded-lg focus:border-text-muted/40",
+              ? "rounded-t-lg rounded-b-none border-border-control"
+              : "rounded-lg focus:border-text-muted",
             compact ? "pr-9" : "pr-20",
           )}
         />
@@ -579,7 +579,7 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
 /** A keycap: quiet, slightly raised. */
 function Key({ children }: { children: ReactNode }) {
   return (
-    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-border bg-surface-active px-1 font-sans text-[10px] font-medium text-text-secondary shadow-[inset_0_-1px_0_rgb(0_0_0/0.35)]">
+    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-border-control bg-surface-active px-1 font-sans text-[10px] font-medium text-text-secondary shadow-[inset_0_-1px_0_rgb(0_0_0/0.35)]">
       {children}
     </kbd>
   );

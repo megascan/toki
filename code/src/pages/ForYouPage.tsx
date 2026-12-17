@@ -154,7 +154,7 @@ export function ForYouPage() {
               search={{ tab: "discovery" }}
               aria-label="Tune For you"
               title="Tune For you"
-              className="flex size-9 items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:bg-surface-hover hover:text-text pointer-coarse:size-11"
+              className="flex size-9 items-center justify-center rounded-md border border-border-control text-text-secondary transition-colors hover:bg-surface-hover hover:text-text pointer-coarse:size-11"
             >
               <SlidersHorizontal className="size-4" aria-hidden />
             </Link>
@@ -205,7 +205,7 @@ export function ForYouPage() {
                       <select
                         value={sort}
                         onChange={(e) => setSort(e.target.value as Sort)}
-                        className="h-8 rounded-md border border-border bg-surface px-2.5 text-[13px] text-text pointer-coarse:h-10"
+                        className="h-8 rounded-md border border-border-control bg-surface px-2.5 text-[13px] text-text pointer-coarse:h-10"
                       >
                         <option value="match">Best match</option>
                         <option value="newest">Newest found</option>
@@ -255,7 +255,7 @@ export function ForYouPage() {
                       <span
                         className={cn(
                           "text-xs tabular-nums",
-                          filter === key ? "text-accent/80" : "text-text-muted",
+                          filter === key ? "text-accent" : "text-text-muted",
                         )}
                       >
                         {count}

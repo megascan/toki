@@ -7,13 +7,14 @@
   --color-surface-hover: #25212c;
   --color-surface-active: #2b2633;
   --color-border: #302b38;
+  --color-border-control: #787086;
   --color-text: #f4f1f5;
   --color-text-secondary: #b8b2be;
-  --color-text-muted: #8a8494;
-  --color-accent: #f84982;
+  --color-text-muted: #9e98a8;
+  --color-accent: #ff70a0;
   --color-accent-fg: #1a0710;
   --color-success: #35c89a;
-  --color-error: #e95c73;
+  --color-error: #f5768a;
   --color-warning: #e7b65c;
   --color-info: #7d9be8;
   --radius-sm: 6px;
@@ -66,7 +67,7 @@
   textarea {
     color: var(--color-text);
     background-color: var(--color-bg);
-    border-color: var(--color-border);
+    border-color: var(--color-border-control);
   }
 
   input::placeholder,
@@ -272,15 +273,15 @@
   }
 
   .toki-field {
-    @apply w-full rounded-md border border-border bg-bg px-3 py-1.5 text-sm text-text;
+    @apply w-full rounded-md border border-border-control bg-bg px-3 py-1.5 text-sm text-text;
   }
 
   .toki-field-sm {
-    @apply rounded-md border border-border bg-bg px-2.5 py-1.5 text-sm tabular-nums text-text;
+    @apply rounded-md border border-border-control bg-bg px-2.5 py-1.5 text-sm tabular-nums text-text;
   }
 
   .toki-btn {
-    @apply rounded-md border border-border px-3 py-1.5 text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-50;
+    @apply rounded-md border border-border-control px-3 py-1.5 text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-50;
   }
 
   .toki-btn-primary {
@@ -322,7 +323,7 @@
     background: linear-gradient(
       to right,
       var(--color-text) var(--fill, 0%),
-      rgb(255 255 255 / 0.25) var(--fill, 0%)
+      rgb(255 255 255 / 0.4) var(--fill, 0%)
     );
   }
   .toki-range::-webkit-slider-thumb {
@@ -339,7 +340,7 @@
     background: linear-gradient(
       to right,
       var(--color-text) var(--fill, 0%),
-      rgb(255 255 255 / 0.25) var(--fill, 0%)
+      rgb(255 255 255 / 0.4) var(--fill, 0%)
     );
   }
   .toki-range::-moz-range-thumb {

@@ -92,7 +92,7 @@ export function ListCard({
         <div className="mt-3 space-y-4 border-t border-border px-4 py-4">
           <Field label="Progress">
             <div className="flex items-center gap-3">
-              <div className="flex h-9 items-center overflow-hidden rounded-md bg-bg ring-1 ring-border pointer-coarse:h-11">
+              <div className="flex h-9 items-center overflow-hidden rounded-md bg-bg ring-1 ring-border-control pointer-coarse:h-11">
                 <StepButton
                   label="One episode fewer"
                   disabled={busy || watched <= 0}
@@ -252,7 +252,7 @@ function ScoreInput({
               "flex h-9 flex-1 items-center justify-center gap-1.5 rounded-md text-xs font-medium ring-1 transition-colors pointer-coarse:h-11",
               value === v
                 ? "bg-accent/12 text-accent ring-accent/40"
-                : "text-text-secondary ring-border hover:bg-surface-hover",
+                : "text-text-secondary ring-border-control hover:bg-surface-hover",
             )}
           >
             <Icon className="size-4" aria-hidden />
@@ -285,7 +285,7 @@ function ScoreInput({
                   ? ""
                   : n <= value
                     ? "bg-accent"
-                    : "bg-bg ring-1 ring-border hover:bg-surface-hover",
+                    : "bg-bg ring-1 ring-border-control hover:bg-surface-hover",
               )}
             >
               {format === "POINT_5" ? (

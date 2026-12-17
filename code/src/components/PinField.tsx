@@ -62,8 +62,8 @@ export function PinField({
               invalid
                 ? "border-error"
                 : i === value.length
-                  ? "border-border group-focus-within:border-accent group-focus-within:ring-2 group-focus-within:ring-accent/40"
-                  : "border-border",
+                  ? "border-border-control group-focus-within:border-accent group-focus-within:ring-2 group-focus-within:ring-accent/40"
+                  : "border-border-control",
               disabled && "opacity-50",
             )}
           >
