@@ -129,8 +129,6 @@ export const ANILIST_REDIRECT_URI = "toki://auth/callback";
 export const ANILIST_PIN_CLIENT_ID =
   (import.meta.env.VITE_ANILIST_PIN_CLIENT_ID as string | undefined)?.trim() || null;
 
-export const ANILIST_PIN_REDIRECT_URI = "https://anilist.co/api/v2/oauth/pin";
-
 export function buildAuthorizeUrl(clientId = ANILIST_CLIENT_ID): string {
   const params = new URLSearchParams({
     client_id: clientId,
