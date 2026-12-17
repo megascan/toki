@@ -366,12 +366,109 @@ struct CapturedPlayArgs {
     skip_args: Vec<String>,
 }
 
-/// mpv flags ani-skip emits (via ani-cli `--skip`). Only these are forwarded
-/// to Toki's mpv, so the frontend can't smuggle arbitrary options through.
+/// Candidate mpv user scripts directories where `ani-skip`'s `skip.lua` may live.
+fn trusted_mpv_scripts_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(mpv_home) = std::env::var_os("MPV_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(mpv_home).join("scripts"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(xdg).join("mpv").join("scripts"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(home).join(".config").join("mpv").join("scripts"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(appdata).join("mpv").join("scripts"));
+        }
+    }
+    dirs
+}
+
+fn validate_skip_script(raw_path: &str) -> Option<String> {
+    if raw_path.is_empty() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(raw_path).ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    if canonical.file_name().and_then(|n| n.to_str()) != Some("skip.lua") {
+        return None;
+    }
+    let in_trusted_dir = trusted_mpv_scripts_dirs().into_iter().any(|dir| {
+        std::fs::canonicalize(dir)
+            .map(|canon_dir| canonical.starts_with(&canon_dir) && canonical != canon_dir)
+            .unwrap_or(false)
+    });
+    if !in_trusted_dir {
+        return None;
+    }
+    Some(format!("--script={}", canonical.display()))
+}
+
+fn validate_chapters_file(raw_path: &str) -> Option<String> {
+    if raw_path.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw_path);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let canon_temp = std::fs::canonicalize(std::env::temp_dir()).ok()?;
+    if !canonical.is_file() || !canonical.starts_with(&canon_temp) || canonical == canon_temp {
+        return None;
+    }
+    Some(format!("--chapters-file={}", canonical.display()))
+}
+
+fn validate_script_opts(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ',' | '=' | '-'))
+    {
+        return None;
+    }
+    for entry in value.split(',') {
+        let (key, val) = entry.split_once('=')?;
+        if !key.starts_with("skip-") || key.len() <= "skip-".len() || val.is_empty() {
+            return None;
+        }
+    }
+    Some(format!("--script-opts={value}"))
+}
+
+/// Strictly validate an mpv flag emitted by ani-skip (via ani-cli `--skip`).
+/// Returns the canonicalized/validated flag string if allowed, or `None` to drop it.
+fn validate_skip_flag(arg: &str) -> Option<String> {
+    if let Some(path) = arg.strip_prefix("--script=") {
+        return validate_skip_script(path);
+    }
+    if let Some(path) = arg.strip_prefix("--chapters-file=") {
+        return validate_chapters_file(path);
+    }
+    if let Some(opts) = arg.strip_prefix("--script-opts=") {
+        return validate_script_opts(opts);
+    }
+    None
+}
+
+/// mpv flags ani-skip emits (via ani-cli `--skip`). Only strictly validated
+/// flags are forwarded to Toki's mpv, so the frontend or a tampered resolver
+/// can't smuggle arbitrary scripts or options through.
+#[cfg(test)]
 fn is_skip_flag(arg: &str) -> bool {
-    ["--chapters-file=", "--script-opts=", "--script="]
-        .iter()
-        .any(|p| arg.starts_with(p))
+    validate_skip_flag(arg).is_some()
 }
 
 fn parse_captured_mpv_args(text: &str) -> CapturedPlayArgs {
@@ -401,8 +498,8 @@ fn parse_captured_mpv_args(text: &str) -> CapturedPlayArgs {
             out.matched_title = Some(v.to_string());
             continue;
         }
-        if is_skip_flag(line) {
-            out.skip_args.push(line.to_string());
+        if let Some(validated) = validate_skip_flag(line) {
+            out.skip_args.push(validated);
             continue;
         }
         if line.starts_with('-') {
@@ -1393,7 +1490,7 @@ pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
     if let Some(audio) = args.audio_url.as_deref().and_then(http_url) {
         cmd.arg(format!("--audio-file={audio}"));
     }
-    for extra in args.mpv_extra_args.iter().filter(|a| is_skip_flag(a)) {
+    for extra in args.mpv_extra_args.iter().filter_map(|a| validate_skip_flag(a)) {
         cmd.arg(extra);
     }
     if let Some(start) = args.start.filter(|s| s.is_finite() && *s > 0.0) {
@@ -1584,22 +1681,173 @@ https://hls.example/index.m3u8
         assert!(c.skip_args.is_empty());
     }
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     #[test]
     fn captures_only_ani_skip_flags() {
-        let sample = r#"
---chapters-file=/tmp/ani-skip.chapters
---script-opts=skip-skip_chapters=op
---script=/home/u/.config/mpv/scripts/skip.lua
---no-terminal
---referrer=https://example.com/
-https://hls.example/index.m3u8
-"#;
-        let c = parse_captured_mpv_args(sample);
-        assert_eq!(c.skip_args.len(), 3);
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let base = std::env::temp_dir().join(format!(
+            "toki-skip-flag-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let scripts_dir = base.join("mpv-home").join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        let valid_chapters = base.join("ani-skip.chapters");
+        std::fs::write(&valid_chapters, ";FFMETADATA1\n").unwrap();
+
+        let valid_script = scripts_dir.join("skip.lua");
+        std::fs::write(&valid_script, "-- valid skip.lua\n").unwrap();
+
+        let wrong_name_script = scripts_dir.join("evil.lua");
+        std::fs::write(&wrong_name_script, "-- evil\n").unwrap();
+
+        let marker_script = std::env::temp_dir().join("toki-marker-script.lua");
+        std::fs::write(&marker_script, "-- marker\n").unwrap();
+
+        let _mpv_home = EnvGuard::set("MPV_HOME", base.join("mpv-home"));
+
+        let sample = format!(
+            "\n--chapters-file={}\n--script-opts=skip-skip_chapters=op,skip-op_start=12.5\n--script={}\n--script=/tmp/toki-marker-script.lua\n--script={}\n--script=~/.config/mpv/scripts/../../tmp/x.lua\n--script={}/../../toki-marker-script.lua\n--script-opts=osc-layout=box\n--script-opts=skip-op=1,osc-x=2\n--script-opts=skip-op=1;rm -rf /\n--chapters-file=/etc/hosts\n--no-terminal\n--referrer=https://example.com/\nhttps://hls.example/index.m3u8\n",
+            valid_chapters.display(),
+            valid_script.display(),
+            wrong_name_script.display(),
+            scripts_dir.display(),
+        );
+        let c = parse_captured_mpv_args(&sample);
+        assert_eq!(c.skip_args.len(), 3, "got: {:?}", c.skip_args);
         assert!(c.skip_args.iter().all(|a| is_skip_flag(a)));
         assert_eq!(c.url.as_deref(), Some("https://hls.example/index.m3u8"));
+
+        // Negative cases for individual flags
         assert!(!is_skip_flag("--no-terminal"));
         assert!(!is_skip_flag("--input-ipc-server=/tmp/x"));
+        assert!(!is_skip_flag(&format!("--script={}", marker_script.display())));
+        assert!(!is_skip_flag(&format!("--script={}", wrong_name_script.display())));
+        assert!(!is_skip_flag("--script=~/.config/mpv/scripts/../../tmp/x.lua"));
+        assert!(!is_skip_flag(&format!(
+            "--script={}/../../{}",
+            scripts_dir.display(),
+            marker_script.file_name().unwrap().to_string_lossy()
+        )));
+        assert!(!is_skip_flag("--script-opts="));
+        assert!(!is_skip_flag("--script-opts=osc-layout=box"));
+        assert!(!is_skip_flag("--script-opts=skip-=1"));
+        assert!(!is_skip_flag("--script-opts=skip-op="));
+        assert!(!is_skip_flag("--script-opts=skip-op=1,"));
+        assert!(!is_skip_flag("--script-opts=skip-op=1,other-opt=2"));
+        assert!(!is_skip_flag("--script-opts=skip-op=1;id"));
+        assert!(!is_skip_flag("--chapters-file="));
+        // Non-temp regular file must be rejected
+        let non_temp = std::env::current_dir().unwrap().join("Cargo.toml");
+        if non_temp.is_file() {
+            assert!(!is_skip_flag(&format!("--chapters-file={}", non_temp.display())));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlinked chapters file inside temp_dir must be rejected
+            let sym_chapters = base.join("sym.chapters");
+            symlink(&valid_chapters, &sym_chapters).unwrap();
+            assert!(!is_skip_flag(&format!("--chapters-file={}", sym_chapters.display())));
+
+            // Symlinked skip.lua pointing outside scripts dir must be rejected
+            let sym_dir = base.join("sym-mpv-home").join("scripts");
+            std::fs::create_dir_all(&sym_dir).unwrap();
+            let sym_script = sym_dir.join("skip.lua");
+            symlink(&marker_script, &sym_script).unwrap();
+            let _sym_home = EnvGuard::set("MPV_HOME", base.join("sym-mpv-home"));
+            assert!(!is_skip_flag(&format!("--script={}", sym_script.display())));
+        }
+
+        let _ = std::fs::remove_file(&marker_script);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_play_drops_untrusted_script_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let base = std::env::temp_dir().join(format!(
+            "toki-player-play-repro-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let argv_log = base.join("mpv-argv.log");
+        let marker_script = std::env::temp_dir().join("toki-marker-script.lua");
+        std::fs::write(&marker_script, "-- marker\n").unwrap();
+
+        let stub_mpv = bin_dir.join("mpv");
+        let stub_body = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"mpv 0.38.0-stub\"\n  exit 0\nfi\nout='{}'\n: > \"$out\"\nfor a in \"$@\"; do\n  printf '%s\\n' \"$a\" >> \"$out\"\n  case \"$a\" in\n    --input-ipc-server=*) : > \"${{a#--input-ipc-server=}}\" ;;\n  esac\ndone\nsleep 0.2\n",
+            argv_log.display()
+        );
+        std::fs::write(&stub_mpv, stub_body).unwrap();
+        let mut perms = std::fs::metadata(&stub_mpv).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_mpv, perms).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let _path_guard = EnvGuard::set("PATH", format!("{}:{orig_path}", bin_dir.display()));
+
+        let args = PlayArgs {
+            url: "https://example.invalid/stream.m3u8".to_string(),
+            subtitle_url: None,
+            audio_url: None,
+            referrer: None,
+            title: Some("Verify Test".to_string()),
+            mpv_extra_args: vec![
+                "--script=/tmp/toki-marker-script.lua".to_string(),
+                "--script-opts=skip-skip_chapters=op".to_string(),
+            ],
+            start: None,
+        };
+        let _ = player_play(args);
+        let _ = player_stop();
+
+        let captured = std::fs::read_to_string(&argv_log).unwrap_or_default();
+        assert!(
+            !captured.lines().any(|l| l == "--script=/tmp/toki-marker-script.lua"),
+            "untrusted --script flag leaked into mpv argv:\n{captured}"
+        );
+        assert!(
+            captured.lines().any(|l| l == "--script-opts=skip-skip_chapters=op"),
+            "valid --script-opts flag should be preserved in mpv argv:\n{captured}"
+        );
+
+        let _ = std::fs::remove_file(&marker_script);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
