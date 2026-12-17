@@ -109,6 +109,7 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static PROFILES: Mutex<Vec<HostProfile>> = Mutex::new(Vec::new());
+static RESUME_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -590,18 +591,18 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
         // Resume points are personal: the key comes from the pairing, never the phone.
         "resume_get" => {
             let key = resume_key(profile_id, arg(&args, "mediaId")?);
-            Ok(player_store()?.get(&key).unwrap_or(Value::Null))
+            let _guard = RESUME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(read_resume_value(player_store()?.get(&key)))
         }
         "resume_set" => {
             let key = resume_key(profile_id, arg(&args, "mediaId")?);
+            let _guard = RESUME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let store = player_store()?;
-            match args.get("point") {
-                Some(p @ Value::Object(_)) => store.set(key, p.clone()),
-                _ => {
-                    store.delete(&key);
-                }
+            let existing = store.get(&key);
+            if let Some(next) = apply_resume_write(existing.as_ref(), args.get("point"), args.get("updatedAt"))? {
+                store.set(key, next);
+                store.save().map_err(|e| e.to_string())?;
             }
-            store.save().map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
         _ => Err(format!("`{cmd}` isn't available from another device")),
@@ -616,6 +617,93 @@ fn is_map_key(key: &str) -> bool {
 /// Same key lib/player/resume.ts uses on the computer.
 fn resume_key(profile_id: u64, media_id: u64) -> String {
     format!("resume:{profile_id}:{media_id}")
+}
+
+fn non_neg_num(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as f64
+}
+
+/// Validate a stored or incoming resume point (returning `None` for tombstones or invalid data).
+fn normalize_resume_point(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    if obj.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let episode = obj.get("episode").and_then(non_neg_num).filter(|n| *n >= 1.0)?;
+    let at = obj.get("at").and_then(non_neg_num)?;
+    let duration = match obj.get("duration") {
+        None | Some(Value::Null) => 0.0,
+        Some(d) => non_neg_num(d)?,
+    };
+    let updated_at = match obj.get("updatedAt") {
+        None | Some(Value::Null) => 0.0,
+        Some(u) => non_neg_num(u)?,
+    };
+    Some(json!({
+        "episode": episode,
+        "at": at,
+        "duration": duration,
+        "updatedAt": updated_at,
+    }))
+}
+
+/// Tombstones and malformed records are transparent to `resume_get` callers.
+fn read_resume_value(stored: Option<Value>) -> Value {
+    stored.as_ref().and_then(normalize_resume_point).unwrap_or(Value::Null)
+}
+
+fn stored_meta(v: &Value) -> Option<(f64, bool)> {
+    let obj = v.as_object()?;
+    let deleted = obj.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+    if deleted {
+        let ts = obj.get("updatedAt").and_then(non_neg_num)?;
+        return Some((ts, true));
+    }
+    let normalized = normalize_resume_point(v)?;
+    let ts = normalized.get("updatedAt").and_then(non_neg_num)?;
+    Some((ts, false))
+}
+
+/// Apply last-write-wins timestamp and delete-tombstone semantics.
+/// Returns `Ok(Some(value))` when the store should be updated, or `Ok(None)` when stale.
+fn apply_resume_write(
+    existing: Option<&Value>,
+    point: Option<&Value>,
+    delete_updated_at: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    let existing_meta = existing.and_then(stored_meta);
+    match point {
+        Some(p @ Value::Object(_)) => {
+            let normalized = normalize_resume_point(p).ok_or_else(|| "invalid resume point".to_string())?;
+            let incoming_ts = normalized.get("updatedAt").and_then(non_neg_num).unwrap_or(0.0);
+            if let Some((prev_ts, prev_deleted)) = existing_meta {
+                if incoming_ts < prev_ts || (prev_deleted && incoming_ts == prev_ts) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(normalized))
+        }
+        None | Some(Value::Null) => {
+            let delete_ts = match delete_updated_at {
+                None | Some(Value::Null) => now_ms(),
+                Some(v) => non_neg_num(v).ok_or_else(|| "invalid updatedAt".to_string())?,
+            };
+            if let Some((prev_ts, _)) = existing_meta {
+                if delete_ts < prev_ts {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(json!({ "deleted": true, "updatedAt": delete_ts })))
+        }
+        _ => Err("invalid resume point".into()),
+    }
 }
 
 fn player_store() -> Result<Arc<tauri_plugin_store::Store<tauri::Wry>>, String> {
@@ -819,5 +907,44 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[test]
+    fn resume_lww_and_tombstones() {
+        // Initial valid write succeeds.
+        let p1 = json!({ "episode": 2, "at": 120, "duration": 1440, "updatedAt": 2000 });
+        let stored = apply_resume_write(None, Some(&p1), None).unwrap().expect("initial write");
+        assert_eq!(read_resume_value(Some(stored.clone()))["at"], json!(120.0));
+
+        // Older write does not overwrite newer write.
+        let older = json!({ "episode": 2, "at": 90, "duration": 1440, "updatedAt": 1500 });
+        assert!(apply_resume_write(Some(&stored), Some(&older), None).unwrap().is_none());
+
+        // Older delete does not overwrite newer write.
+        assert!(apply_resume_write(Some(&stored), Some(&Value::Null), Some(&json!(1500))).unwrap().is_none());
+
+        // Newer delete writes a tombstone that is transparent to resume_get.
+        let tomb = apply_resume_write(Some(&stored), Some(&Value::Null), Some(&json!(3000)))
+            .unwrap()
+            .expect("tombstone");
+        assert_eq!(tomb["deleted"], json!(true));
+        assert_eq!(read_resume_value(Some(tomb.clone())), Value::Null);
+
+        // Older or same-timestamp write cannot resurrect a deleted entry.
+        let stale_after_del = json!({ "episode": 2, "at": 200, "duration": 1440, "updatedAt": 2500 });
+        assert!(apply_resume_write(Some(&tomb), Some(&stale_after_del), None).unwrap().is_none());
+        let same_ts_after_del = json!({ "episode": 2, "at": 200, "duration": 1440, "updatedAt": 3000 });
+        assert!(apply_resume_write(Some(&tomb), Some(&same_ts_after_del), None).unwrap().is_none());
+
+        // Strictly newer write supersedes the tombstone.
+        let newer = json!({ "episode": 3, "at": 60, "duration": 1440, "updatedAt": 4000 });
+        let applied = apply_resume_write(Some(&tomb), Some(&newer), None).unwrap().expect("newer write");
+        assert_eq!(read_resume_value(Some(applied))["episode"], json!(3.0));
+
+        // Invalid points are rejected.
+        let neg = json!({ "episode": 1, "at": -5, "duration": 100, "updatedAt": 5000 });
+        assert!(apply_resume_write(None, Some(&neg), None).is_err());
+        let zero_ep = json!({ "episode": 0, "at": 50, "duration": 100, "updatedAt": 5000 });
+        assert!(apply_resume_write(None, Some(&zero_ep), None).is_err());
     }
 }

@@ -33,11 +33,63 @@ function key(mediaId: number): string | null {
   return profile == null ? null : `resume:${profile}:${mediaId}`;
 }
 
-function valid(v: unknown): ResumePoint | null {
-  const r = v as Partial<ResumePoint> | null;
-  return r && typeof r.episode === "number" && typeof r.at === "number"
-    ? { episode: r.episode, at: r.at, duration: r.duration ?? 0, updatedAt: r.updatedAt ?? 0 }
-    : null;
+type ResumeTombstone = {
+  deleted: true;
+  updatedAt: number;
+};
+
+type StoredResume = ResumePoint | ResumeTombstone;
+
+function isFiniteNonNeg(n: unknown): n is number {
+  return typeof n === "number" && Number.isFinite(n) && n >= 0;
+}
+
+export function valid(v: unknown): ResumePoint | null {
+  if (!v || typeof v !== "object") return null;
+  const r = v as Partial<ResumePoint> & { deleted?: unknown };
+  if (r.deleted) return null;
+  if (!isFiniteNonNeg(r.episode) || r.episode < 1 || !isFiniteNonNeg(r.at)) return null;
+  const duration = r.duration ?? 0;
+  const updatedAt = r.updatedAt ?? 0;
+  if (!isFiniteNonNeg(duration) || !isFiniteNonNeg(updatedAt)) return null;
+  return { episode: r.episode, at: r.at, duration, updatedAt };
+}
+
+function parseStored(v: unknown): StoredResume | null {
+  if (!v || typeof v !== "object") return null;
+  const r = v as { deleted?: unknown; updatedAt?: unknown };
+  if (r.deleted === true) {
+    return isFiniteNonNeg(r.updatedAt) ? { deleted: true, updatedAt: r.updatedAt } : null;
+  }
+  return valid(v);
+}
+
+function shouldApplyWrite(existing: StoredResume | null, incoming: StoredResume): boolean {
+  if (!existing) return true;
+  if (incoming.updatedAt < existing.updatedAt) return false;
+  if ("deleted" in existing && !("deleted" in incoming) && incoming.updatedAt === existing.updatedAt) {
+    return false;
+  }
+  return true;
+}
+
+const writeQueues = new Map<string, Promise<void>>();
+
+function enqueueWrite(queueKey: string, task: () => Promise<void>): Promise<void> {
+  const prev = writeQueues.get(queueKey) ?? Promise.resolve();
+  const run = prev.then(task);
+  const cleanup = run
+    .then(
+      () => undefined,
+      () => undefined,
+    )
+    .then(() => {
+      if (writeQueues.get(queueKey) === cleanup) {
+        writeQueues.delete(queueKey);
+      }
+    });
+  writeQueues.set(queueKey, cleanup);
+  return run;
 }
 
 export async function getResume(mediaId: number): Promise<ResumePoint | null> {
@@ -53,26 +105,46 @@ export async function getResume(mediaId: number): Promise<ResumePoint | null> {
 }
 
 /** `null` forgets it (episode finished or marked watched). */
-export async function setResume(mediaId: number, point: ResumePoint | null): Promise<void> {
-  try {
+export async function setResume(mediaId: number, point: ResumePoint | null, updatedAt?: number): Promise<void> {
+  const normalized = point === null ? null : valid(point);
+  if (point !== null && !normalized) {
+    throw new Error("Invalid resume point");
+  }
+  const deleteTs = updatedAt ?? Date.now();
+  if (point === null && !isFiniteNonNeg(deleteTs)) {
+    throw new Error("Invalid resume timestamp");
+  }
+  const incoming: StoredResume = normalized ?? { deleted: true, updatedAt: deleteTs };
+  const k = key(mediaId);
+  const queueKey = k ?? `resume:remote:${mediaId}`;
+
+  return enqueueWrite(queueKey, async () => {
     if (inRemote()) {
-      await remoteInvoke("resume_set", { mediaId, point });
+      await remoteInvoke("resume_set", {
+        mediaId,
+        point: normalized,
+        updatedAt: incoming.updatedAt,
+      });
       return;
     }
-    const k = key(mediaId);
     if (!k) return;
     if (!inTauri()) {
-      if (point) localStorage.setItem(LS_PREFIX + k, JSON.stringify(point));
-      else localStorage.removeItem(LS_PREFIX + k);
+      let existing: StoredResume | null = null;
+      try {
+        existing = parseStored(JSON.parse(localStorage.getItem(LS_PREFIX + k) ?? "null"));
+      } catch {
+        existing = null;
+      }
+      if (!shouldApplyWrite(existing, incoming)) return;
+      localStorage.setItem(LS_PREFIX + k, JSON.stringify(incoming));
       return;
     }
     const store = await Store.load(STORE);
-    if (point) await store.set(k, point);
-    else await store.delete(k);
+    const existing = parseStored(await store.get(k));
+    if (!shouldApplyWrite(existing, incoming)) return;
+    await store.set(k, incoming);
     await store.save();
-  } catch {
-    // best-effort
-  }
+  });
 }
 
 /** What to remember for a position report, or null when there's nothing worth resuming. */
@@ -100,9 +172,22 @@ export function useResume(mediaId: number | null | undefined) {
 
 export function useSetResume() {
   const qc = useQueryClient();
-  return async (mediaId: number, point: ResumePoint | null) => {
-    qc.setQueryData(resumeQueryKey(mediaId), point);
-    await setResume(mediaId, point);
+  return async (mediaId: number, point: ResumePoint | null, updatedAt?: number) => {
+    const qk = resumeQueryKey(mediaId);
+    const previous = qc.getQueryData<ResumePoint | null>(qk);
+    const ts = point ? point.updatedAt : (updatedAt ?? Date.now());
+    const staleAgainstCache = previous != null && ts < previous.updatedAt;
+    if (!staleAgainstCache) {
+      qc.setQueryData(qk, point);
+    }
+    try {
+      await setResume(mediaId, point, ts);
+    } catch (err) {
+      if (!staleAgainstCache) {
+        qc.setQueryData(qk, previous);
+      }
+      throw err;
+    }
   };
 }
 
