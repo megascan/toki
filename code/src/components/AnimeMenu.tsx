@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 import { Cover, LIST_STATUSES } from "@/components/anime";
 import { ModalSurface } from "@/components/ModalSurface";
-import { mediaDisplayTitle } from "@/lib/anilist/api";
+import { mediaDisplayTitle, sanitizeAniListUrl } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
 import { useBumpProgress, useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
 import type { Media, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
@@ -459,7 +459,7 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
           sheet={sheet}
           onSelect={() => {
             onClose();
-            void openExternal(media.siteUrl ?? `https://anilist.co/anime/${media.id}`);
+            void openExternal(sanitizeAniListUrl(media.siteUrl) ?? `https://anilist.co/anime/${media.id}`);
           }}
         />
         <Item
@@ -559,8 +559,8 @@ function Item({
       tabIndex={sheet ? undefined : -1}
       onClick={onSelect}
       className={cn(
-        "flex w-full items-center gap-2.5 rounded-md text-left transition-colors duration-100",
-        sheet ? "h-11 px-2 text-[15px]" : "h-8 px-2.5 text-[13px] outline-none",
+        "flex w-full items-center gap-2.5 rounded-md text-left transition-colors duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
+        sheet ? "h-11 px-2 text-[15px]" : "h-8 px-2.5 text-[13px]",
         danger
           ? "text-error hover:bg-error/10 focus-visible:bg-error/10"
           : "text-text hover:bg-surface-hover focus-visible:bg-surface-hover",
@@ -598,7 +598,7 @@ function StepButton({
       onClick={onClick}
       className={cn(
         "flex items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:border-accent/50 hover:text-accent focus-visible:border-accent/50 focus-visible:text-accent disabled:pointer-events-none disabled:opacity-35",
-        big ? "size-10" : "size-7 outline-none",
+        big ? "size-10" : "size-7",
       )}
     >
       <Icon className={big ? "size-4" : "size-3.5"} aria-hidden />
