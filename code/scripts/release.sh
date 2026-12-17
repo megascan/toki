@@ -4,8 +4,6 @@
 #   scripts/release.sh                 run tests, then build
 #   scripts/release.sh --skip-tests    build without running tests (or SKIP_TESTS=1)
 #   scripts/release.sh run             run tests, build, then launch
-#   scripts/release.sh run dmabuf      run tests, build, then launch with WebKit's DMA-BUF renderer on
-#                                      (overrides the Wayland workaround in src-tauri/src/lib.rs)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -37,9 +35,5 @@ ln -sfn "$PWD/$bin" "$HOME/.local/bin/toki"
 echo "Linked ~/.local/bin/toki -> $PWD/$bin"
 
 if [[ "${args[0]:-}" == "run" ]]; then
-  if [[ "${args[1]:-}" == "dmabuf" ]]; then
-    export WEBKIT_DISABLE_DMABUF_RENDERER=0
-    echo "Running with WEBKIT_DISABLE_DMABUF_RENDERER=0"
-  fi
   exec "$bin"
 fi
