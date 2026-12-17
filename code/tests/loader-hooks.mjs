@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
@@ -10,10 +10,12 @@ function resolveWithExtension(basePath) {
     basePath,
     `${basePath}.ts`,
     `${basePath}.tsx`,
+    `${basePath}.js`,
+    `${basePath}.mjs`,
     path.join(basePath, "index.ts"),
     path.join(basePath, "index.tsx"),
   ]) {
-    if (existsSync(candidate)) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
       return pathToFileURL(candidate).href;
     }
   }
