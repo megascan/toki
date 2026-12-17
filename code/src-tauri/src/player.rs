@@ -627,15 +627,45 @@ fn resolve_from_debug(
     )
 }
 
-#[tauri::command(async)]
-pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
-    let query = args.query.trim();
+fn validate_query(raw: &str) -> Result<&str, String> {
+    let query = raw.trim();
     if query.is_empty() {
         return Err("Empty search query".into());
     }
+    if query.starts_with('-') {
+        return Err("Search query cannot start with '-'".into());
+    }
+    if query.bytes().any(|b| b.is_ascii_control()) {
+        return Err("Search query cannot contain control characters".into());
+    }
+    Ok(query)
+}
+
+fn validate_quality(raw: Option<&str>) -> Result<String, String> {
+    let Some(raw) = raw else {
+        return Ok("best".to_string());
+    };
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("Quality cannot contain control characters".into());
+    }
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized == "best" || normalized == "worst" {
+        return Ok(normalized);
+    }
+    let digits = normalized.strip_suffix('p').unwrap_or(&normalized);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(normalized);
+    }
+    Err(format!("Invalid quality: {raw:?}"))
+}
+
+#[tauri::command(async)]
+pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
+    let query = validate_query(&args.query)?;
     if args.episode == 0 {
         return Err("Episode must be >= 1".into());
     }
+    let quality = validate_quality(args.quality.as_deref())?;
 
     let ani = resolve_ani_cli(args.ani_cli_path.as_deref())?;
 
@@ -643,14 +673,13 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         return Err("fzf not found — ani-cli requires it even for non-interactive resolve".into());
     }
 
-    let quality = args.quality.as_deref().unwrap_or("best");
     // ani-cli dies outright when --skip is set and ani-skip is missing, so
     // degrade to no-skip rather than failing the whole resolve.
     let skip = args.skip.unwrap_or(false) && find_on_path("ani-skip").is_some();
     let target = AniTarget {
         ani: &ani,
         query,
-        quality,
+        quality: &quality,
         select_nth: args.select_nth,
         dub: args.dub.unwrap_or(false),
     };
@@ -1582,7 +1611,32 @@ pub struct IpcResult {
     pub raw: serde_json::Value,
 }
 
+fn validate_ipc_command(command: &[serde_json::Value]) -> Result<(), String> {
+    if command.is_empty() {
+        return Err("empty IPC command".into());
+    }
+    if command.len() != 2 {
+        return Err(format!(
+            "disallowed IPC command arity: expected 2 elements, got {}",
+            command.len()
+        ));
+    }
+    let Some(cmd) = command[0].as_str() else {
+        return Err("IPC command name must be a string".into());
+    };
+    let Some(arg) = command[1].as_str() else {
+        return Err("IPC command argument must be a string".into());
+    };
+    match (cmd, arg) {
+        ("cycle", "pause") | ("get_property", "time-pos" | "duration" | "pause") => Ok(()),
+        ("cycle", other) => Err(format!("disallowed IPC cycle target: {other}")),
+        ("get_property", other) => Err(format!("disallowed IPC property: {other}")),
+        (other, _) => Err(format!("disallowed IPC command: {other}")),
+    }
+}
+
 fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Value, String> {
+    validate_ipc_command(command)?;
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
@@ -1610,9 +1664,7 @@ fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Va
 
 #[tauri::command(async)]
 pub fn player_ipc(args: IpcArgs) -> Result<IpcResult, String> {
-    if args.command.is_empty() {
-        return Err("empty IPC command".into());
-    }
+    validate_ipc_command(&args.command)?;
     let slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
     let path = slot
         .as_ref()
@@ -2277,6 +2329,127 @@ https://ic.example/a/sub.jpeg
     }
 
     #[test]
+    fn validate_query_rejects_leading_dash_and_control_chars() {
+        assert_eq!(validate_query("naruto").unwrap(), "naruto");
+        assert_eq!(validate_query("  Re:ZERO -Starting Life-  ").unwrap(), "Re:ZERO -Starting Life-");
+        assert_eq!(validate_query("86").unwrap(), "86");
+
+        assert!(validate_query("").is_err());
+        assert!(validate_query("   ").is_err());
+        assert!(validate_query("--version").is_err());
+        assert!(validate_query("-d").is_err());
+        assert!(validate_query("  -q").is_err());
+        assert!(validate_query("naruto\n--vlc").is_err());
+        assert!(validate_query("naruto\r--vlc").is_err());
+        assert!(validate_query("naruto\0").is_err());
+        assert!(validate_query("naruto\x1b").is_err());
+    }
+
+    #[test]
+    fn validate_quality_enforces_allowlist() {
+        assert_eq!(validate_quality(None).unwrap(), "best");
+        assert_eq!(validate_quality(Some("best")).unwrap(), "best");
+        assert_eq!(validate_quality(Some("worst")).unwrap(), "worst");
+        assert_eq!(validate_quality(Some("  BEST  ")).unwrap(), "best");
+        assert_eq!(validate_quality(Some("1080")).unwrap(), "1080");
+        assert_eq!(validate_quality(Some("720p")).unwrap(), "720p");
+        assert_eq!(validate_quality(Some(" 720P ")).unwrap(), "720p");
+        assert_eq!(validate_quality(Some("480")).unwrap(), "480");
+        assert_eq!(validate_quality(Some("360p")).unwrap(), "360p");
+
+        assert!(validate_quality(Some("")).is_err());
+        assert!(validate_quality(Some("   ")).is_err());
+        assert!(validate_quality(Some("p")).is_err());
+        assert!(validate_quality(Some("--vlc")).is_err());
+        assert!(validate_quality(Some("-U")).is_err());
+        assert!(validate_quality(Some("1080pp")).is_err());
+        assert!(validate_quality(Some("1080 --vlc")).is_err());
+        assert!(validate_quality(Some("best\n")).is_err());
+    }
+
+    #[test]
+    fn player_resolve_blocks_cli_flag_injection_before_spawning() {
+        let dir = std::env::temp_dir().join(format!(
+            "toki-flag-injection-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let log_path = dir.join("stub.log");
+        let ani_path = dir.join("ani-cli");
+        let script = format!(
+            r#"#!/bin/sh
+log="{}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -q)
+      printf 'OPT_PAIR:-q=%s\n' "$2" >> "$log"
+      shift 2
+      ;;
+    --toki-*)
+      printf 'OPT_INJECTED:%s\n' "$1" >> "$log"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+exit 0
+"#,
+            log_path.display()
+        );
+        std::fs::write(&ani_path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&ani_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&ani_path, perms).unwrap();
+        }
+
+        let ani_str = ani_path.display().to_string();
+        let res1 = player_resolve(ResolveArgs {
+            query: "--toki-flag-marker".to_string(),
+            episode: 1,
+            quality: Some("best".to_string()),
+            select_nth: None,
+            ani_cli_path: Some(ani_str.clone()),
+            skip: Some(false),
+            dub: Some(false),
+        });
+        let res2 = player_resolve(ResolveArgs {
+            query: "naruto".to_string(),
+            episode: 1,
+            quality: Some("--toki-quality-marker".to_string()),
+            select_nth: None,
+            ani_cli_path: Some(ani_str),
+            skip: Some(false),
+            dub: Some(false),
+        });
+
+        assert!(res1.is_err(), "expected leading-dash query to be rejected");
+        assert!(res2.is_err(), "expected invalid quality to be rejected");
+
+        let log_contents = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !log_contents.contains("OPT_INJECTED:--toki-flag-marker"),
+            "stub ani-cli should not have been invoked with injected query flag"
+        );
+        assert!(
+            !log_contents.contains("OPT_PAIR:-q=--toki-quality-marker"),
+            "stub ani-cli should not have been invoked with injected quality flag"
+        );
+        assert!(
+            log_contents.is_empty(),
+            "stub ani-cli should not have been spawned at all, got: {log_contents}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn probe_ready_matches_required_bins() {
         let p = probe(None);
         assert_eq!(p.ready, p.ani_cli.found && p.mpv.found && p.fzf.found);
@@ -2284,5 +2457,217 @@ https://ic.example/a/sub.jpeg
         assert!(json.get("aniCli").is_some());
         assert!(json.get("aniSkip").is_some());
         assert!(json.get("ready").is_some());
+    }
+
+    #[test]
+    fn ipc_command_allowlist_accepts_safe_playback_commands() {
+        let allowed = [
+            vec![serde_json::json!("cycle"), serde_json::json!("pause")],
+            vec![serde_json::json!("get_property"), serde_json::json!("time-pos")],
+            vec![serde_json::json!("get_property"), serde_json::json!("duration")],
+            vec![serde_json::json!("get_property"), serde_json::json!("pause")],
+        ];
+        for cmd in &allowed {
+            assert!(
+                validate_ipc_command(cmd).is_ok(),
+                "expected allowed command to pass: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipc_command_allowlist_rejects_disallowed_commands() {
+        let disallowed: Vec<Vec<serde_json::Value>> = vec![
+            vec![],
+            vec![serde_json::json!("cycle")],
+            vec![
+                serde_json::json!("cycle"),
+                serde_json::json!("pause"),
+                serde_json::json!("up"),
+            ],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("pause"),
+                serde_json::json!("extra"),
+            ],
+            vec![
+                serde_json::json!("run"),
+                serde_json::json!("echo"),
+                serde_json::json!("toki-ipc-marker"),
+            ],
+            vec![serde_json::json!("run"), serde_json::json!("id")],
+            vec![
+                serde_json::json!("load-script"),
+                serde_json::json!("/tmp/x.lua"),
+            ],
+            vec![
+                serde_json::json!("set_property"),
+                serde_json::json!("pause"),
+            ],
+            vec![serde_json::json!("cycle"), serde_json::json!("mute")],
+            vec![serde_json::json!("get_property"), serde_json::json!("path")],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("media-title"),
+            ],
+            vec![serde_json::json!("Cycle"), serde_json::json!("pause")],
+            vec![
+                serde_json::json!("GET_PROPERTY"),
+                serde_json::json!("pause"),
+            ],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("PAUSE"),
+            ],
+            vec![serde_json::json!("cycle "), serde_json::json!("pause")],
+            vec![serde_json::json!(123), serde_json::json!("pause")],
+            vec![serde_json::json!("cycle"), serde_json::json!(true)],
+            vec![serde_json::json!("get_property"), serde_json::json!(null)],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!(["pause"]),
+            ],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!({ "prop": "pause" }),
+            ],
+        ];
+        for cmd in &disallowed {
+            assert!(
+                validate_ipc_command(cmd).is_err(),
+                "expected disallowed command to fail: {cmd:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_ipc_enforces_allowlist_against_mock_socket() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        // Disallowed commands must fail validation before checking SESSION.
+        let no_session_err = player_ipc(IpcArgs {
+            command: vec![
+                serde_json::json!("run"),
+                serde_json::json!("echo"),
+                serde_json::json!("toki-ipc-marker"),
+            ],
+        })
+        .unwrap_err();
+        assert!(
+            no_session_err.contains("disallowed"),
+            "expected allowlist error before session check, got: {no_session_err}"
+        );
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "toki-ipc-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).expect("bind mock mpv socket");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking listener");
+
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let received_srv = Arc::clone(&received);
+        let stop_srv = Arc::clone(&stop_flag);
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                            received_srv.lock().unwrap().push(line.trim().to_string());
+                            let _ = stream
+                                .write_all(b"{\"data\":false,\"error\":\"success\"}\n");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct Cleanup {
+            stop_flag: Arc<AtomicBool>,
+            sock_path: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.stop_flag.store(true, Ordering::Relaxed);
+                if let Ok(mut slot) = SESSION.lock() {
+                    kill_session_locked(&mut slot);
+                }
+                let _ = std::fs::remove_file(&self.sock_path);
+            }
+        }
+        let _cleanup = Cleanup {
+            stop_flag: Arc::clone(&stop_flag),
+            sock_path: sock_path.clone(),
+        };
+
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn dummy child");
+        {
+            let mut slot = SESSION.lock().unwrap();
+            kill_session_locked(&mut slot);
+            *slot = Some(LiveSession {
+                child,
+                ipc_path: sock_path.clone(),
+            });
+        }
+
+        let safe_res = player_ipc(IpcArgs {
+            command: vec![serde_json::json!("get_property"), serde_json::json!("pause")],
+        });
+        assert!(safe_res.is_ok(), "safe command failed: {safe_res:?}");
+        assert_eq!(safe_res.unwrap().raw["error"], "success");
+
+        let cycle_res = player_ipc(IpcArgs {
+            command: vec![serde_json::json!("cycle"), serde_json::json!("pause")],
+        });
+        assert!(cycle_res.is_ok(), "cycle pause failed: {cycle_res:?}");
+
+        let dangerous_res = player_ipc(IpcArgs {
+            command: vec![
+                serde_json::json!("run"),
+                serde_json::json!("echo"),
+                serde_json::json!("toki-ipc-marker"),
+            ],
+        });
+        assert!(dangerous_res.is_err());
+
+        let load_script_res = ipc_send(
+            &sock_path,
+            &[
+                serde_json::json!("load-script"),
+                serde_json::json!("/tmp/x.lua"),
+            ],
+        );
+        assert!(load_script_res.is_err());
+
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        let seen = received.lock().unwrap();
+        assert_eq!(seen.len(), 2, "only allowlisted commands should reach socket: {seen:?}");
+        assert!(seen.iter().all(|l| !l.contains("run") && !l.contains("load-script")));
     }
 }

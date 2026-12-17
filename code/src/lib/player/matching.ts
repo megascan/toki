@@ -101,10 +101,12 @@ export function titleQueryCandidates(
   const seen = new Set<string>();
   const out: string[] = [];
   for (const q of raw) {
-    const key = q.toLowerCase().replace(/\s+/g, " ").trim();
+    const cleaned = q.replace(/^[\s-]+/, "").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase().replace(/\s+/g, " ");
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(q.trim());
+    out.push(cleaned);
   }
   return out.slice(0, MAX_QUERIES);
 }
@@ -548,11 +550,6 @@ function tokenDice(a: string[], b: string[]): number {
   let common = 0;
   for (const t of A) if (B.has(t)) common++;
   return (2 * common) / (A.size + B.size);
-}
-
-/** Same episode, judged by title; 1 = the same words. */
-export function episodeTitleFit(want: string, have: string): number {
-  return tokenDice(episodeTitleTokens(want), episodeTitleTokens(have));
 }
 
 /** AniList's title for episode `ep` ("Episode 3 - Remote Island Syndrome"), from its streaming listing. */
