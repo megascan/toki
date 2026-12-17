@@ -3,7 +3,7 @@
  * strip), why each one matches, the shows outside your usual genres, and the
  * taste profile behind it all. Opening it marks the feed seen.
  */
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { Compass, Gem, Loader2, Pickaxe, Play, Plus, Radar, Shuffle, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import { animeTarget } from "@/components/AnimeMenu";
@@ -12,6 +12,7 @@ import { Cover } from "@/components/anime";
 import { Img } from "@/components/Img";
 import { PlanWatchButtons } from "@/components/PlanWatchButtons";
 import { TasteProfile } from "@/components/picks";
+import { Rise } from "@/components/Rise";
 import { SectionHeading } from "@/components/Shelf";
 import { SynopsisProgress } from "@/components/TasteModel";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
@@ -31,21 +32,13 @@ import {
   useScanState,
   useVisiblePicks,
 } from "@/lib/discover/hooks";
-import type { ScanPhase } from "@/lib/discover/scan";
+import { formatScanStatus } from "@/lib/discover/scan";
 import type { ExplorePick, Pick, PickMedia } from "@/lib/discover/store";
-import { formatTimeAgo, formatTimeUntil } from "@/lib/time";
+import { formatTimeUntil } from "@/lib/time";
 import { toast } from "@/lib/toast";
 import { cn, statusLabel } from "@/lib/utils";
 
 const PAGE = "mx-auto w-full max-w-[1440px] px-6 @5xl:px-8";
-
-const PHASE_TEXT: Record<ScanPhase, string> = {
-  taste: "Reading your taste…",
-  candidates: "Scanning airing & upcoming…",
-  learning: "Reading synopses…",
-  ranking: "Ranking matches…",
-  delivering: "Sending to Discord…",
-};
 
 type Filter = "all" | "new" | "airing" | "upcoming";
 type Sort = "match" | "newest" | "soonest";
@@ -88,14 +81,13 @@ export function ForYouPage() {
     [...picks].sort((a, b) => b.score - a.score)[0];
 
   const last = data?.lastScan;
-  const status =
-    running && phase
-      ? phase === "learning" && progress?.total
-        ? `Reading synopses ${progress.done}/${progress.total}…`
-        : PHASE_TEXT[phase]
-      : last
-        ? `Scanned ${formatTimeAgo(last.finishedAt)} · checks again daily`
-        : "Never scanned";
+  const status = formatScanStatus({
+    running,
+    phase,
+    progress,
+    lastFinishedAt: last?.finishedAt,
+    idleSuffix: " · checks again daily",
+  });
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -130,7 +122,7 @@ export function ForYouPage() {
               search={{ tab: "discovery" }}
               aria-label="Tune For you"
               title="Tune For you"
-              className="flex size-9 items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:bg-surface-hover hover:text-text pointer-coarse:size-11"
+              className="flex size-9 items-center justify-center rounded-md border border-border-control text-text-secondary transition-colors hover:bg-surface-hover hover:text-text pointer-coarse:size-11"
             >
               <SlidersHorizontal className="size-4" aria-hidden />
             </Link>
@@ -169,7 +161,7 @@ export function ForYouPage() {
                       <select
                         value={sort}
                         onChange={(e) => setSort(e.target.value as Sort)}
-                        className="h-8 rounded-md border border-border bg-surface px-2.5 text-[13px] text-text pointer-coarse:h-10"
+                        className="h-8 rounded-md border border-border-control bg-surface px-2.5 text-[13px] text-text pointer-coarse:h-10"
                       >
                         <option value="match">Best match</option>
                         <option value="newest">Newest found</option>
@@ -199,7 +191,7 @@ export function ForYouPage() {
                       )}
                     >
                       {label}
-                      <span className={cn("text-xs tabular-nums", filter === key ? "text-accent/80" : "text-text-muted")}>{count}</span>
+                      <span className={cn("text-xs tabular-nums", filter === key ? "text-accent" : "text-text-muted")}>{count}</span>
                     </button>
                   ))}
                 </div>
@@ -377,14 +369,6 @@ function DeepTile({ pick, match }: { pick: DeepPick; match: number }) {
         )
       }
     />
-  );
-}
-
-function Rise({ i, children }: { i: number; children: ReactNode }) {
-  return (
-    <div className="toki-rise" style={{ "--i": i } as CSSProperties}>
-      {children}
-    </div>
   );
 }
 
