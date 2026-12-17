@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { clearAllListCache, clearListCache, getListCache, setListCache } from "@/lib/anilist/list-cache";
+import { clearListCache, getListCache, setListCache } from "@/lib/anilist/list-cache";
 import { enableTauri, getMockStoreMap, makeCollection, makeEntry } from "@/test/harness";
 
 describe("anilist/list-cache", () => {
-  it("persists, reads, and clears snapshots in localStorage", async () => {
+  it("persists, reads, and clears snapshots in localStorage without affecting unrelated keys", async () => {
     const col = makeCollection([makeEntry({ id: 1, mediaId: 101 })]);
     await setListCache(42, col);
+    localStorage.setItem("toki:unrelated", "keep");
 
     const snap = await getListCache(42);
     expect(snap?.userId).toBe(42);
@@ -14,16 +15,6 @@ describe("anilist/list-cache", () => {
 
     await clearListCache(42);
     await expect(getListCache(42)).resolves.toBeNull();
-  });
-
-  it("clearAllListCache removes only list cache keys in localStorage", async () => {
-    await setListCache(1, makeCollection());
-    await setListCache(2, makeCollection());
-    localStorage.setItem("toki:unrelated", "keep");
-
-    await clearAllListCache();
-    await expect(getListCache(1)).resolves.toBeNull();
-    await expect(getListCache(2)).resolves.toBeNull();
     expect(localStorage.getItem("toki:unrelated")).toBe("keep");
   });
 
@@ -50,7 +41,7 @@ describe("anilist/list-cache", () => {
     expect(snap?.userId).toBe(99);
 
     storeMap.set("other:key", "stay");
-    await clearAllListCache();
+    await clearListCache(99);
     expect(storeMap.has("list:99")).toBe(false);
     expect(storeMap.get("other:key")).toBe("stay");
   });
