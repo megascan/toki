@@ -129,8 +129,6 @@ export const ANILIST_REDIRECT_URI = "toki://auth/callback";
 export const ANILIST_PIN_CLIENT_ID =
   (import.meta.env.VITE_ANILIST_PIN_CLIENT_ID as string | undefined)?.trim() || null;
 
-export const ANILIST_PIN_REDIRECT_URI = "https://anilist.co/api/v2/oauth/pin";
-
 export function buildAuthorizeUrl(clientId = ANILIST_CLIENT_ID): string {
   const params = new URLSearchParams({
     client_id: clientId,
@@ -141,12 +139,20 @@ export function buildAuthorizeUrl(clientId = ANILIST_CLIENT_ID): string {
 
 /** Open in the system browser (Tauri) or a new tab (browser-only Vite). */
 export async function openExternal(url: string): Promise<void> {
-  if (inTauri()) {
-    const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(url);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
     return;
   }
-  window.open(url, "_blank", "noopener,noreferrer");
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
+  const safeUrl = parsed.toString();
+  if (inTauri()) {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(safeUrl);
+    return;
+  }
+  window.open(safeUrl, "_blank", "noopener,noreferrer");
 }
 
 export async function beginOAuthLogin(): Promise<void> {
