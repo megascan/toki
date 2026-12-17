@@ -157,6 +157,44 @@ fn create_gstreamer_registry_path() -> std::io::Result<std::path::PathBuf> {
     Ok(dir.join("registry.bin"))
 }
 
+#[cfg(any(desktop, test))]
+fn has_sensitive_uri_markers(arg: &str) -> bool {
+    arg.contains("://")
+        || arg.contains('#')
+        || arg.contains('?')
+        || arg.to_ascii_lowercase().contains("access_token=")
+}
+
+#[cfg(any(desktop, test))]
+fn sanitize_arg_for_log(arg: &str) -> String {
+    if !has_sensitive_uri_markers(arg) {
+        return arg.to_string();
+    }
+
+    let Ok(mut parsed) = url::Url::parse(arg) else {
+        return "<redacted>".to_string();
+    };
+
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    if (!parsed.username().is_empty() && parsed.set_username("").is_err())
+        || (parsed.password().is_some() && parsed.set_password(None).is_err())
+    {
+        return "<redacted>".to_string();
+    }
+
+    let sanitized = parsed.to_string();
+    if sanitized.to_ascii_lowercase().contains("access_token=") {
+        return "<redacted>".to_string();
+    }
+    sanitized
+}
+
+#[cfg(any(desktop, test))]
+fn sanitize_argv_for_log(argv: &[String]) -> Vec<String> {
+    argv.iter().map(|arg| sanitize_arg_for_log(arg)).collect()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "linux")]
@@ -171,7 +209,8 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {
-            println!("toki: second instance argv={argv:?} (deep link forwarded)");
+            let safe_argv = sanitize_argv_for_log(&argv);
+            println!("toki: second instance argv={safe_argv:?} (deep link forwarded)");
         }));
     }
 
@@ -230,13 +269,15 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn gstreamer_registry_uses_randomized_private_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
         let p1 = create_gstreamer_registry_path().expect("create registry path 1");
         let p2 = create_gstreamer_registry_path().expect("create registry path 2");
         assert_ne!(p1, p2);
@@ -252,5 +293,68 @@ mod tests {
         if let Some(parent2) = p2.parent() {
             let _ = std::fs::remove_dir_all(parent2);
         }
+    }
+
+    #[test]
+    fn redacts_oauth_fragment_from_deep_link() {
+        let argv = vec![
+            "/usr/bin/toki".to_string(),
+            "toki://auth/callback#access_token=SECRET&token_type=Bearer".to_string(),
+        ];
+        assert_eq!(
+            sanitize_argv_for_log(&argv),
+            vec!["/usr/bin/toki", "toki://auth/callback"]
+        );
+    }
+
+    #[test]
+    fn redacts_query_params_and_userinfo() {
+        let argv = vec![
+            "toki://auth/callback?code=SECRET_CODE&state=xyz".to_string(),
+            "https://alice:s3cr3t@example.com/auth/callback?token=123#frag".to_string(),
+            "toki://user:pass@auth/callback#access_token=JWT".to_string(),
+        ];
+        assert_eq!(
+            sanitize_argv_for_log(&argv),
+            vec![
+                "toki://auth/callback",
+                "https://example.com/auth/callback",
+                "toki://auth/callback",
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_sensitive_arguments_fail_closed() {
+        let argv = vec![
+            "toki://[invalid#access_token=SECRET".to_string(),
+            "auth/callback#access_token=SECRET".to_string(),
+            "access_token=SECRET".to_string(),
+            "ACCESS_TOKEN=SECRET".to_string(),
+            "relative/path?token=SECRET".to_string(),
+            "toki://auth/access_token=SECRET".to_string(),
+        ];
+        assert_eq!(
+            sanitize_argv_for_log(&argv),
+            vec![
+                "<redacted>",
+                "<redacted>",
+                "<redacted>",
+                "<redacted>",
+                "<redacted>",
+                "<redacted>",
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_plain_cli_flags_and_paths() {
+        let argv = vec![
+            "/usr/bin/toki".to_string(),
+            "--minimized".to_string(),
+            "--profile=default".to_string(),
+            r"C:\Users\alice\AppData\Local\Toki\toki.exe".to_string(),
+        ];
+        assert_eq!(sanitize_argv_for_log(&argv), argv);
     }
 }
