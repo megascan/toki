@@ -9,13 +9,13 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::io::Read;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
-use url::Url;
+use url::{Host, Url};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -51,14 +51,67 @@ fn encode_target(url: &str) -> String {
     URL_SAFE_NO_PAD.encode(url.as_bytes())
 }
 
+fn validate_upstream_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw.trim()).map_err(|e| format!("invalid upstream URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("target must be http(s)".into());
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+                return Err("upstream host must be public".into());
+            }
+        }
+        Some(Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            let allowed = crate::dns::is_public_ip(ip) || {
+                #[cfg(test)]
+                {
+                    ip.is_loopback()
+                        && url
+                            .port_or_known_default()
+                            .is_some_and(crate::dns::is_loopback_port_allowed_for_test)
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
+            if !allowed {
+                return Err("upstream host must be public".into());
+            }
+        }
+        Some(Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            let allowed = crate::dns::is_public_ip(ip) || {
+                #[cfg(test)]
+                {
+                    ip.is_loopback()
+                        && url
+                            .port_or_known_default()
+                            .is_some_and(crate::dns::is_loopback_port_allowed_for_test)
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
+            if !allowed {
+                return Err("upstream host must be public".into());
+            }
+        }
+        None => return Err("upstream URL missing host".into()),
+    }
+    Ok(url)
+}
+
 fn decode_target(s: &str) -> Result<String, String> {
     let bytes = URL_SAFE_NO_PAD
         .decode(s.trim())
         .map_err(|e| format!("bad target encoding: {e}"))?;
     let u = String::from_utf8(bytes).map_err(|e| format!("bad target utf8: {e}"))?;
-    if !(u.starts_with("http://") || u.starts_with("https://")) {
-        return Err("target must be http(s)".into());
-    }
+    validate_upstream_url(&u)?;
     Ok(u)
 }
 
@@ -164,14 +217,25 @@ fn is_ass(body: &[u8]) -> bool {
 }
 
 fn srt_timestamp(time: &str) -> Option<String> {
-    let bytes = time.as_bytes();
-    if bytes.len() != 12 || bytes[2] != b':' || bytes[5] != b':' || bytes[8] != b',' {
+    let (hms, frac) = time.split_once(',').or_else(|| time.split_once('.'))?;
+    if !(1..=3).contains(&frac.len()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if !bytes.iter().enumerate().all(|(i, byte)| matches!(i, 2 | 5 | 8) || byte.is_ascii_digit()) {
+    let mut parts = hms.split(':');
+    let (h, m, s) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
         return None;
     }
-    Some(time.replace(',', "."))
+    if !(1..=2).contains(&h.len()) || m.len() != 2 || s.len() != 2 {
+        return None;
+    }
+    if ![h, m, s]
+        .iter()
+        .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(format!("{h:0>2}:{m}:{s}.{frac:0<3}"))
 }
 
 fn srt_to_vtt(srt: &str) -> Option<String> {
@@ -180,8 +244,17 @@ fn srt_to_vtt(srt: &str) -> Option<String> {
     let mut out = String::from("WEBVTT\n\n");
     let header_len = out.len();
     for cue in lines.split(|line| line.trim().is_empty()) {
-        let [number, timing, text @ ..] = cue else { continue };
-        if number.trim().parse::<u32>().is_err() || text.is_empty() {
+        let Some(&first) = cue.first() else { continue };
+        let (timing, text) = if first.contains("-->") {
+            (first, &cue[1..])
+        } else {
+            let [number, timing, text @ ..] = cue else { continue };
+            if number.trim().parse::<u32>().is_err() {
+                continue;
+            }
+            (*timing, text)
+        };
+        if text.is_empty() {
             continue;
         }
         let Some((start, end)) = timing.split_once("-->") else { continue };
@@ -189,7 +262,7 @@ fn srt_to_vtt(srt: &str) -> Option<String> {
         let Some(end) = end.split_ascii_whitespace().next().and_then(srt_timestamp) else { continue };
         out.push_str(&format!("{start} --> {end}\n"));
         for line in text {
-            out.push_str(line);
+            out.push_str(&line.replace("-->", "--&gt;"));
             out.push('\n');
         }
         out.push('\n');
@@ -206,10 +279,13 @@ fn absolute_from(base: &Url, maybe_rel: &str) -> Option<String> {
     if t.is_empty() {
         return None;
     }
-    if t.starts_with("http://") || t.starts_with("https://") {
-        return Some(t.to_string());
-    }
-    base.join(t).ok().map(|u| u.to_string())
+    let resolved = if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else {
+        base.join(t).ok()?.to_string()
+    };
+    validate_upstream_url(&resolved).ok()?;
+    Some(resolved)
 }
 
 /// Rewrite m3u8 so media/playlist URIs go back through this proxy.
@@ -276,7 +352,13 @@ fn rewrite_hash_line(line: &str, base: &Url, origin: &str) -> Option<String> {
     }
 }
 
-fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), String> {
+struct UpstreamResponse {
+    final_url: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+fn fetch_upstream(target: &str, referrer: &str) -> Result<UpstreamResponse, String> {
     let mut req = crate::dns::stream_agent().get(target)
         .set("User-Agent", UA)
         .set(
@@ -297,6 +379,7 @@ fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), Str
         }
     }
     let resp = req.call().map_err(|e| format!("upstream fetch: {e}"))?;
+    let final_url = resp.get_url().to_string();
     let content_type = resp
         .header("content-type")
         .unwrap_or("application/octet-stream")
@@ -306,7 +389,11 @@ fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), Str
         .take(64 * 1024 * 1024)
         .read_to_end(&mut body)
         .map_err(|e| format!("upstream read: {e}"))?;
-    Ok((content_type, body))
+    Ok(UpstreamResponse {
+        final_url,
+        content_type,
+        body,
+    })
 }
 
 /// Some sources (ani-cli 5.1's hianime) hand out one quality's playlist —
@@ -323,8 +410,8 @@ pub(crate) fn master_with_audio(url: &str, referrer: Option<&str>) -> Option<Str
         return None;
     }
     master.set_path(&format!("{parent}/master.m3u8"));
-    let (_, body) = fetch_upstream(master.as_str(), referrer.unwrap_or("")).ok()?;
-    let text = String::from_utf8_lossy(&body);
+    let resp = fetch_upstream(master.as_str(), referrer.unwrap_or("")).ok()?;
+    let text = String::from_utf8_lossy(&resp.body);
     let separate_audio = text.lines().any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
     let variants_use_it = text.lines().any(|l| l.starts_with("#EXT-X-STREAM-INF") && l.contains("AUDIO="));
     (text.starts_with("#EXTM3U") && separate_audio && variants_use_it).then(|| master.to_string())
@@ -404,10 +491,10 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
         Err(e) => return Reply::text(400, e),
     };
     match fetch_upstream(&target, referrer) {
-        Ok((ct, body)) if subtitle.is_some() => subtitle_reply(ct, body),
-        Ok((ct, body)) if is_m3u8(&ct, &target, &body) => {
-            let text = String::from_utf8_lossy(&body);
-            let rewritten = match Url::parse(&target) {
+        Ok(resp) if subtitle.is_some() => subtitle_reply(resp.content_type, resp.body),
+        Ok(resp) if is_m3u8(&resp.content_type, &resp.final_url, &resp.body) => {
+            let text = String::from_utf8_lossy(&resp.body);
+            let rewritten = match Url::parse(&resp.final_url) {
                 Ok(base) => rewrite_m3u8(&text, &base, &origin),
                 Err(_) => text.into_owned(),
             };
@@ -417,9 +504,9 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
                 body: rewritten.into_bytes(),
             }
         }
-        Ok((_, body)) if is_ass(&body) => Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes()),
-        Ok((_, body)) if is_mpeg_ts(&body) => Reply { status: 200, content_type: Some("video/mp2t".into()), body },
-        Ok((ct, body)) => Reply { status: 200, content_type: Some(ct), body },
+        Ok(resp) if is_ass(&resp.body) => Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&resp.body)).into_bytes()),
+        Ok(resp) if is_mpeg_ts(&resp.body) => Reply { status: 200, content_type: Some("video/mp2t".into()), body: resp.body },
+        Ok(resp) => Reply { status: 200, content_type: Some(resp.content_type), body: resp.body },
         Err(e) => Reply::text(502, e),
     }
 }
@@ -493,9 +580,7 @@ pub fn start_proxy(
     subtitle_url: Option<&str>,
 ) -> Result<(String, Option<String>, u16), String> {
     let stream_url = stream_url.trim();
-    if !(stream_url.starts_with("http://") || stream_url.starts_with("https://")) {
-        return Err("Invalid stream URL".into());
-    }
+    validate_upstream_url(stream_url)?;
     let referrer = referrer.unwrap_or("").trim().to_string();
 
     // Bind ephemeral port on loopback only.
@@ -530,14 +615,16 @@ pub fn start_proxy(
         })
         .map_err(|e| format!("spawn proxy thread: {e}"))?;
 
-    let audio_url = audio_url.map(str::trim).filter(|a| a.starts_with("http://") || a.starts_with("https://"));
+    let audio_url = audio_url
+        .map(str::trim)
+        .filter(|a| validate_upstream_url(a).is_ok());
     let playlist_url = match audio_url {
         Some(a) => format!("{origin}{}", master_path_for(stream_url, a)),
         None => format!("{origin}{}", proxy_path_for(stream_url)),
     };
     let subtitle_path = subtitle_url.and_then(|s| {
         let s = s.trim();
-        if s.starts_with("http://") || s.starts_with("https://") {
+        if validate_upstream_url(s).is_ok() {
             Some(format!("{origin}/s/{}", encode_target(s)))
         } else {
             None
@@ -656,6 +743,122 @@ mod tests {
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
         stop_proxy();
+    }
+
+    #[test]
+    fn srt_accepts_flexible_timestamps_indexless_cues_and_escapes_arrows() {
+        let srt = "0:00:01,5 --> 0:00:02.75\n<i>go</i> A --> B\n\n2\n1:02:03.4 --> 01:02:04,56\nSecond --> line";
+        let vtt = srt_to_vtt(srt).expect("valid srt");
+        assert_eq!(
+            vtt,
+            "WEBVTT\n\n00:00:01.500 --> 00:00:02.750\n<i>go</i> A --&gt; B\n\n01:02:03.400 --> 01:02:04.560\nSecond --&gt; line\n\n"
+        );
+        assert_eq!(srt_timestamp("1:02:03,4").as_deref(), Some("01:02:03.400"));
+        assert_eq!(srt_timestamp("01:02:03.45").as_deref(), Some("01:02:03.450"));
+        assert_eq!(srt_timestamp("01:02:03,456").as_deref(), Some("01:02:03.456"));
+        assert_eq!(srt_timestamp("01:02:03,4567"), None);
+        assert_eq!(srt_timestamp("01:2:03,456"), None);
+        assert_eq!(srt_timestamp("01:02:03"), None);
+    }
+
+    #[test]
+    fn blocks_non_public_and_non_http_targets() {
+        for blocked in [
+            "file:///etc/passwd",
+            "ftp://cdn.example/index.m3u8",
+            "http://localhost/index.m3u8",
+            "http://sub.localhost:8080/index.m3u8",
+            "http://127.0.0.1/index.m3u8",
+            "http://127.1/index.m3u8",
+            "http://[::1]/index.m3u8",
+            "http://[::ffff:127.0.0.1]/index.m3u8",
+            "http://10.0.0.1/index.m3u8",
+            "http://192.168.1.1/index.m3u8",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/index.m3u8",
+        ] {
+            assert!(
+                decode_target(&encode_target(blocked)).is_err(),
+                "decode_target should block {blocked}"
+            );
+            assert!(
+                start_proxy(blocked, None, None, None).is_err(),
+                "start_proxy should block {blocked}"
+            );
+            let r = reply(&format!("/tok{}", proxy_path_for(blocked)), "tok", "", "http://127.0.0.1:9");
+            assert_eq!(r.status, 400, "reply should return 400 for {blocked}");
+        }
+
+        let base = Url::parse("https://cdn.example/a/index.m3u8").unwrap();
+        let body = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"http://127.0.0.1/key\"\nhttp://169.254.169.254/meta\nseg0.ts\n";
+        let out = rewrite_m3u8(body, &base, "http://127.0.0.1:9/tok");
+        assert!(out.contains("URI=\"http://127.0.0.1/key\""), "blocked URI must not be signed: {out}");
+        assert!(out.contains("\nhttp://169.254.169.254/meta\n"), "blocked line must not be signed: {out}");
+        assert!(out.contains(&format!("http://127.0.0.1:9/tok{}", proxy_path_for("https://cdn.example/a/seg0.ts"))));
+    }
+
+    #[test]
+    fn rewrites_redirected_playlist_against_final_url() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let _allow = crate::dns::allow_loopback_port_for_test(port);
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok(req) = server.recv() else { break };
+                if req.url() == "/go" {
+                    let loc = Header::from_bytes(
+                        &b"Location"[..],
+                        format!("http://127.0.0.1:{port}/cdn/v2/playlist.m3u8").into_bytes(),
+                    )
+                    .unwrap();
+                    let _ = req.respond(Response::empty(StatusCode(302)).with_header(loc));
+                } else {
+                    let _ = req.respond(Response::from_string("#EXTM3U\n#EXTINF:4,\nseg0.ts\n"));
+                }
+            }
+        });
+
+        let target = format!("http://127.0.0.1:{port}/go");
+        let r = reply(&format!("/tok{}", proxy_path_for(&target)), "tok", "", "http://127.0.0.1:9");
+        assert_eq!(r.status, 200);
+        let body = String::from_utf8(r.body).unwrap();
+        let expected_seg = format!(
+            "http://127.0.0.1:9/tok{}",
+            proxy_path_for(&format!("http://127.0.0.1:{port}/cdn/v2/seg0.ts"))
+        );
+        assert!(body.contains(&expected_seg), "expected rewritten segment against final URL, got:\n{body}");
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn blocks_redirect_to_non_public_host() {
+        let blocked_server = Server::http("127.0.0.1:0").unwrap();
+        let blocked_port = blocked_server.server_addr().to_ip().unwrap().port();
+        // Note: blocked_port is intentionally NOT opted into allow_loopback_port_for_test.
+
+        let entry_server = Server::http("127.0.0.1:0").unwrap();
+        let entry_port = entry_server.server_addr().to_ip().unwrap().port();
+        let _allow_entry = crate::dns::allow_loopback_port_for_test(entry_port);
+
+        let handle = thread::spawn(move || {
+            if let Ok(req) = entry_server.recv() {
+                let loc = Header::from_bytes(
+                    &b"Location"[..],
+                    format!("http://127.0.0.1:{blocked_port}/secret").into_bytes(),
+                )
+                .unwrap();
+                let _ = req.respond(Response::empty(StatusCode(302)).with_header(loc));
+            }
+        });
+
+        let target = format!("http://127.0.0.1:{entry_port}/start");
+        let r = reply(&format!("/tok{}", proxy_path_for(&target)), "tok", "", "http://127.0.0.1:9");
+        assert_eq!(r.status, 502);
+        assert!(
+            blocked_server.try_recv().unwrap().is_none(),
+            "redirected request must be blocked before connecting"
+        );
+        let _ = handle.join();
     }
 }
 
