@@ -3,8 +3,6 @@
 #
 #   scripts/release.sh            build only
 #   scripts/release.sh run        build, then launch
-#   scripts/release.sh run dmabuf build, then launch with WebKit's DMA-BUF renderer on
-#                                 (overrides the Wayland workaround in src-tauri/src/lib.rs)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -22,9 +20,5 @@ ln -sfn "$PWD/$bin" "$HOME/.local/bin/toki"
 echo "Linked ~/.local/bin/toki -> $PWD/$bin"
 
 if [[ "${1:-}" == "run" ]]; then
-  if [[ "${2:-}" == "dmabuf" ]]; then
-    export WEBKIT_DISABLE_DMABUF_RENDERER=0
-    echo "Running with WEBKIT_DISABLE_DMABUF_RENDERER=0"
-  fi
   exec "$bin"
 fi

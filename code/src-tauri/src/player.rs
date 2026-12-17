@@ -1510,7 +1510,32 @@ pub struct IpcResult {
     pub raw: serde_json::Value,
 }
 
+fn validate_ipc_command(command: &[serde_json::Value]) -> Result<(), String> {
+    if command.is_empty() {
+        return Err("empty IPC command".into());
+    }
+    if command.len() != 2 {
+        return Err(format!(
+            "disallowed IPC command arity: expected 2 elements, got {}",
+            command.len()
+        ));
+    }
+    let Some(cmd) = command[0].as_str() else {
+        return Err("IPC command name must be a string".into());
+    };
+    let Some(arg) = command[1].as_str() else {
+        return Err("IPC command argument must be a string".into());
+    };
+    match (cmd, arg) {
+        ("cycle", "pause") | ("get_property", "time-pos" | "duration" | "pause") => Ok(()),
+        ("cycle", other) => Err(format!("disallowed IPC cycle target: {other}")),
+        ("get_property", other) => Err(format!("disallowed IPC property: {other}")),
+        (other, _) => Err(format!("disallowed IPC command: {other}")),
+    }
+}
+
 fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Value, String> {
+    validate_ipc_command(command)?;
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
@@ -1538,9 +1563,7 @@ fn ipc_send(path: &Path, command: &[serde_json::Value]) -> Result<serde_json::Va
 
 #[tauri::command(async)]
 pub fn player_ipc(args: IpcArgs) -> Result<IpcResult, String> {
-    if args.command.is_empty() {
-        return Err("empty IPC command".into());
-    }
+    validate_ipc_command(&args.command)?;
     let slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
     let path = slot
         .as_ref()
@@ -2023,5 +2046,217 @@ https://ic.example/a/sub.jpeg
         assert!(resolve_ani_cli(Some(evil_link.to_str().unwrap())).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_command_allowlist_accepts_safe_playback_commands() {
+        let allowed = [
+            vec![serde_json::json!("cycle"), serde_json::json!("pause")],
+            vec![serde_json::json!("get_property"), serde_json::json!("time-pos")],
+            vec![serde_json::json!("get_property"), serde_json::json!("duration")],
+            vec![serde_json::json!("get_property"), serde_json::json!("pause")],
+        ];
+        for cmd in &allowed {
+            assert!(
+                validate_ipc_command(cmd).is_ok(),
+                "expected allowed command to pass: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipc_command_allowlist_rejects_disallowed_commands() {
+        let disallowed: Vec<Vec<serde_json::Value>> = vec![
+            vec![],
+            vec![serde_json::json!("cycle")],
+            vec![
+                serde_json::json!("cycle"),
+                serde_json::json!("pause"),
+                serde_json::json!("up"),
+            ],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("pause"),
+                serde_json::json!("extra"),
+            ],
+            vec![
+                serde_json::json!("run"),
+                serde_json::json!("echo"),
+                serde_json::json!("toki-ipc-marker"),
+            ],
+            vec![serde_json::json!("run"), serde_json::json!("id")],
+            vec![
+                serde_json::json!("load-script"),
+                serde_json::json!("/tmp/x.lua"),
+            ],
+            vec![
+                serde_json::json!("set_property"),
+                serde_json::json!("pause"),
+            ],
+            vec![serde_json::json!("cycle"), serde_json::json!("mute")],
+            vec![serde_json::json!("get_property"), serde_json::json!("path")],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("media-title"),
+            ],
+            vec![serde_json::json!("Cycle"), serde_json::json!("pause")],
+            vec![
+                serde_json::json!("GET_PROPERTY"),
+                serde_json::json!("pause"),
+            ],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!("PAUSE"),
+            ],
+            vec![serde_json::json!("cycle "), serde_json::json!("pause")],
+            vec![serde_json::json!(123), serde_json::json!("pause")],
+            vec![serde_json::json!("cycle"), serde_json::json!(true)],
+            vec![serde_json::json!("get_property"), serde_json::json!(null)],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!(["pause"]),
+            ],
+            vec![
+                serde_json::json!("get_property"),
+                serde_json::json!({ "prop": "pause" }),
+            ],
+        ];
+        for cmd in &disallowed {
+            assert!(
+                validate_ipc_command(cmd).is_err(),
+                "expected disallowed command to fail: {cmd:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_ipc_enforces_allowlist_against_mock_socket() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        // Disallowed commands must fail validation before checking SESSION.
+        let no_session_err = player_ipc(IpcArgs {
+            command: vec![
+                serde_json::json!("run"),
+                serde_json::json!("echo"),
+                serde_json::json!("toki-ipc-marker"),
+            ],
+        })
+        .unwrap_err();
+        assert!(
+            no_session_err.contains("disallowed"),
+            "expected allowlist error before session check, got: {no_session_err}"
+        );
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "toki-ipc-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).expect("bind mock mpv socket");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking listener");
+
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let received_srv = Arc::clone(&received);
+        let stop_srv = Arc::clone(&stop_flag);
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                            received_srv.lock().unwrap().push(line.trim().to_string());
+                            let _ = stream
+                                .write_all(b"{\"data\":false,\"error\":\"success\"}\n");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct Cleanup {
+            stop_flag: Arc<AtomicBool>,
+            sock_path: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.stop_flag.store(true, Ordering::Relaxed);
+                if let Ok(mut slot) = SESSION.lock() {
+                    kill_session_locked(&mut slot);
+                }
+                let _ = std::fs::remove_file(&self.sock_path);
+            }
+        }
+        let _cleanup = Cleanup {
+            stop_flag: Arc::clone(&stop_flag),
+            sock_path: sock_path.clone(),
+        };
+
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn dummy child");
+        {
+            let mut slot = SESSION.lock().unwrap();
+            kill_session_locked(&mut slot);
+            *slot = Some(LiveSession {
+                child,
+                ipc_path: sock_path.clone(),
+            });
+        }
+
+        let safe_res = player_ipc(IpcArgs {
+            command: vec![serde_json::json!("get_property"), serde_json::json!("pause")],
+        });
+        assert!(safe_res.is_ok(), "safe command failed: {safe_res:?}");
+        assert_eq!(safe_res.unwrap().raw["error"], "success");
+
+        let cycle_res = player_ipc(IpcArgs {
+            command: vec![serde_json::json!("cycle"), serde_json::json!("pause")],
+        });
+        assert!(cycle_res.is_ok(), "cycle pause failed: {cycle_res:?}");
+
+        let dangerous_res = player_ipc(IpcArgs {
+            command: vec![
+                serde_json::json!("run"),
+                serde_json::json!("echo"),
+                serde_json::json!("toki-ipc-marker"),
+            ],
+        });
+        assert!(dangerous_res.is_err());
+
+        let load_script_res = ipc_send(
+            &sock_path,
+            &[
+                serde_json::json!("load-script"),
+                serde_json::json!("/tmp/x.lua"),
+            ],
+        );
+        assert!(load_script_res.is_err());
+
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        let seen = received.lock().unwrap();
+        assert_eq!(seen.len(), 2, "only allowlisted commands should reach socket: {seen:?}");
+        assert!(seen.iter().all(|l| !l.contains("run") && !l.contains("load-script")));
     }
 }
