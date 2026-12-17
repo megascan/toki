@@ -160,7 +160,8 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {
-            println!("toki: second instance argv={argv:?} (deep link forwarded)");
+            let safe_argv = toki_core::sanitize_argv_for_log(&argv);
+            println!("toki: second instance argv={safe_argv:?} (deep link forwarded)");
         }));
     }
 
