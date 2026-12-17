@@ -14,23 +14,17 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
-  Bookmark,
   Check,
-  CheckCircle2,
   Copy,
   ExternalLink,
   Info,
   Minus,
-  Pause,
-  Play,
   Plus,
-  RotateCcw,
   Trash2,
-  XCircle,
   type LucideIcon,
 } from "lucide-react";
-import { Cover } from "@/components/anime";
-import { mediaDisplayTitle } from "@/lib/anilist/api";
+import { Cover, LIST_STATUSES } from "@/components/anime";
+import { mediaDisplayTitle, sanitizeAniListUrl } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
 import { useBumpProgress, useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
 import type { Media, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
@@ -170,15 +164,6 @@ export function AnimeMenuHost({ phone }: { phone: boolean }) {
 }
 
 // ─── Menu ───────────────────────────────────────────────────────────────────
-
-const STATUSES: { status: MediaListStatus; icon: LucideIcon }[] = [
-  { status: "CURRENT", icon: Play },
-  { status: "PLANNING", icon: Bookmark },
-  { status: "COMPLETED", icon: CheckCircle2 },
-  { status: "PAUSED", icon: Pause },
-  { status: "DROPPED", icon: XCircle },
-  { status: "REPEATING", icon: RotateCcw },
-];
 
 function errorText(e: unknown): string {
   return e instanceof Error && e.message ? `Couldn't update your list: ${e.message}` : "Couldn't update your list.";
@@ -342,7 +327,7 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
       ) : null}
 
       <Group label={entry ? "Move to" : "Add to your list"} sheet={sheet}>
-        {(entry ? STATUSES : STATUSES.filter((s) => ["CURRENT", "PLANNING", "COMPLETED"].includes(s.status))).map(({ status, icon }) => (
+        {(entry ? LIST_STATUSES : LIST_STATUSES.filter((s) => ["CURRENT", "PLANNING", "COMPLETED"].includes(s.status))).map(({ status, icon }) => (
           <Item
             key={status}
             icon={icon}
@@ -370,7 +355,7 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
           sheet={sheet}
           onSelect={() => {
             onClose();
-            void openExternal(media.siteUrl ?? `https://anilist.co/anime/${media.id}`);
+            void openExternal(sanitizeAniListUrl(media.siteUrl) ?? `https://anilist.co/anime/${media.id}`);
           }}
         />
         <Item
@@ -468,7 +453,7 @@ function Item({
       tabIndex={-1}
       onClick={onSelect}
       className={cn(
-        "flex w-full items-center gap-2.5 rounded-md text-left outline-none transition-colors duration-100",
+        "flex w-full items-center gap-2.5 rounded-md text-left transition-colors duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
         sheet ? "h-11 px-2 text-[15px]" : "h-8 px-2.5 text-[13px]",
         danger
           ? "text-error hover:bg-error/10 focus-visible:bg-error/10"
@@ -506,7 +491,7 @@ function StepButton({
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        "flex items-center justify-center rounded-md border border-border text-text-secondary outline-none transition-colors hover:border-accent/50 hover:text-accent focus-visible:border-accent/50 focus-visible:text-accent disabled:pointer-events-none disabled:opacity-35",
+        "flex items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:border-accent/50 hover:text-accent focus-visible:border-accent/50 focus-visible:text-accent disabled:pointer-events-none disabled:opacity-35",
         big ? "size-10" : "size-7",
       )}
     >
