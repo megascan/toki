@@ -4,6 +4,15 @@
 import type { AnchorHTMLAttributes, ReactNode } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link } from "@tanstack/react-router";
+import {
+  Bookmark,
+  CheckCircle2,
+  Pause,
+  Play,
+  RotateCcw,
+  XCircle,
+  type LucideIcon,
+} from "lucide-react";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
 import { MarkWatchedButton, canMarkNext } from "@/components/MarkWatched";
 import { Img } from "@/components/Img";
@@ -51,6 +60,15 @@ export function episodeText(entry: MediaListEntry): string {
 }
 
 // ─── Status (§12): glyph + text, colour only as a supplement ────────────────
+
+export const LIST_STATUSES: { status: MediaListStatus; icon: LucideIcon }[] = [
+  { status: "CURRENT", icon: Play },
+  { status: "PLANNING", icon: Bookmark },
+  { status: "COMPLETED", icon: CheckCircle2 },
+  { status: "PAUSED", icon: Pause },
+  { status: "DROPPED", icon: XCircle },
+  { status: "REPEATING", icon: RotateCcw },
+];
 
 const STATUS_GLYPH: Record<MediaListStatus, string> = {
   CURRENT: "●",
