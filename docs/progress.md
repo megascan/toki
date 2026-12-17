@@ -59,9 +59,11 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 
 _Rotation rule: keep only the most recent entries here (up to ~5 entries / keep `docs/progress.md` under 150 lines). Move older entries verbatim to [`docs/session-log-archive.md`](./session-log-archive.md) (contains `2026-09-01` through `2026-10-12`)._
 
-### 2026-12-17 — mpv IPC allowlist
+### 2026-12-17 — Player validation and control contrast
 
 - Restrict mpv IPC to pause toggling and reads of position, duration, and pause state. On Linux, the mock Unix socket test and player suite passed. The app and Vite config also passed TypeScript checks.
+
+- Improve control border contrast across the app. Validate ani-cli playback queries and quality arguments before launch. Remove URL credentials, queries and fragments from second-instance argument logs.
 
 ### 2026-11-29 — ani-cli 5.2 (miruro ranked search, split audio, ASS → WebVTT)
 
