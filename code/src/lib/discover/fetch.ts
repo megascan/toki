@@ -117,12 +117,18 @@ export async function localTasteList(
   const sources = entries.filter((e) => e.status === "COMPLETED" || e.status === "CURRENT" || e.status === "REPEATING");
   const media = new Map<number, NonNullable<TasteNode["media"]>>();
   const ids = [...new Set(sources.map((e) => e.mediaId))];
-  for (let i = 0; i < ids.length; i += 50) {
-    const data = await anilistRequest<{ Page: { media: Array<NonNullable<TasteNode["media"]> & { id: number }> } }>(
-      TASTE_MEDIA_QUERY,
-      { ids: ids.slice(i, i + 50) },
-      null,
-    );
+  const chunks: number[][] = [];
+  for (let i = 0; i < ids.length; i += 50) chunks.push(ids.slice(i, i + 50));
+  const pages = await Promise.all(
+    chunks.map((chunk) =>
+      anilistRequest<{ Page: { media: Array<NonNullable<TasteNode["media"]> & { id: number }> } }>(
+        TASTE_MEDIA_QUERY,
+        { ids: chunk },
+        null,
+      ),
+    ),
+  );
+  for (const data of pages) {
     for (const { id, ...m } of data.Page.media ?? []) media.set(id, m);
   }
   return sources.map((e) => ({
@@ -162,38 +168,41 @@ query DiscoverCandidates($page: Int, $perPage: Int, $status: MediaStatus, $isAdu
 }
 `;
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** One status stream: pages sequential (paced), filtered by lookback for airing shows. */
-async function collectStatus(
+/** One status stream: pages fetched concurrently, filtered by lookback for airing shows. */
+export async function collectStatus(
   token: string | null,
   status: "RELEASING" | "NOT_YET_RELEASED",
   opts: { includeAdult: boolean; lookbackDays: number },
 ): Promise<CandidateMedia[]> {
+  const sort =
+    status === "RELEASING"
+      ? ["START_DATE_DESC", "POPULARITY_DESC"]
+      : ["POPULARITY_DESC", "START_DATE_DESC"];
+  const isAdult = opts.includeAdult ? undefined : false;
+  const pages = await Promise.all(
+    Array.from({ length: MAX_PAGES_PER_STATUS }, (_, idx) =>
+      anilistRequest<{
+        Page: { pageInfo: { hasNextPage: boolean }; media: CandidateMedia[] };
+      }>(
+        CANDIDATES_QUERY,
+        {
+          page: idx + 1,
+          perPage: CANDIDATES_PER_PAGE,
+          status,
+          isAdult,
+          sort,
+        },
+        token,
+      ),
+    ),
+  );
   const out: CandidateMedia[] = [];
-  for (let page = 1; page <= MAX_PAGES_PER_STATUS; page++) {
-    const data = await anilistRequest<{
-      Page: { pageInfo: { hasNextPage: boolean }; media: CandidateMedia[] };
-    }>(
-      CANDIDATES_QUERY,
-      {
-        page,
-        perPage: CANDIDATES_PER_PAGE,
-        status,
-        isAdult: opts.includeAdult ? undefined : false,
-        sort:
-          status === "RELEASING"
-            ? ["START_DATE_DESC", "POPULARITY_DESC"]
-            : ["POPULARITY_DESC", "START_DATE_DESC"],
-      },
-      token,
-    );
+  for (const data of pages) {
     for (const item of data.Page.media ?? []) {
       if (status === "RELEASING" && !isWithinLookback(item.startDate, opts.lookbackDays)) continue;
       out.push(item);
     }
     if (!data.Page.pageInfo.hasNextPage) break;
-    await sleep(250); // stay well inside AniList's ~90 req/min
   }
   return out;
 }
