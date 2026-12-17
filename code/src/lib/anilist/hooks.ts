@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -26,6 +26,12 @@ import {
 } from "@/lib/anilist/browse";
 import { AniListError } from "@/lib/anilist/client";
 import { getListCache, setListCache } from "@/lib/anilist/list-cache";
+import {
+  STATUS_ORDER,
+  deriveListIndex,
+  type AnimeListsData,
+  type DerivedListIndex,
+} from "@/lib/anilist/list-index";
 import type {
   Media,
   MediaListCollection,
@@ -42,22 +48,7 @@ import {
   saveLocalEntry,
 } from "@/lib/local-list";
 
-const STATUS_ORDER: MediaListStatus[] = [
-  "CURRENT",
-  "REPEATING",
-  "PLANNING",
-  "COMPLETED",
-  "PAUSED",
-  "DROPPED",
-];
-
-/** Query payload: live collection plus cache provenance for offline UI. */
-export type AnimeListsData = {
-  collection: MediaListCollection;
-  /** True when this payload came from durable local cache after a network failure (or as placeholder). */
-  fromCache: boolean;
-  cachedAt: number | null;
-};
+export type { AnimeListsData, DerivedListIndex };
 
 type ListsQueryKey = readonly ["anilist", "lists", number | undefined];
 
@@ -305,22 +296,7 @@ export function useAnimeLists() {
 
 export function useEntriesByStatus() {
   const query = useAnimeLists();
-  const byStatus = new Map<MediaListStatus, MediaListEntry[]>();
-  for (const status of STATUS_ORDER) byStatus.set(status, []);
-
-  for (const group of query.data?.collection.lists ?? []) {
-    for (const entry of group.entries) {
-      const bucket = byStatus.get(entry.status) ?? [];
-      if (!bucket.some((e) => e.id === entry.id)) bucket.push(entry);
-      byStatus.set(entry.status, bucket);
-    }
-  }
-
-  for (const [status, entries] of byStatus) {
-    entries.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-    byStatus.set(status, entries);
-  }
-
+  const { byStatus } = deriveListIndex(query.data);
   const fromCache = Boolean(query.data?.fromCache) || query.isPlaceholderData;
 
   return {
@@ -335,11 +311,7 @@ export function useEntriesByStatus() {
 /** Every list entry once (custom lists can repeat an entry across groups). */
 export function useAllEntries() {
   const query = useEntriesByStatus();
-  const all = useMemo(
-    () => query.statusOrder.flatMap((s) => query.byStatus.get(s) ?? []),
-    // byStatus is rebuilt from query.data on every render; key off the data instead.
-    [query.data],
-  );
+  const { all } = deriveListIndex(query.data);
   return { ...query, all };
 }
 
