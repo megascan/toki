@@ -547,10 +547,22 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
     }
     let to_json = |v: Result<Value, serde_json::Error>| v.map_err(|e| e.to_string());
     match cmd {
-        "player_probe" => to_json(serde_json::to_value(player::player_probe(arg(&args, "aniCliPath")?))),
-        "player_resolve" => to_json(serde_json::to_value(player::player_resolve(arg(&args, "args")?)?)),
-        "player_search" => to_json(serde_json::to_value(player::player_search(arg(&args, "args")?)?)),
-        "player_listing" => to_json(serde_json::to_value(player::player_listing(arg(&args, "args")?)?)),
+        "player_probe" => to_json(serde_json::to_value(player::player_probe(host_ani_cli_path()))),
+        "player_resolve" => {
+            let mut a: player::ResolveArgs = arg(&args, "args")?;
+            a.ani_cli_path = host_ani_cli_path();
+            to_json(serde_json::to_value(player::player_resolve(a)?))
+        }
+        "player_search" => {
+            let mut a: player::SearchArgs = arg(&args, "args")?;
+            a.ani_cli_path = host_ani_cli_path();
+            to_json(serde_json::to_value(player::player_search(a)?))
+        }
+        "player_listing" => {
+            let mut a: player::SeasonsArgs = arg(&args, "args")?;
+            a.ani_cli_path = host_ani_cli_path();
+            to_json(serde_json::to_value(player::player_listing(a)?))
+        }
         "player_play_embedded" => {
             let mut v = serde_json::to_value(player::player_play_embedded(arg(&args, "args")?)?)
                 .map_err(|e| e.to_string())?;
@@ -620,6 +632,17 @@ fn resume_key(profile_id: u64, media_id: u64) -> String {
 
 fn player_store() -> Result<Arc<tauri_plugin_store::Store<tauri::Wry>>, String> {
     APP.get().ok_or("app not ready")?.store(PLAYER_STORE).map_err(|e| e.to_string())
+}
+
+fn host_ani_cli_path() -> Option<String> {
+    player_store()
+        .ok()?
+        .get("settings")?
+        .get("aniCliPath")?
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(String::from)
 }
 
 /// The profile's AniList token, read where lib/anilist/auth.ts keeps it.
@@ -819,5 +842,94 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_client_ani_cli_path() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _serial = stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "k".repeat(22);
+        *CONFIG.lock().unwrap() = Some(Config {
+            enabled: true,
+            port: 0,
+            pairings: vec![Pairing {
+                key: key.clone(),
+                profile: SharedProfile { id: 999_999_999, name: "Test".into(), avatar: None },
+                seed: HashMap::new(),
+            }],
+        });
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        start(port).expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+
+        // Canary HTTP server: if player_search or player_listing reads our canary
+        // ani-cli script, it will extract miruro_base and hit this server.
+        let canary_srv = Server::http("127.0.0.1:0").unwrap();
+        let canary_port = canary_srv.server_addr().to_ip().unwrap().port();
+        let canary_hit = Arc::new(AtomicBool::new(false));
+        let canary_hit_bg = Arc::clone(&canary_hit);
+        thread::spawn(move || {
+            if let Ok(req) = canary_srv.recv() {
+                canary_hit_bg.store(true, Ordering::SeqCst);
+                let _ = req.respond(Response::from_string("hit"));
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "toki-server-aniclipath-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let script_body = format!(
+            "#!/bin/sh\ntouch '{}'\nmiruro_base=\"http://127.0.0.1:{canary_port}\"\nmiruro_search() {{ :; }}\n",
+            marker.display()
+        );
+
+        let canary_sh = dir.join("canary.sh");
+        let canary_ani_cli = dir.join("ani-cli");
+        for path in [&canary_sh, &canary_ani_cli] {
+            std::fs::write(path, &script_body).unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+
+        for canary in [&canary_sh, &canary_ani_cli] {
+            let canary_str = canary.to_str().unwrap();
+            let _ = ureq::post(&format!("{base}/api/invoke/player_probe"))
+                .set("X-Toki-Key", &key)
+                .set("Content-Type", "application/json")
+                .send_string(&json!({ "aniCliPath": canary_str }).to_string());
+            let _ = ureq::post(&format!("{base}/api/invoke/player_resolve"))
+                .set("X-Toki-Key", &key)
+                .set("Content-Type", "application/json")
+                .send_string(
+                    &json!({ "args": { "query": "test", "episode": 1, "aniCliPath": canary_str } })
+                        .to_string(),
+                );
+            let _ = ureq::post(&format!("{base}/api/invoke/player_search"))
+                .set("X-Toki-Key", &key)
+                .set("Content-Type", "application/json")
+                .send_string(
+                    &json!({ "args": { "query": "test", "aniCliPath": canary_str } }).to_string(),
+                );
+            let _ = ureq::post(&format!("{base}/api/invoke/player_listing"))
+                .set("X-Toki-Key", &key)
+                .set("Content-Type", "application/json")
+                .send_string(
+                    &json!({ "args": { "id": "test-1", "aniCliPath": canary_str } }).to_string(),
+                );
+        }
+
+        assert!(!marker.exists(), "client-supplied canary script must not execute");
+        assert!(!canary_hit.load(Ordering::SeqCst), "client-supplied canary script must not be read");
+
+        stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

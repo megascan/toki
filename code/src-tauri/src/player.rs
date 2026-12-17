@@ -139,11 +139,33 @@ fn resolve_ani_cli(override_path: Option<&str>) -> Result<PathBuf, String> {
     match override_path.map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) => {
             let path = PathBuf::from(p);
-            if is_executable(&path) {
-                Ok(path)
-            } else {
-                Err(format!("ani-cli path is not an executable file: {p}"))
+            if !path.is_absolute() {
+                return Err(format!("ani-cli path must be absolute: {p}"));
             }
+            let canonical = std::fs::canonicalize(&path)
+                .map_err(|e| format!("ani-cli path could not be resolved: {p} ({e})"))?;
+            if !is_executable(&canonical) {
+                return Err(format!("ani-cli path is not an executable file: {p}"));
+            }
+            let file_name = canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("ani-cli path has invalid filename: {p}"))?;
+            let allowed = candidate_names("ani-cli");
+            let name_matches = allowed.iter().any(|candidate| {
+                #[cfg(windows)]
+                {
+                    file_name.eq_ignore_ascii_case(candidate)
+                }
+                #[cfg(not(windows))]
+                {
+                    file_name == candidate
+                }
+            });
+            if !name_matches {
+                return Err(format!("ani-cli path must point to an ani-cli executable: {p}"));
+            }
+            Ok(canonical)
         }
         None => find_on_path("ani-cli").ok_or_else(|| "ani-cli not found on PATH".to_string()),
     }
@@ -1938,5 +1960,68 @@ https://ic.example/a/sub.jpeg
         assert!(json.get("aniCli").is_some());
         assert!(json.get("aniSkip").is_some());
         assert!(json.get("ready").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_ani_cli_restricts_override_paths() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "toki-resolve-ani-cli-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nonexec")).unwrap();
+        std::fs::create_dir_all(dir.join("evil")).unwrap();
+
+        let make_exec = |path: &Path| {
+            std::fs::write(path, "#!/bin/sh\necho 4.9\n").unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+
+        let valid_ani_cli = dir.join("ani-cli");
+        make_exec(&valid_ani_cli);
+        let canonical_valid = std::fs::canonicalize(&valid_ani_cli).unwrap();
+
+        // Valid absolute ani-cli executable is accepted.
+        assert_eq!(
+            resolve_ani_cli(Some(valid_ani_cli.to_str().unwrap())).unwrap(),
+            canonical_valid
+        );
+
+        // Symlink targeting a valid ani-cli executable is accepted and canonicalized.
+        let link_to_valid = dir.join("custom-ani-cli-link");
+        symlink(&valid_ani_cli, &link_to_valid).unwrap();
+        assert_eq!(
+            resolve_ani_cli(Some(link_to_valid.to_str().unwrap())).unwrap(),
+            canonical_valid
+        );
+
+        // Relative paths are rejected.
+        assert!(resolve_ani_cli(Some("ani-cli")).is_err());
+        assert!(resolve_ani_cli(Some("./ani-cli")).is_err());
+
+        // Non-executable file named ani-cli is rejected.
+        let non_exec = dir.join("nonexec").join("ani-cli");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        let mut perms = std::fs::metadata(&non_exec).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&non_exec, perms).unwrap();
+        assert!(resolve_ani_cli(Some(non_exec.to_str().unwrap())).is_err());
+
+        // Executable with a different filename is rejected.
+        let other_bin = dir.join("canary.sh");
+        make_exec(&other_bin);
+        assert!(resolve_ani_cli(Some(other_bin.to_str().unwrap())).is_err());
+
+        // Symlink named ani-cli pointing to another executable is rejected.
+        let evil_link = dir.join("evil").join("ani-cli");
+        symlink(&other_bin, &evil_link).unwrap();
+        assert!(resolve_ani_cli(Some(evil_link.to_str().unwrap())).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
