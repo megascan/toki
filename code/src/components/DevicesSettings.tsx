@@ -95,7 +95,6 @@ export function DevicesSettings() {
         >
           <Switch
             id="server-mode"
-            label="Server mode"
             checked={status.enabled}
             onChange={(on) => void apply(on, status.port)}
           />

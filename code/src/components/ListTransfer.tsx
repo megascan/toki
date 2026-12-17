@@ -338,13 +338,21 @@ function OptionRow({
   checked: boolean;
   onChange: (v: boolean) => void;
 }) {
+  const labelId = `${id}-label`;
+  const hintId = hint ? `${id}-hint` : undefined;
   return (
     <div className="flex items-start justify-between gap-4">
       <label htmlFor={id} className="min-w-0">
-        <span className="block text-[13px] font-medium text-text">{label}</span>
-        {hint ? <span className="block text-xs text-text-muted">{hint}</span> : null}
+        <span id={labelId} className="block text-[13px] font-medium text-text">
+          {label}
+        </span>
+        {hint ? (
+          <span id={hintId} className="block text-xs text-text-muted">
+            {hint}
+          </span>
+        ) : null}
       </label>
-      <Switch id={id} label={label} checked={checked} onChange={onChange} />
+      <Switch id={id} labelledBy={labelId} describedBy={hintId} checked={checked} onChange={onChange} />
     </div>
   );
 }

@@ -700,13 +700,14 @@ function InAppPlaybackGroup() {
   return (
     <SettingsGroup title="In-app playback">
       <SettingsRow
+        htmlFor="pause-on-blur"
         label="Pause when unfocused"
         hint="Pauses the video when you switch to another window, and resumes when you come back. Picture in picture keeps playing."
       >
         <Switch
+          id="pause-on-blur"
           checked={pauseOnBlur}
           onChange={(on) => setPrefs({ pauseOnBlur: on })}
-          label="Pause when unfocused"
         />
       </SettingsRow>
       <SettingsRow

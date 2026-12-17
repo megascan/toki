@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowLeft, Search, SlidersHorizontal, X } from "lucide-react";
-import { Cover, PosterSkeletonGrid, StatusLabel } from "@/components/anime";
+import { Cover, MediaPosterLink, PosterSkeletonGrid, StatusLabel } from "@/components/anime";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
 import { CategoryGrid } from "@/components/CategoryGrid";
 import { PlanWatchButtons } from "@/components/PlanWatchButtons";
@@ -707,11 +707,10 @@ function ResultCard({ media, listed }: { media: Media; listed?: MediaListEntry }
 
   return (
     <article {...animeTarget(media)} className="group flex min-w-0 flex-col">
-      <Link
-        to="/media/$id"
-        params={{ id: String(media.id) }}
-        className="relative block aspect-[2/3] overflow-hidden rounded-lg bg-surface-active ring-1 ring-border"
-        aria-label={title}
+      <MediaPosterLink
+        mediaId={media.id}
+        title={title}
+        className="aspect-[2/3] rounded-lg ring-1 ring-border"
         {...hover.trigger}
       >
         <Cover entry={{ media }} className="h-full w-full transition-transform duration-200 group-hover:scale-[1.02]" />
@@ -725,12 +724,13 @@ function ResultCard({ media, listed }: { media: Media; listed?: MediaListEntry }
             {mediaStatusLabel(media.status)}
           </span>
         ) : null}
+        {" "}
         {media.averageScore ? (
           <span className="absolute right-2 top-2 rounded bg-bg/85 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-text backdrop-blur">
-            <span className="text-accent">★</span> {(media.averageScore / 10).toFixed(1)}
+            <span className="text-accent" aria-hidden="true">★</span> {(media.averageScore / 10).toFixed(1)}
           </span>
         ) : null}
-      </Link>
+      </MediaPosterLink>
       {hover.card}
 
       <div className="mt-2 flex min-w-0 flex-1 flex-col gap-1">
