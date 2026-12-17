@@ -5,7 +5,6 @@ import {
   chooseHit,
   dateFit,
   defaultQueryFromTitles,
-  episodeTitleFit,
   episodeTitleFor,
   episodeTitleTokens,
   findEpisodeByTitle,
@@ -166,12 +165,22 @@ describe("matching.ts", () => {
         "suzumiya",
         "1",
       ]);
+      expect(episodeTitleTokens("The Melancholy of Haruhi Suzumiya Part One")).toEqual([
+        "the",
+        "melancholy",
+        "of",
+        "haruhi",
+        "suzumiya",
+        "1",
+      ]);
       expect(
-        episodeTitleFit(
-          "Episode 1 - The Melancholy of Haruhi Suzumiya I",
-          "The Melancholy of Haruhi Suzumiya Part One",
-        ),
-      ).toBe(1);
+        findEpisodeByTitle("Episode 1 - The Melancholy of Haruhi Suzumiya I", [
+          {
+            id: "haruhi",
+            episodes: [{ number: "1", title: "The Melancholy of Haruhi Suzumiya Part One" }],
+          },
+        ]),
+      ).toEqual({ id: "haruhi", number: "1", fit: 1 });
     });
 
     it("locates episode titles from streamingEpisodes and handles repeated titles by occurrence", () => {
