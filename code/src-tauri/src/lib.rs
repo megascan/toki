@@ -1,13 +1,12 @@
 mod codecs;
 mod discord;
-mod dns;
 mod embedder;
 mod export;
+mod host;
 mod image_cache;
 mod player;
 mod secrets;
 mod server;
-mod stream_proxy;
 
 /// WebKitGTK on Wayland with NVIDIA dies at startup with:
 /// `Gdk-Message: Error 71 (Protocol error) dispatching to Wayland display.`
