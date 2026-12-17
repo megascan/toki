@@ -5,8 +5,9 @@
  * working pairing, lists the computer's profiles to sign in as (or takes a
  * pairing link). Passes through on desktop.
  */
-import { useEffect, useState, type ReactNode } from "react";
+
 import { ExternalLink } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 import {
   ANILIST_PIN_CLIENT_ID,
   buildAuthorizeUrl,
@@ -14,26 +15,32 @@ import {
   setStoredToken,
 } from "@/lib/anilist/auth";
 import {
-  PROFILE_LS_KEYS,
   deleteProfile,
   getProfiles,
+  PROFILE_LS_KEYS,
   scopedKey,
   upsertProfile,
 } from "@/lib/profiles";
 import {
-  RemoteUnpairedError,
   captureRemoteKey,
   claimHostProfile,
   fetchHostProfiles,
   fetchRemoteSession,
+  type HostProfile,
   inRemote,
   keyFromPairingInput,
-  setRemoteKey,
-  type HostProfile,
   type RemoteSession,
+  RemoteUnpairedError,
+  setRemoteKey,
 } from "@/lib/remote";
 import { OnboardingLayout } from "@/pages/onboarding/layout";
-import { GhostButton, InlineError, PrimaryButton, SecondaryButton, StepFrame } from "@/pages/onboarding/ui";
+import {
+  GhostButton,
+  InlineError,
+  PrimaryButton,
+  SecondaryButton,
+  StepFrame,
+} from "@/pages/onboarding/ui";
 import { ProfileTile } from "@/pages/ProfilesPage";
 
 type GateState =
@@ -50,14 +57,17 @@ async function adopt(s: RemoteSession) {
   await setStoredToken(id, s.token);
   for (const key of PROFILE_LS_KEYS) {
     const v = s.seed[key];
-    if (v != null && localStorage.getItem(scopedKey(key, id)) == null) localStorage.setItem(scopedKey(key, id), v);
+    if (v != null && localStorage.getItem(scopedKey(key, id)) == null)
+      localStorage.setItem(scopedKey(key, id), v);
   }
   localStorage.setItem("toki:onboarded", "1");
 }
 
 export function RemoteGate({ children }: { children: ReactNode }) {
   const [remote] = useState(inRemote);
-  const [state, setState] = useState<GateState>(() => (remote ? { kind: "loading" } : { kind: "ready" }));
+  const [state, setState] = useState<GateState>(() =>
+    remote ? { kind: "loading" } : { kind: "ready" },
+  );
   const [attempt, setAttempt] = useState(0);
   // Launched from the home screen with the key this device was unpaired from.
   const [declined, setDeclined] = useState(false);
@@ -72,9 +82,18 @@ export function RemoteGate({ children }: { children: ReactNode }) {
       .catch((e: unknown) => {
         if (cancelled) return;
         if (e instanceof RemoteUnpairedError) {
-          setState({ kind: "unpaired", message: attempt > 0 ? "That link didn't work — make a fresh one on your computer." : undefined });
+          setState({
+            kind: "unpaired",
+            message:
+              attempt > 0
+                ? "That link didn't work — make a fresh one on your computer."
+                : undefined,
+          });
         } else {
-          setState({ kind: "error", message: e instanceof Error ? e.message : String(e) });
+          setState({
+            kind: "error",
+            message: e instanceof Error ? e.message : String(e),
+          });
         }
       });
     return () => {
@@ -84,19 +103,17 @@ export function RemoteGate({ children }: { children: ReactNode }) {
 
   if (state.kind === "ready") return children;
   if (state.kind === "loading") {
-    return <div className="flex h-full items-center justify-center text-sm text-text-muted">Connecting to Toki…</div>;
+    return (
+      <div className="flex h-full items-center justify-center text-sm text-text-muted">
+        Connecting to Toki…
+      </div>
+    );
   }
   const retry = () => {
     setState({ kind: "loading" });
     setAttempt((n) => n + 1);
   };
-  return (
-    <PairScreen
-      state={state}
-      onRetry={retry}
-      unpaired={declined}
-    />
-  );
+  return <PairScreen state={state} onRetry={retry} unpaired={declined} />;
 }
 
 function PairScreen({
@@ -128,7 +145,10 @@ function PairScreen({
 
   if (state.kind === "error") {
     return (
-      <OnboardingLayout stepKey="remote-error" footer="Toki runs on your computer; this is a window into it.">
+      <OnboardingLayout
+        stepKey="remote-error"
+        footer="Toki runs on your computer; this is a window into it."
+      >
         <StepFrame
           title="Can't reach Toki"
           lead="Your phone found the page, but Toki on your computer didn't answer."
@@ -142,7 +162,10 @@ function PairScreen({
 
   if (signingIn) {
     return (
-      <OnboardingLayout stepKey="remote-sign-in" footer="Toki runs on your computer; this is a window into it.">
+      <OnboardingLayout
+        stepKey="remote-sign-in"
+        footer="Toki runs on your computer; this is a window into it."
+      >
         <ClaimStep
           profile={signingIn}
           onPaired={(k) => {
@@ -159,8 +182,8 @@ function PairScreen({
 
   const unpairedNote = unpaired ? (
     <p className="rounded-lg border border-border bg-surface p-3.5 text-sm text-text-secondary">
-      You unpaired this device. To use it again, sign in{pickable ? " below" : ""} or pair with a link from your
-      computer.
+      You unpaired this device. To use it again, sign in
+      {pickable ? " below" : ""} or pair with a link from your computer.
     </p>
   ) : null;
 
@@ -199,15 +222,23 @@ function PairScreen({
 
   const qrHint = (
     <>
-      On your computer, open Toki → <span className="text-text">Settings → Devices</span> and scan the QR code with
-      this phone's camera. Or paste the link shown there:
+      On your computer, open Toki →{" "}
+      <span className="text-text">Settings → Devices</span> and scan the QR code
+      with this phone's camera. Or paste the link shown there:
     </>
   );
 
   if (!pickable) {
     return (
-      <OnboardingLayout stepKey="remote-pair" footer="Toki runs on your computer; this is a window into it.">
-        <StepFrame eyebrow="Toki on this device" title="Pair with your computer" lead={qrHint}>
+      <OnboardingLayout
+        stepKey="remote-pair"
+        footer="Toki runs on your computer; this is a window into it."
+      >
+        <StepFrame
+          eyebrow="Toki on this device"
+          title="Pair with your computer"
+          lead={qrHint}
+        >
           {unpairedNote}
           {state.message ? <InlineError>{state.message}</InlineError> : null}
           {linkForm(true)}
@@ -217,7 +248,10 @@ function PairScreen({
   }
 
   return (
-    <OnboardingLayout stepKey="remote-profiles" footer="Toki runs on your computer; this is a window into it.">
+    <OnboardingLayout
+      stepKey="remote-profiles"
+      footer="Toki runs on your computer; this is a window into it."
+    >
       <StepFrame
         eyebrow="Toki on this device"
         title="Who's watching?"
@@ -229,12 +263,19 @@ function PairScreen({
           {pickable.map((p) => (
             <li key={p.id}>
               <ProfileTile
-                profile={{ ...p, kind: p.local ? "local" : "anilist", addedAt: 0 }}
+                profile={{
+                  ...p,
+                  kind: p.local ? "local" : "anilist",
+                  addedAt: 0,
+                }}
                 active={false}
                 managing={false}
                 disabled={false}
                 onClick={() => {
-                  if (p.local) setNotice(`${p.name} is a local profile — its list stays on the computer, so it can't open here.`);
+                  if (p.local)
+                    setNotice(
+                      `${p.name} is a local profile — its list stays on the computer, so it can't open here.`,
+                    );
                   else setSigningIn(p);
                 }}
               />
@@ -244,7 +285,9 @@ function PairScreen({
         {notice ? <InlineError>{notice}</InlineError> : null}
         <details className="group rounded-lg border border-border bg-surface open:pb-4">
           <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-text-secondary transition-colors hover:text-text">
-            <span className="mr-2 inline-block transition-transform group-open:rotate-90">›</span>
+            <span className="mr-2 inline-block transition-transform group-open:rotate-90">
+              ›
+            </span>
             Have a pairing link instead?
           </summary>
           <div className="space-y-3 px-4">
@@ -307,7 +350,11 @@ function ClaimStep({
     >
       <PrimaryButton
         onClick={() => {
-          window.open(buildAuthorizeUrl(ANILIST_PIN_CLIENT_ID!), "_blank", "noopener,noreferrer");
+          window.open(
+            buildAuthorizeUrl(ANILIST_PIN_CLIENT_ID!),
+            "_blank",
+            "noopener,noreferrer",
+          );
           setOpened(true);
         }}
         className="h-11 w-full text-[15px]"
@@ -316,8 +363,8 @@ function ClaimStep({
         <ExternalLink className="size-4" aria-hidden />
       </PrimaryButton>
       <p className="text-[13px] text-text-secondary">
-        AniList signs in whoever is logged in on anilist.co in this browser. If that's someone else, log out there
-        first.
+        AniList signs in whoever is logged in on anilist.co in this browser. If
+        that's someone else, log out there first.
       </p>
       <form
         className="space-y-2"
@@ -338,7 +385,11 @@ function ClaimStep({
           className="toki-field resize-none py-2 font-mono text-xs"
         />
         {error ? <InlineError>{error}</InlineError> : null}
-        <SecondaryButton type="submit" disabled={busy || !draft.trim()} className="h-9">
+        <SecondaryButton
+          type="submit"
+          disabled={busy || !draft.trim()}
+          className="h-9"
+        >
           {busy ? "Checking…" : "Sign in"}
         </SecondaryButton>
       </form>

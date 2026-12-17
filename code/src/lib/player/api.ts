@@ -6,20 +6,25 @@
  */
 
 import { Store } from "@tauri-apps/plugin-store";
-import { inRemote, remoteInvoke } from "@/lib/remote";
 import {
   chooseHit,
   EPISODE_SUFFIX,
+  type ListingInfo,
+  type MatchTarget,
   matchIndices,
   onlyWrongSeason,
   resolveRanked,
-  titleQueryCandidates,
-  type MatchTarget,
   type SearchListing,
-  type ListingInfo,
+  titleQueryCandidates,
 } from "@/lib/player/matching";
+import { inRemote, remoteInvoke } from "@/lib/remote";
 
-export { defaultQueryFromTitles, isWrongSeason, seasonOf, titleQueryCandidates } from "@/lib/player/matching";
+export {
+  defaultQueryFromTitles,
+  isWrongSeason,
+  seasonOf,
+  titleQueryCandidates,
+} from "@/lib/player/matching";
 
 export type BinStatus = {
   found: boolean;
@@ -73,7 +78,6 @@ export class PlayerResolveError extends Error {
   }
 }
 
-
 export type PlaySession = {
   ipcPath: string;
   pid: number;
@@ -104,7 +108,10 @@ function hasPlayer(): boolean {
   return isTauri() || inRemote();
 }
 
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function invoke<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
   if (inRemote()) return remoteInvoke<T>(cmd, args);
   if (!isTauri()) {
     throw new Error("Player commands require the desktop app (Tauri).");
@@ -123,7 +130,9 @@ function asBin(raw: unknown): BinStatus {
   };
 }
 
-export async function playerProbe(aniCliPath?: string): Promise<PlayerProbeResult> {
+export async function playerProbe(
+  aniCliPath?: string,
+): Promise<PlayerProbeResult> {
   if (!hasPlayer()) {
     return {
       aniCli: NOT_FOUND,
@@ -142,7 +151,9 @@ export async function playerProbe(aniCliPath?: string): Promise<PlayerProbeResul
     const fzf = asBin(raw.fzf);
     const aniSkip = asBin(raw.aniSkip ?? raw.ani_skip);
     const ready =
-      typeof raw.ready === "boolean" ? raw.ready : aniCli.found && mpv.found && fzf.found;
+      typeof raw.ready === "boolean"
+        ? raw.ready
+        : aniCli.found && mpv.found && fzf.found;
     return { aniCli, mpv, fzf, aniSkip, ready };
   } catch {
     return {
@@ -196,10 +207,16 @@ export async function playerResolve(input: {
 
 /** Search results are reused for a few minutes (dub → sub retry, next episode). */
 const SEARCH_TTL_MS = 10 * 60_000;
-const searchCache = new Map<string, { at: number; listings: Promise<SearchListing[]> }>();
+const searchCache = new Map<
+  string,
+  { at: number; listings: Promise<SearchListing[]> }
+>();
 
 /** The provider search ani-cli runs for `query` — every listing, with its `-S` number. */
-export function playerSearch(query: string, aniCliPath?: string): Promise<SearchListing[]> {
+export function playerSearch(
+  query: string,
+  aniCliPath?: string,
+): Promise<SearchListing[]> {
   const key = `${aniCliPath?.trim() ?? ""}\n${query.trim().toLowerCase()}`;
   const hit = searchCache.get(key);
   if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit.listings;
@@ -230,9 +247,14 @@ type FallbackInput = {
  * Providers often index English better than romaji (and vice versa). If the
  * search itself is unavailable, falls back to blind `-S 1..3` runs.
  */
-export async function playerResolveWithFallback(input: FallbackInput): Promise<ResolveResult> {
+export async function playerResolveWithFallback(
+  input: FallbackInput,
+): Promise<ResolveResult> {
   const queries = titleQueryCandidates(input.title, input.primaryQuery);
-  const target: MatchTarget = { ...(input.title ?? {}), episode: input.episode };
+  const target: MatchTarget = {
+    ...(input.title ?? {}),
+    episode: input.episode,
+  };
   const run = (query: string, selectNth: number, episode = input.episode) =>
     playerResolve({
       query,
@@ -244,7 +266,9 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
       dub: input.dub,
     }).then((hit) => (hit.url ? hit : null));
   const errors = resolveErrors();
-  input.onAttempt?.(`Searching ${queries.length} title${queries.length === 1 ? "" : "s"}…`);
+  input.onAttempt?.(
+    `Searching ${queries.length} title${queries.length === 1 ? "" : "s"}…`,
+  );
 
   const ranked = await resolveRanked({
     queries,
@@ -255,29 +279,41 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
         : undefined,
     search: (q) => playerSearch(q, input.aniCliPath),
     listing: (id) =>
-      invoke<ListingInfo>("player_listing", { args: { id, aniCliPath: input.aniCliPath?.trim() || null } }),
+      invoke<ListingInfo>("player_listing", {
+        args: { id, aniCliPath: input.aniCliPath?.trim() || null },
+      }),
     run,
     onError: errors.onError,
     onRanked: (c) =>
-      input.onAttempt?.(`Trying the best ${Math.min(c.length, 3)} of ${c.length} matches…`),
+      input.onAttempt?.(
+        `Trying the best ${Math.min(c.length, 3)} of ${c.length} matches…`,
+      ),
   });
   if (ranked.kind === "hit") {
     // A mapped episode (episode 0, a split cour's next part) played from another
     // listing than the show's own — don't remember that one as the show's match.
-    if (ranked.mapping) return { ...ranked.hit, usedQuery: undefined, usedSelectNth: undefined };
-    return { ...ranked.hit, usedQuery: ranked.query, usedSelectNth: ranked.selectNth };
+    if (ranked.mapping)
+      return { ...ranked.hit, usedQuery: undefined, usedSelectNth: undefined };
+    return {
+      ...ranked.hit,
+      usedQuery: ranked.query,
+      usedSelectNth: ranked.selectNth,
+    };
   }
   if (ranked.kind === "miss" && ranked.numbering) {
     throw new Error(
       `“${ranked.numbering}” numbers this show's episodes differently from AniList, so episode ${input.episode} there may be another episode — open Match and pick the listing and episode by hand.`,
     );
   }
-  if (ranked.kind === "miss") return errors.fail([ranked.wrongSeason ?? undefined], target);
+  if (ranked.kind === "miss")
+    return errors.fail([ranked.wrongSeason ?? undefined], target);
 
   // Search unavailable (provider changed, Cloudflare): try -S 1..3 blind.
   const nths = matchIndices(input.selectNth);
   // Blind runs are costly (one ani-cli each): only the main title spellings.
-  const attempts = queries.slice(0, 6).flatMap((query) => nths.map((selectNth) => ({ query, selectNth })));
+  const attempts = queries
+    .slice(0, 6)
+    .flatMap((query) => nths.map((selectNth) => ({ query, selectNth })));
   const runs = attempts.map(({ query, selectNth }) => run(query, selectNth));
   for (const r of runs) r.catch(() => undefined);
   input.onAttempt?.(
@@ -308,12 +344,16 @@ function resolveErrors() {
       lastErr = err;
       // Out of range on *this* listing — which may be a movie or another season,
       // so keep looking; it only becomes the answer if nothing else plays.
-      if (err.providerMax != null || /invalid episode|isn't on this stream listing/i.test(msg)) {
+      if (
+        err.providerMax != null ||
+        /invalid episode|isn't on this stream listing/i.test(msg)
+      ) {
         rangeErr ??= err;
         return;
       }
       // Broken install — other title variants would fail identically.
-      if (/not found on PATH|not an executable|fzf not found/i.test(msg)) throw err;
+      if (/not found on PATH|not an executable|fzf not found/i.test(msg))
+        throw err;
     },
     fail(played: (string | undefined)[], target: MatchTarget): never {
       if (rangeErr) throw rangeErr;
@@ -323,7 +363,10 @@ function resolveErrors() {
           `Only found “${wrongSeason.replace(EPISODE_SUFFIX, "")}”, which looks like a different season — open Match and set the query / Match # by hand.`,
         );
       }
-      throw lastErr ?? new Error("Could not resolve a stream for any title variant.");
+      throw (
+        lastErr ??
+        new Error("Could not resolve a stream for any title variant.")
+      );
     },
   };
 }
@@ -465,7 +508,8 @@ type MapStore = Pick<Store, "get" | "set" | "save">;
 
 /** On a paired phone, title maps live on the computer so both stay in sync. */
 const remoteMapStore: MapStore = {
-  get: <T>(key: string) => remoteInvoke<T | null>("maps_get", { key }).then((v) => v ?? undefined),
+  get: <T>(key: string) =>
+    remoteInvoke<T | null>("maps_get", { key }).then((v) => v ?? undefined),
   set: (key, value) => remoteInvoke("maps_set", { key, value }),
   save: async () => {},
 };
@@ -527,7 +571,9 @@ export async function getPlayerSettings(): Promise<PlayerSettings> {
   }
 }
 
-export async function setPlayerSettings(settings: PlayerSettings): Promise<void> {
+export async function setPlayerSettings(
+  settings: PlayerSettings,
+): Promise<void> {
   const store = await mapStore();
   if (!store) {
     localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));

@@ -10,16 +10,33 @@
  * Move with the arrows / thumbnails / ←→ (desktop) or a horizontal swipe /
  * dots (touch). No autoplay (design.md §29: no constant animation).
  */
-import { useRef, useState, type KeyboardEvent, type TouchEvent } from "react";
+
 import { Link } from "@tanstack/react-router";
-import { ArrowRight, ChevronLeft, ChevronRight, Flame, Play, Plus, Star } from "lucide-react";
+import {
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  Flame,
+  Play,
+  Plus,
+  Star,
+} from "lucide-react";
+import { type KeyboardEvent, type TouchEvent, useRef, useState } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { StatusLabel } from "@/components/anime";
 import { Img } from "@/components/Img";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
-import { useDeleteListEntry, useHotAiring, useSaveListEntry } from "@/lib/anilist/hooks";
-import type { Media, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
+import {
+  useDeleteListEntry,
+  useHotAiring,
+  useSaveListEntry,
+} from "@/lib/anilist/hooks";
+import type {
+  Media,
+  MediaListEntry,
+  MediaListStatus,
+} from "@/lib/anilist/types";
 import { cleanDescription } from "@/lib/discover/embedder";
 import { useListedMap } from "@/lib/discover/hooks";
 import { formatAllowed, usePrefs } from "@/lib/prefs";
@@ -40,7 +57,9 @@ export function HotHero() {
   const { data, isLoading } = useHotAiring();
   const prefs = usePrefs();
   const listed = useListedMap();
-  const shows = (data ?? []).filter((m) => formatAllowed(m.format, prefs)).slice(0, MAX_SLIDES);
+  const shows = (data ?? [])
+    .filter((m) => formatAllowed(m.format, prefs))
+    .slice(0, MAX_SLIDES);
   const [picked, setPicked] = useState(0);
   const index = Math.min(picked, Math.max(0, shows.length - 1));
   const touch = useRef<{ x: number; y: number } | null>(null);
@@ -64,11 +83,20 @@ export function HotHero() {
     touch.current = null;
     if (!start || !t) return;
     const dx = t.clientX - start.x;
-    if (Math.abs(dx) > SWIPE_PX && Math.abs(dx) > Math.abs(t.clientY - start.y) * 1.5) go(index + (dx < 0 ? 1 : -1));
+    if (
+      Math.abs(dx) > SWIPE_PX &&
+      Math.abs(dx) > Math.abs(t.clientY - start.y) * 1.5
+    )
+      go(index + (dx < 0 ? 1 : -1));
   }
 
   if (isLoading && !shows.length) {
-    return <div className={cn(HERO_HEIGHT, "animate-pulse bg-surface/40")} aria-hidden />;
+    return (
+      <div
+        className={cn(HERO_HEIGHT, "animate-pulse bg-surface/40")}
+        aria-hidden
+      />
+    );
   }
   if (!shows.length) return null;
   const show = shows[index];
@@ -93,7 +121,12 @@ export function HotHero() {
 
       <div className="mx-auto flex h-full w-full max-w-[1440px] flex-col justify-end px-6 pb-6 @5xl:px-8 @5xl:pb-8">
         <div className="grid items-end gap-8 @4xl:grid-cols-[minmax(0,1fr)_auto]">
-          <Details key={show.id} media={show} rank={index + 1} entry={listed.get(show.id)} />
+          <Details
+            key={show.id}
+            media={show}
+            rank={index + 1}
+            entry={listed.get(show.id)}
+          />
           <Poster key={`poster-${show.id}`} media={show} />
         </div>
 
@@ -108,16 +141,38 @@ function Backdrop({ media: m, active }: { media: Media; active: boolean }) {
   return (
     <div
       aria-hidden
-      className={cn("absolute inset-0 -z-20 transition-opacity duration-700 ease-out", active ? "opacity-100" : "opacity-0")}
+      className={cn(
+        "absolute inset-0 -z-20 transition-opacity duration-700 ease-out",
+        active ? "opacity-100" : "opacity-0",
+      )}
     >
-      {m.coverImage.color ? <div className="absolute inset-0 opacity-30" style={{ backgroundColor: m.coverImage.color }} /> : null}
+      {m.coverImage.color ? (
+        <div
+          className="absolute inset-0 opacity-30"
+          style={{ backgroundColor: m.coverImage.color }}
+        />
+      ) : null}
       {/* Narrow (phones): portrait key art, full-bleed. */}
-      {art ? <Img src={art} fade={false} className="absolute inset-0 h-full w-full object-cover object-top @3xl:hidden" /> : null}
+      {art ? (
+        <Img
+          src={art}
+          fade={false}
+          className="absolute inset-0 h-full w-full object-cover object-top @3xl:hidden"
+        />
+      ) : null}
       {/* Wide: the banner (or blurred key art) as a dimmed backdrop; the poster carries the detail. */}
       {m.bannerImage ? (
-        <Img src={m.bannerImage} fade={false} className="absolute inset-0 hidden h-full w-full object-cover object-[center_30%] opacity-80 @3xl:block" />
+        <Img
+          src={m.bannerImage}
+          fade={false}
+          className="absolute inset-0 hidden h-full w-full object-cover object-[center_30%] opacity-80 @3xl:block"
+        />
       ) : art ? (
-        <Img src={art} fade={false} className="absolute inset-0 hidden h-full w-full scale-110 object-cover opacity-50 blur-2xl @3xl:block" />
+        <Img
+          src={art}
+          fade={false}
+          className="absolute inset-0 hidden h-full w-full scale-110 object-cover opacity-50 blur-2xl @3xl:block"
+        />
       ) : null}
     </div>
   );
@@ -134,12 +189,23 @@ function Poster({ media: m }: { media: Media }) {
       aria-hidden
       className="toki-step-in hidden overflow-hidden rounded-xl shadow-2xl shadow-black/60 ring-1 ring-white/10 @4xl:block"
     >
-      <Img src={art} className="aspect-[2/3] h-[min(52svh,460px)] w-auto object-cover" />
+      <Img
+        src={art}
+        className="aspect-[2/3] h-[min(52svh,460px)] w-auto object-cover"
+      />
     </Link>
   );
 }
 
-function Details({ media: m, rank, entry }: { media: Media; rank: number; entry?: MediaListEntry }) {
+function Details({
+  media: m,
+  rank,
+  entry,
+}: {
+  media: Media;
+  rank: number;
+  entry?: MediaListEntry;
+}) {
   const title = mediaDisplayTitle(m);
   const next = m.nextAiringEpisode;
   const synopsis = cleanDescription(m.description);
@@ -151,12 +217,17 @@ function Details({ media: m, rank, entry }: { media: Media; rank: number; entry?
   ].filter(Boolean);
 
   return (
-    <div {...animeTarget(m)} className="toki-step-in flex min-w-0 max-w-3xl flex-col gap-3">
+    <div
+      {...animeTarget(m)}
+      className="toki-step-in flex min-w-0 max-w-3xl flex-col gap-3"
+    >
       <div className="flex flex-wrap items-center gap-2">
         <span className="inline-flex items-center gap-1 rounded bg-accent px-2 py-0.5 text-xs font-bold tabular-nums text-accent-fg">
           <Flame className="size-3.5" aria-hidden />#{rank}
         </span>
-        <span className="toki-section-title text-text-secondary">Trending now</span>
+        <span className="toki-section-title text-text-secondary">
+          Trending now
+        </span>
         {next?.episode != null && next.timeUntilAiring != null ? (
           <span className="rounded bg-bg/70 px-2 py-0.5 text-xs font-medium tabular-nums text-text-secondary ring-1 ring-white/10">
             Ep {next.episode} in {formatTimeUntil(next.timeUntilAiring)}
@@ -185,7 +256,10 @@ function Details({ media: m, rank, entry }: { media: Media; rank: number; entry?
       {m.genres?.length ? (
         <div className="flex flex-wrap gap-1.5">
           {m.genres.slice(0, 4).map((g) => (
-            <span key={g} className="rounded-md bg-bg/60 px-2 py-0.5 text-xs text-text-secondary ring-1 ring-white/10">
+            <span
+              key={g}
+              className="rounded-md bg-bg/60 px-2 py-0.5 text-xs text-text-secondary ring-1 ring-white/10"
+            >
               {g}
             </span>
           ))}
@@ -193,7 +267,9 @@ function Details({ media: m, rank, entry }: { media: Media; rank: number; entry?
       ) : null}
 
       {synopsis ? (
-        <p className="line-clamp-3 max-w-2xl text-[15px] leading-relaxed text-text-secondary max-sm:line-clamp-2">{synopsis}</p>
+        <p className="line-clamp-3 max-w-2xl text-[15px] leading-relaxed text-text-secondary max-sm:line-clamp-2">
+          {synopsis}
+        </p>
       ) : null}
 
       <HeroActions media={m} entry={entry} title={title} />
@@ -201,7 +277,15 @@ function Details({ media: m, rank, entry }: { media: Media; rank: number; entry?
   );
 }
 
-function HeroActions({ media, entry, title }: { media: Media; entry?: MediaListEntry; title: string }) {
+function HeroActions({
+  media,
+  entry,
+  title,
+}: {
+  media: Media;
+  entry?: MediaListEntry;
+  title: string;
+}) {
   const save = useSaveListEntry();
   const del = useDeleteListEntry();
 
@@ -212,9 +296,14 @@ function HeroActions({ media, entry, title }: { media: Media; entry?: MediaListE
         action: { label: "Undo", run: () => void del.mutateAsync(created.id) },
       });
     } catch (e) {
-      toast(e instanceof Error && e.message ? `Couldn't update your list: ${e.message}` : "Couldn't update your list.", {
-        tone: "error",
-      });
+      toast(
+        e instanceof Error && e.message
+          ? `Couldn't update your list: ${e.message}`
+          : "Couldn't update your list.",
+        {
+          tone: "error",
+        },
+      );
     }
   }
 
@@ -234,9 +323,15 @@ function HeroActions({ media, entry, title }: { media: Media; entry?: MediaListE
   if (entry) {
     return (
       <div className="flex flex-wrap items-center gap-3 pt-1">
-        <Link to="/media/$id" params={{ id: String(media.id) }} className={cn(btn, "bg-accent text-accent-fg hover:opacity-90")}>
+        <Link
+          to="/media/$id"
+          params={{ id: String(media.id) }}
+          className={cn(btn, "bg-accent text-accent-fg hover:opacity-90")}
+        >
           <Play className="size-4 fill-current" aria-hidden />
-          {entry.status === "CURRENT" || entry.status === "REPEATING" ? `Continue · Ep ${entry.progress + 1}` : "Open"}
+          {entry.status === "CURRENT" || entry.status === "REPEATING"
+            ? `Continue · Ep ${entry.progress + 1}`
+            : "Open"}
         </Link>
         <span className="rounded-md bg-bg/70 px-3 py-2 text-[13px] ring-1 ring-white/10">
           <StatusLabel status={entry.status} />
@@ -246,7 +341,12 @@ function HeroActions({ media, entry, title }: { media: Media; entry?: MediaListE
   }
   return (
     <div className="flex flex-wrap items-center gap-3 pt-1">
-      <button type="button" disabled={save.isPending} onClick={() => void add("CURRENT")} className={cn(btn, "bg-accent text-accent-fg hover:opacity-90")}>
+      <button
+        type="button"
+        disabled={save.isPending}
+        onClick={() => void add("CURRENT")}
+        className={cn(btn, "bg-accent text-accent-fg hover:opacity-90")}
+      >
         <Play className="size-4 fill-current" aria-hidden />
         Start watching
       </button>
@@ -254,7 +354,10 @@ function HeroActions({ media, entry, title }: { media: Media; entry?: MediaListE
         type="button"
         disabled={save.isPending}
         onClick={() => void add("PLANNING")}
-        className={cn(btn, "border border-white/15 bg-bg/60 font-medium text-text hover:bg-surface-hover")}
+        className={cn(
+          btn,
+          "border border-white/15 bg-bg/60 font-medium text-text hover:bg-surface-hover",
+        )}
       >
         <Plus className="size-4" aria-hidden />
         Plan to Watch
@@ -265,10 +368,22 @@ function HeroActions({ media, entry, title }: { media: Media; entry?: MediaListE
 }
 
 /** Desktop: arrows + key-art thumbnails. Touch: dots (and swipe). */
-function Picker({ shows, index, onPick }: { shows: Media[]; index: number; onPick: (i: number) => void }) {
+function Picker({
+  shows,
+  index,
+  onPick,
+}: {
+  shows: Media[];
+  index: number;
+  onPick: (i: number) => void;
+}) {
   return (
     <div className="mt-6 flex items-center justify-between gap-4">
-      <div className="flex items-center gap-1.5 pointer-coarse:hidden" role="tablist" aria-label="Trending shows">
+      <div
+        className="flex items-center gap-1.5 pointer-coarse:hidden"
+        role="tablist"
+        aria-label="Trending shows"
+      >
         {shows.map((m, i) => (
           <button
             key={m.id}
@@ -279,14 +394,23 @@ function Picker({ shows, index, onPick }: { shows: Media[]; index: number; onPic
             onClick={() => onPick(i)}
             className={cn(
               "relative overflow-hidden rounded-md ring-2 transition-[opacity,box-shadow,transform] duration-200",
-              i === index ? "opacity-100 ring-accent" : "opacity-50 ring-transparent hover:opacity-90",
+              i === index
+                ? "opacity-100 ring-accent"
+                : "opacity-50 ring-transparent hover:opacity-90",
             )}
           >
-            <Img src={m.coverImage.medium ?? m.coverImage.large} className="h-14 w-10 object-cover" />
+            <Img
+              src={m.coverImage.medium ?? m.coverImage.large}
+              className="h-14 w-10 object-cover"
+            />
           </button>
         ))}
       </div>
-      <div className="hidden items-center gap-1 pointer-coarse:flex" role="tablist" aria-label="Trending shows">
+      <div
+        className="hidden items-center gap-1 pointer-coarse:flex"
+        role="tablist"
+        aria-label="Trending shows"
+      >
         {shows.map((m, i) => (
           <button
             key={m.id}
@@ -297,13 +421,21 @@ function Picker({ shows, index, onPick }: { shows: Media[]; index: number; onPic
             onClick={() => onPick(i)}
             className="flex h-8 items-center px-0.5"
           >
-            <span className={cn("block h-1.5 rounded-full transition-[width,background-color] duration-200", i === index ? "w-6 bg-accent" : "w-1.5 bg-white/30")} />
+            <span
+              className={cn(
+                "block h-1.5 rounded-full transition-[width,background-color] duration-200",
+                i === index ? "w-6 bg-accent" : "w-1.5 bg-white/30",
+              )}
+            />
           </button>
         ))}
       </div>
 
       <div className="flex items-center gap-2">
-        <span className="text-xs tabular-nums text-text-secondary" aria-live="polite">
+        <span
+          className="text-xs tabular-nums text-text-secondary"
+          aria-live="polite"
+        >
           {index + 1} / {shows.length}
         </span>
         <HeroArrow dir={-1} onClick={() => onPick(index - 1)} />

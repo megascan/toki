@@ -1,5 +1,3 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
-import { animeTarget } from "@/components/AnimeMenu";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   ArrowRight,
@@ -11,7 +9,15 @@ import {
   Search,
   X,
 } from "lucide-react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
+import { animeTarget } from "@/components/AnimeMenu";
 import {
   Cover,
   NewBadge,
@@ -20,7 +26,7 @@ import {
   ProgressBar,
   StatusLabel,
 } from "@/components/anime";
-import { MarkWatchedButton, canMarkNext } from "@/components/MarkWatched";
+import { canMarkNext, MarkWatchedButton } from "@/components/MarkWatched";
 import { OfflineNotice } from "@/components/OfflineNotice";
 import { SectionHeading, Shelf } from "@/components/Shelf";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
@@ -35,8 +41,8 @@ import {
   userScore10,
 } from "@/lib/anilist/derive";
 import { useAllEntries } from "@/lib/anilist/hooks";
-import { useAuth } from "@/lib/auth-context";
 import type { MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
+import { useAuth } from "@/lib/auth-context";
 import { formatTimeAgo, formatTimeUntil } from "@/lib/time";
 import { cn, statusLabel } from "@/lib/utils";
 
@@ -52,7 +58,9 @@ export const LIBRARY_STATUSES: MediaListStatus[] = [
 
 export type LibrarySearch = { status?: MediaListStatus };
 
-export function parseLibrarySearch(search: Record<string, unknown>): LibrarySearch {
+export function parseLibrarySearch(
+  search: Record<string, unknown>,
+): LibrarySearch {
   const s = search.status;
   return typeof s === "string" && (LIBRARY_STATUSES as string[]).includes(s)
     ? { status: s as MediaListStatus }
@@ -61,7 +69,8 @@ export function parseLibrarySearch(search: Record<string, unknown>): LibrarySear
 
 // ─── Sorting + filtering ────────────────────────────────────────────────────
 
-type SortKey = "updated" | "title" | "score" | "progress" | "rating" | "year" | "airing";
+type SortKey =
+  "updated" | "title" | "score" | "progress" | "rating" | "year" | "airing";
 
 const SORTS: { key: SortKey; label: string }[] = [
   { key: "updated", label: "Recently updated" },
@@ -74,24 +83,38 @@ const SORTS: { key: SortKey; label: string }[] = [
 ];
 
 /** Nulls always sort last, whatever the direction. */
-const desc = (a: number | null | undefined, b: number | null | undefined) => (b ?? -Infinity) - (a ?? -Infinity);
-const asc = (a: number | null | undefined, b: number | null | undefined) => (a ?? Infinity) - (b ?? Infinity);
+const desc = (a: number | null | undefined, b: number | null | undefined) =>
+  (b ?? -Infinity) - (a ?? -Infinity);
+const asc = (a: number | null | undefined, b: number | null | undefined) =>
+  (a ?? Infinity) - (b ?? Infinity);
 
-function sortEntries(entries: MediaListEntry[], key: SortKey): MediaListEntry[] {
+function sortEntries(
+  entries: MediaListEntry[],
+  key: SortKey,
+): MediaListEntry[] {
   const out = [...entries];
   switch (key) {
     case "title":
-      return out.sort((a, b) => mediaDisplayTitle(a.media).localeCompare(mediaDisplayTitle(b.media)));
+      return out.sort((a, b) =>
+        mediaDisplayTitle(a.media).localeCompare(mediaDisplayTitle(b.media)),
+      );
     case "score":
       return out.sort((a, b) => desc(userScore10(a), userScore10(b)));
     case "rating":
-      return out.sort((a, b) => desc(a.media.averageScore, b.media.averageScore));
+      return out.sort((a, b) =>
+        desc(a.media.averageScore, b.media.averageScore),
+      );
     case "progress":
       return out.sort((a, b) => desc(progressRatio(a), progressRatio(b)));
     case "year":
       return out.sort((a, b) => desc(a.media.seasonYear, b.media.seasonYear));
     case "airing":
-      return out.sort((a, b) => asc(a.media.nextAiringEpisode?.airingAt, b.media.nextAiringEpisode?.airingAt));
+      return out.sort((a, b) =>
+        asc(
+          a.media.nextAiringEpisode?.airingAt,
+          b.media.nextAiringEpisode?.airingAt,
+        ),
+      );
     default:
       return out.sort((a, b) => desc(a.updatedAt, b.updatedAt));
   }
@@ -100,19 +123,32 @@ function sortEntries(entries: MediaListEntry[], key: SortKey): MediaListEntry[] 
 function matches(entry: MediaListEntry, q: string): boolean {
   if (!q) return true;
   const t = entry.media.title;
-  return [t.userPreferred, t.english, t.romaji, t.native, ...(entry.media.synonyms ?? [])].some((s) =>
-    s?.toLowerCase().includes(q),
-  );
+  return [
+    t.userPreferred,
+    t.english,
+    t.romaji,
+    t.native,
+    ...(entry.media.synonyms ?? []),
+  ].some((s) => s?.toLowerCase().includes(q));
 }
 
-type GridGroup = { key: string; title: string; subtitle?: string; entries: MediaListEntry[] };
+type GridGroup = {
+  key: string;
+  title: string;
+  subtitle?: string;
+  entries: MediaListEntry[];
+};
 
 /** Watching, split by what you can do next. */
 function watchingGroups(entries: MediaListEntry[]): GridGroup[] {
   const groups = [
     { key: "behind", title: "New episodes", entries: [] as MediaListEntry[] },
     { key: "caught-up", title: "Caught up", entries: [] as MediaListEntry[] },
-    { key: "not-started", title: "Not started", entries: [] as MediaListEntry[] },
+    {
+      key: "not-started",
+      title: "Not started",
+      entries: [] as MediaListEntry[],
+    },
   ];
   for (const e of entries) {
     if (e.progress === 0) groups[2].entries.push(e);
@@ -125,14 +161,20 @@ function watchingGroups(entries: MediaListEntry[]): GridGroup[] {
     "caught-up": "You're up to date — waiting on the next episode",
     "not-started": "On your list, episode 1 still ahead",
   };
-  return groups.filter((g) => g.entries.length).map((g) => ({ ...g, subtitle: subtitles[g.key] }));
+  return groups
+    .filter((g) => g.entries.length)
+    .map((g) => ({ ...g, subtitle: subtitles[g.key] }));
 }
 
 // ─── Persisted view preferences (device-level) ──────────────────────────────
 
 type View = "grid" | "list";
 
-function useStored<T extends string>(key: string, fallback: T, allowed: readonly T[]) {
+function useStored<T extends string>(
+  key: string,
+  fallback: T,
+  allowed: readonly T[],
+) {
   const [value, setValue] = useState<T>(() => {
     const v = localStorage.getItem(key) as T | null;
     return v && allowed.includes(v) ? v : fallback;
@@ -154,21 +196,47 @@ const PAGE = "mx-auto w-full max-w-[1440px] px-6 @5xl:px-8";
 export function LibraryPage() {
   const { status } = useSearch({ from: "/authed/library" });
   const navigate = useNavigate({ from: "/library" });
-  const { all, byStatus, isLoading, data, isFetching, refetch, fromCache, cachedAt, dataUpdatedAt, isError, error } =
-    useAllEntries();
+  const {
+    all,
+    byStatus,
+    isLoading,
+    data,
+    isFetching,
+    refetch,
+    fromCache,
+    cachedAt,
+    dataUpdatedAt,
+    isError,
+    error,
+  } = useAllEntries();
   const [filter, setFilter] = useState("");
-  const [sort, setSort] = useStored<SortKey>("toki:library:sort", "updated", SORTS.map((s) => s.key));
-  const [view, setView] = useStored<View>("toki:library:view", "grid", ["grid", "list"]);
+  const [sort, setSort] = useStored<SortKey>(
+    "toki:library:sort",
+    "updated",
+    SORTS.map((s) => s.key),
+  );
+  const [view, setView] = useStored<View>("toki:library:view", "grid", [
+    "grid",
+    "list",
+  ]);
   const q = filter.trim().toLowerCase();
 
-  const counts = new Map<MediaListStatus, number>(LIBRARY_STATUSES.map((s) => [s, byStatus.get(s)?.length ?? 0]));
+  const counts = new Map<MediaListStatus, number>(
+    LIBRARY_STATUSES.map((s) => [s, byStatus.get(s)?.length ?? 0]),
+  );
   const stats = useMemo(() => listStats(all), [all]);
 
   /** Visible entries per status (filtered + sorted). */
   const sections = useMemo(() => {
     const statuses = status ? [status] : LIBRARY_STATUSES;
     return statuses
-      .map((s) => ({ status: s, entries: sortEntries(all.filter((e) => e.status === s && matches(e, q)), sort) }))
+      .map((s) => ({
+        status: s,
+        entries: sortEntries(
+          all.filter((e) => e.status === s && matches(e, q)),
+          sort,
+        ),
+      }))
       .filter((sec) => sec.entries.length > 0);
   }, [all, status, q, sort]);
   const shown = sections.reduce((n, s) => n + s.entries.length, 0);
@@ -179,12 +247,19 @@ export function LibraryPage() {
       sections.flatMap<GridGroup>((sec) =>
         status && (sec.status === "CURRENT" || sec.status === "REPEATING")
           ? watchingGroups(sec.entries)
-          : [{ key: sec.status, title: statusLabel(sec.status), entries: sec.entries }],
+          : [
+              {
+                key: sec.status,
+                title: statusLabel(sec.status),
+                entries: sec.entries,
+              },
+            ],
       ),
     [sections, status],
   );
 
-  const setStatus = (next?: MediaListStatus) => void navigate({ search: next ? { status: next } : {} });
+  const setStatus = (next?: MediaListStatus) =>
+    void navigate({ search: next ? { status: next } : {} });
   const loading = isLoading && !data;
 
   return (
@@ -199,10 +274,17 @@ export function LibraryPage() {
           onSync={() => void refetch()}
         />
         {fromCache && data ? (
-          <OfflineNotice cachedAt={cachedAt} retrying={isFetching} onRetry={refetch} />
+          <OfflineNotice
+            cachedAt={cachedAt}
+            retrying={isFetching}
+            onRetry={refetch}
+          />
         ) : null}
         {isError && !data ? (
-          <p className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error" role="alert">
+          <p
+            className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error"
+            role="alert"
+          >
             {(error as Error)?.message ?? "Couldn't load your list."}
           </p>
         ) : null}
@@ -225,13 +307,26 @@ export function LibraryPage() {
         {loading ? (
           <PosterSkeletonGrid count={18} />
         ) : shown === 0 ? (
-          <EmptyLibrary query={filter.trim()} status={status} libraryEmpty={!all.length} onClear={() => setFilter("")} />
+          <EmptyLibrary
+            query={filter.trim()}
+            status={status}
+            libraryEmpty={!all.length}
+            onClear={() => setFilter("")}
+          />
         ) : view === "list" ? (
           <div className="space-y-8">
             {sections.map((sec, i) => (
               <Rise key={sec.status} i={i}>
-                <section className="space-y-3" aria-label={statusLabel(sec.status)}>
-                  {!status ? <SectionHeading title={statusLabel(sec.status)} count={sec.entries.length} /> : null}
+                <section
+                  className="space-y-3"
+                  aria-label={statusLabel(sec.status)}
+                >
+                  {!status ? (
+                    <SectionHeading
+                      title={statusLabel(sec.status)}
+                      count={sec.entries.length}
+                    />
+                  ) : null}
                   <ListView
                     entries={sec.entries}
                     hideStatus={Boolean(status)}
@@ -250,9 +345,16 @@ export function LibraryPage() {
               <Rise key={g.key} i={i}>
                 <section className="space-y-4" aria-label={g.title}>
                   {gridGroups.length > 1 || !status ? (
-                    <SectionHeading title={g.title} count={g.entries.length} subtitle={g.subtitle} />
+                    <SectionHeading
+                      title={g.title}
+                      count={g.entries.length}
+                      subtitle={g.subtitle}
+                    />
                   ) : null}
-                  <PosterGrid entries={g.entries} hideStatus={Boolean(status)} />
+                  <PosterGrid
+                    entries={g.entries}
+                    hideStatus={Boolean(status)}
+                  />
                 </section>
               </Rise>
             ))}
@@ -265,7 +367,10 @@ export function LibraryPage() {
 
 function Rise({ i, children }: { i: number; children: ReactNode }) {
   return (
-    <div className="toki-rise" style={{ "--i": Math.min(i, 6) } as CSSProperties}>
+    <div
+      className="toki-rise"
+      style={{ "--i": Math.min(i, 6) } as CSSProperties}
+    >
       {children}
     </div>
   );
@@ -299,7 +404,9 @@ function LibraryHeader({
   return (
     <header className="toki-rise flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
       <div className="min-w-0">
-        <h1 className="text-[28px] font-semibold leading-tight tracking-tight text-text">Library</h1>
+        <h1 className="text-[28px] font-semibold leading-tight tracking-tight text-text">
+          Library
+        </h1>
         <p className="mt-1 text-sm text-text-secondary">
           {loading
             ? "Loading your list…"
@@ -315,7 +422,9 @@ function LibraryHeader({
         <div className="flex items-center gap-2">
           {syncedAt ? (
             <span className="text-xs text-text-muted" role="status">
-              {syncing ? "Syncing with AniList…" : `Synced ${formatTimeAgo(syncedAt / 1000)}`}
+              {syncing
+                ? "Syncing with AniList…"
+                : `Synced ${formatTimeAgo(syncedAt / 1000)}`}
             </span>
           ) : null}
           <button
@@ -326,7 +435,10 @@ function LibraryHeader({
             title="Sync with AniList"
             className="flex size-8 pointer-coarse:size-11 items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-60"
           >
-            <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} aria-hidden />
+            <RefreshCw
+              className={cn("size-3.5", syncing && "animate-spin")}
+              aria-hidden
+            />
           </button>
         </div>
       )}
@@ -361,9 +473,23 @@ function Toolbar({
 }) {
   return (
     <div className="sticky top-0 z-20 mt-4 border-b border-border bg-bg">
-      <div className={cn(PAGE, "flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5")}>
-        <div className="-mx-1 flex min-w-0 gap-1 overflow-x-auto px-1" role="tablist" aria-label="List status">
-          <StatusTab active={!status} onClick={() => onStatus()} label="All" count={total} />
+      <div
+        className={cn(
+          PAGE,
+          "flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5",
+        )}
+      >
+        <div
+          className="-mx-1 flex min-w-0 gap-1 overflow-x-auto px-1"
+          role="tablist"
+          aria-label="List status"
+        >
+          <StatusTab
+            active={!status}
+            onClick={() => onStatus()}
+            label="All"
+            count={total}
+          />
           {LIBRARY_STATUSES.map((s) => (
             <StatusTab
               key={s}
@@ -379,7 +505,10 @@ function Toolbar({
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:flex-nowrap">
           <label className="relative min-w-0 basis-full sm:basis-auto">
             <span className="sr-only">Filter your library</span>
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-muted" aria-hidden />
+            <Search
+              className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-muted"
+              aria-hidden
+            />
             <input
               value={filter}
               onChange={(e) => onFilter(e.target.value)}
@@ -412,10 +541,16 @@ function Toolbar({
                 </option>
               ))}
             </select>
-            <ChevronDown className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-text-muted" aria-hidden />
+            <ChevronDown
+              className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-text-muted"
+              aria-hidden
+            />
           </label>
 
-          <div className="flex rounded-md border border-border bg-surface p-0.5" role="radiogroup" aria-label="View">
+          <fieldset
+            className="m-0 flex rounded-md border border-border bg-surface p-0.5"
+            aria-label="View"
+          >
             {(
               [
                 ["grid", LayoutGrid, "Grid"],
@@ -425,20 +560,21 @@ function Toolbar({
               <button
                 key={v}
                 type="button"
-                role="radio"
-                aria-checked={view === v}
+                aria-pressed={view === v}
                 aria-label={label}
                 title={label}
                 onClick={() => onView(v)}
                 className={cn(
                   "flex size-7 items-center justify-center rounded transition-colors pointer-coarse:size-10",
-                  view === v ? "bg-surface-active text-text" : "text-text-muted hover:text-text",
+                  view === v
+                    ? "bg-surface-active text-text"
+                    : "text-text-muted hover:text-text",
                 )}
               >
                 <Icon className="size-3.5" aria-hidden />
               </button>
             ))}
-          </div>
+          </fieldset>
         </div>
       </div>
     </div>
@@ -467,11 +603,20 @@ function StatusTab({
       onClick={onClick}
       className={cn(
         "flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors pointer-coarse:h-11",
-        active ? "bg-accent/10 text-accent" : "text-text-secondary hover:bg-surface-hover hover:text-text",
+        active
+          ? "bg-accent/10 text-accent"
+          : "text-text-secondary hover:bg-surface-hover hover:text-text",
       )}
     >
       {label}
-      <span className={cn("text-xs tabular-nums", active ? "text-accent/80" : "text-text-muted")}>{count}</span>
+      <span
+        className={cn(
+          "text-xs tabular-nums",
+          active ? "text-accent/80" : "text-text-muted",
+        )}
+      >
+        {count}
+      </span>
     </button>
   );
 }
@@ -539,8 +684,16 @@ const COLUMNS: { label: string; sort?: SortKey; className: string }[] = [
   { label: "Title", sort: "title", className: "min-w-0 flex-1" },
   { label: "Progress", sort: "progress", className: "w-[220px] shrink-0" },
   { label: "Score", sort: "score", className: "w-[64px] shrink-0 text-right" },
-  { label: "AniList", sort: "rating", className: "hidden w-[64px] shrink-0 text-right @4xl:block" },
-  { label: "Updated", sort: "updated", className: "hidden w-[84px] shrink-0 text-right @3xl:block" },
+  {
+    label: "AniList",
+    sort: "rating",
+    className: "hidden w-[64px] shrink-0 text-right @4xl:block",
+  },
+  {
+    label: "Updated",
+    sort: "updated",
+    className: "hidden w-[84px] shrink-0 text-right @3xl:block",
+  },
 ];
 
 function ListView({
@@ -555,34 +708,45 @@ function ListView({
   onSort: (s: SortKey) => void;
 }) {
   return (
-    <div className="overflow-hidden rounded-lg border border-border bg-surface" role="table">
-      <div className="flex items-center gap-4 border-b border-border px-3 py-2" role="row">
-        {COLUMNS.map((c) => (
-          <div key={c.label} className={c.className} role="columnheader" aria-sort={c.sort === sort ? "descending" : undefined}>
-            {c.sort ? (
-              <button
-                type="button"
-                onClick={() => onSort(c.sort!)}
-                className={cn(
-                  "inline-flex items-center gap-0.5 text-[11px] font-semibold uppercase tracking-wide transition-colors",
-                  c.sort === sort ? "text-text" : "text-text-muted hover:text-text-secondary",
-                )}
-              >
-                {c.label}
-                {c.sort === sort ? <ChevronUp className="size-3 rotate-180" aria-hidden /> : null}
-              </button>
-            ) : (
-              <span className="toki-section-title">{c.label}</span>
-            )}
-          </div>
-        ))}
-      </div>
-      <div role="rowgroup">
+    <table className="block w-full overflow-hidden rounded-lg border border-border bg-surface">
+      <thead className="block">
+        <tr className="flex items-center gap-4 border-b border-border px-3 py-2">
+          {COLUMNS.map((c) => (
+            <th
+              key={c.label}
+              scope="col"
+              className={cn("block text-left font-normal", c.className)}
+              aria-sort={c.sort === sort ? "descending" : undefined}
+            >
+              {c.sort ? (
+                <button
+                  type="button"
+                  onClick={() => onSort(c.sort!)}
+                  className={cn(
+                    "inline-flex items-center gap-0.5 text-[11px] font-semibold uppercase tracking-wide transition-colors",
+                    c.sort === sort
+                      ? "text-text"
+                      : "text-text-muted hover:text-text-secondary",
+                  )}
+                >
+                  {c.label}
+                  {c.sort === sort ? (
+                    <ChevronUp className="size-3 rotate-180" aria-hidden />
+                  ) : null}
+                </button>
+              ) : (
+                <span className="toki-section-title">{c.label}</span>
+              )}
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody className="block">
         {entries.map((e) => (
           <ListRow key={e.id} entry={e} hideStatus={hideStatus} />
         ))}
-      </div>
-    </div>
+      </tbody>
+    </table>
   );
 }
 
@@ -601,18 +765,26 @@ function ListRow({
   const airing = m.nextAiringEpisode;
   const meta = [
     m.format?.replace(/_/g, " "),
-    m.season && m.seasonYear ? seasonLabel(m.season, m.seasonYear) : m.seasonYear,
+    m.season && m.seasonYear
+      ? seasonLabel(m.season, m.seasonYear)
+      : m.seasonYear,
     m.genres?.slice(0, 2).join(", "),
   ].filter(Boolean);
 
   return (
-    <div
+    <tr
       {...animeTarget(m)}
-      role="row"
       className="flex items-center gap-4 border-b border-border px-3 py-2 transition-colors last:border-b-0 hover:bg-surface-hover"
     >
-      <div role="cell" className="flex min-w-0 flex-1 items-center gap-3">
-        <Link to="/media/$id" params={{ id: String(m.id) }} tabIndex={-1} aria-hidden className="shrink-0" {...hover.trigger}>
+      <td className="flex min-w-0 flex-1 items-center gap-3">
+        <Link
+          to="/media/$id"
+          params={{ id: String(m.id) }}
+          tabIndex={-1}
+          aria-hidden
+          className="shrink-0"
+          {...hover.trigger}
+        >
           <Cover entry={entry} size="medium" className="h-14 w-10 rounded" />
         </Link>
         {hover.card}
@@ -628,13 +800,17 @@ function ListRow({
             <NewBadge count={newEpisodes(entry)} className="shrink-0" />
           </div>
           <div className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-text-muted">
-            {hideStatus ? null : <StatusLabel status={entry.status} className="shrink-0" />}
-            {meta.length ? <span className="truncate">{meta.join(" · ")}</span> : null}
+            {hideStatus ? null : (
+              <StatusLabel status={entry.status} className="shrink-0" />
+            )}
+            {meta.length ? (
+              <span className="truncate">{meta.join(" · ")}</span>
+            ) : null}
           </div>
         </div>
-      </div>
+      </td>
 
-      <div role="cell" className="w-[220px] shrink-0">
+      <td className="block w-[220px] shrink-0">
         <div className="flex items-center gap-2">
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
@@ -643,20 +819,29 @@ function ListRow({
                 <span className="text-text-muted"> / {m.episodes ?? "?"}</span>
               </span>
               {airing?.timeUntilAiring != null && isInProgress(entry) ? (
-                <span className="truncate text-text-muted">next {formatTimeUntil(airing.timeUntilAiring)}</span>
+                <span className="truncate text-text-muted">
+                  next {formatTimeUntil(airing.timeUntilAiring)}
+                </span>
               ) : null}
             </div>
-            {ratio != null ? <ProgressBar ratio={ratio} label={`${title} progress`} /> : <div className="h-1 rounded-full bg-border" />}
+            {ratio != null ? (
+              <ProgressBar ratio={ratio} label={`${title} progress`} />
+            ) : (
+              <div className="h-1 rounded-full bg-border" />
+            )}
           </div>
           {canMarkNext(entry) ? (
-            <MarkWatchedButton entry={entry} className="w-[72px] justify-center" />
+            <MarkWatchedButton
+              entry={entry}
+              className="w-[72px] justify-center"
+            />
           ) : (
             <span className="w-[72px] shrink-0" aria-hidden />
           )}
         </div>
-      </div>
+      </td>
 
-      <div role="cell" className="w-[64px] shrink-0 text-right text-[13px] tabular-nums">
+      <td className="block w-[64px] shrink-0 text-right text-[13px] tabular-nums">
         {score != null ? (
           <span className="font-semibold text-text">
             <span className="text-accent">★</span> {formatScore(score)}
@@ -664,26 +849,48 @@ function ListRow({
         ) : (
           <span className="text-text-muted">—</span>
         )}
-      </div>
-      <div role="cell" className="hidden w-[64px] shrink-0 text-right text-[13px] tabular-nums text-text-secondary @4xl:block">
-        {m.averageScore != null ? (m.averageScore / 10).toFixed(1) : <span className="text-text-muted">—</span>}
-      </div>
-      <div role="cell" className="hidden w-[84px] shrink-0 text-right text-xs tabular-nums text-text-muted @3xl:block">
+      </td>
+      <td className="hidden w-[64px] shrink-0 text-right text-[13px] tabular-nums text-text-secondary @4xl:block">
+        {m.averageScore != null ? (
+          (m.averageScore / 10).toFixed(1)
+        ) : (
+          <span className="text-text-muted">—</span>
+        )}
+      </td>
+      <td className="hidden w-[84px] shrink-0 text-right text-xs tabular-nums text-text-muted @3xl:block">
         {entry.updatedAt ? formatTimeAgo(entry.updatedAt) : "—"}
-      </div>
-    </div>
+      </td>
+    </tr>
   );
 }
 
 // ─── Empty states ───────────────────────────────────────────────────────────
 
 const EMPTY_COPY: Record<MediaListStatus, { title: string; body: string }> = {
-  CURRENT: { title: "Nothing on the go", body: "Start something and it'll show up here, with new episodes flagged." },
-  REPEATING: { title: "No rewatches right now", body: "Rewatching an old favourite? Set its status to Rewatching." },
-  PLANNING: { title: "Your backlog is empty", body: "Save shows you want to get to — they'll wait for you here." },
-  COMPLETED: { title: "Nothing finished yet", body: "Shows you complete land here, with your score." },
-  PAUSED: { title: "Nothing on hold", body: "Shows you pause keep your place here until you're back." },
-  DROPPED: { title: "Nothing dropped", body: "Every show you've started is still in the running." },
+  CURRENT: {
+    title: "Nothing on the go",
+    body: "Start something and it'll show up here, with new episodes flagged.",
+  },
+  REPEATING: {
+    title: "No rewatches right now",
+    body: "Rewatching an old favourite? Set its status to Rewatching.",
+  },
+  PLANNING: {
+    title: "Your backlog is empty",
+    body: "Save shows you want to get to — they'll wait for you here.",
+  },
+  COMPLETED: {
+    title: "Nothing finished yet",
+    body: "Shows you complete land here, with your score.",
+  },
+  PAUSED: {
+    title: "Nothing on hold",
+    body: "Shows you pause keep your place here until you're back.",
+  },
+  DROPPED: {
+    title: "Nothing dropped",
+    body: "Every show you've started is still in the running.",
+  },
 };
 
 function EmptyLibrary({
@@ -698,14 +905,24 @@ function EmptyLibrary({
   onClear: () => void;
 }) {
   const copy = query
-    ? { title: `Nothing matches “${query}”`, body: "Not on your list — but it might be on AniList." }
+    ? {
+        title: `Nothing matches “${query}”`,
+        body: "Not on your list — but it might be on AniList.",
+      }
     : libraryEmpty || !status
-      ? { title: "Your library is empty — let's fix that.", body: "Add a few shows and they'll live here, with your progress and scores." }
+      ? {
+          title: "Your library is empty — let's fix that.",
+          body: "Add a few shows and they'll live here, with your progress and scores.",
+        }
       : EMPTY_COPY[status];
   return (
     <section className="toki-step-in mx-auto max-w-md py-16 text-center">
-      <h2 className="text-[22px] font-semibold tracking-tight text-text">{copy.title}</h2>
-      <p className="mt-2 text-[15px] leading-relaxed text-text-secondary">{copy.body}</p>
+      <h2 className="text-[22px] font-semibold tracking-tight text-text">
+        {copy.title}
+      </h2>
+      <p className="mt-2 text-[15px] leading-relaxed text-text-secondary">
+        {copy.body}
+      </p>
       <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
         <Link
           to="/search"

@@ -50,8 +50,14 @@ function emit() {
 function read(): Profile[] {
   if (cache) return cache;
   try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? "null") as Profile[] | null;
-    cache = Array.isArray(raw) ? raw.filter((p) => Number.isInteger(p?.id) && (p.id > 0 || isLocalProfile(p))) : [];
+    const raw = JSON.parse(localStorage.getItem(KEY) ?? "null") as
+      | Profile[]
+      | null;
+    cache = Array.isArray(raw)
+      ? raw.filter(
+          (p) => Number.isInteger(p?.id) && (p.id > 0 || isLocalProfile(p)),
+        )
+      : [];
   } catch {
     cache = [];
   }
@@ -73,28 +79,42 @@ export function getProfiles(): Profile[] {
 }
 
 export function useProfiles(): Profile[] {
-  return useSyncExternalStore(
-    (l) => {
-      listeners.add(l);
-      return () => listeners.delete(l);
-    },
-    read,
-  );
+  return useSyncExternalStore((l) => {
+    listeners.add(l);
+    return () => listeners.delete(l);
+  }, read);
 }
 
 /** Add a profile, or refresh an existing one's name/avatar and mark it signed in. */
-export function upsertProfile(p: { id: number; name: string; avatar: string | null }) {
+export function upsertProfile(p: {
+  id: number;
+  name: string;
+  avatar: string | null;
+}) {
   const list = read();
   const existing = list.find((x) => x.id === p.id);
   if (existing) {
-    if (existing.name === p.name && existing.avatar === p.avatar && !existing.signedOut) return;
-    write(list.map((x) => (x.id === p.id ? { ...x, name: p.name, avatar: p.avatar, signedOut: false } : x)));
+    if (
+      existing.name === p.name &&
+      existing.avatar === p.avatar &&
+      !existing.signedOut
+    )
+      return;
+    write(
+      list.map((x) =>
+        x.id === p.id
+          ? { ...x, name: p.name, avatar: p.avatar, signedOut: false }
+          : x,
+      ),
+    );
   } else {
     write([...list, { ...p, addedAt: Date.now() }]);
   }
 }
 
-export function isLocalProfile(p: Pick<Profile, "id" | "kind"> | null | undefined): boolean {
+export function isLocalProfile(
+  p: Pick<Profile, "id" | "kind"> | null | undefined,
+): boolean {
   return p?.kind === "local" && p.id < 0;
 }
 
@@ -107,7 +127,10 @@ export function createLocalProfile(name: string): number {
   do id = -(1 + Math.floor(Math.random() * 2 ** 31));
   while (list.some((p) => p.id === id));
   const clean = name.trim().slice(0, MAX_NAME_LENGTH) || "Me";
-  write([...list, { id, kind: "local", name: clean, avatar: null, addedAt: Date.now() }]);
+  write([
+    ...list,
+    { id, kind: "local", name: clean, avatar: null, addedAt: Date.now() },
+  ]);
   return id;
 }
 
@@ -115,7 +138,11 @@ export function createLocalProfile(name: string): number {
 export function renameProfile(id: number, name: string) {
   const clean = name.trim().slice(0, MAX_NAME_LENGTH);
   if (!clean) return;
-  write(read().map((x) => (x.id === id && isLocalProfile(x) ? { ...x, name: clean } : x)));
+  write(
+    read().map((x) =>
+      x.id === id && isLocalProfile(x) ? { ...x, name: clean } : x,
+    ),
+  );
 }
 
 export function markSignedOut(id: number) {
@@ -179,7 +206,8 @@ export function adoptUnscopedLocal(id: number) {
     try {
       const v = localStorage.getItem(key);
       if (v == null) continue;
-      if (localStorage.getItem(scopedKey(key, id)) == null) localStorage.setItem(scopedKey(key, id), v);
+      if (localStorage.getItem(scopedKey(key, id)) == null)
+        localStorage.setItem(scopedKey(key, id), v);
       localStorage.removeItem(key);
     } catch {
       // Best effort: worst case this person picks their prefs again.
@@ -192,7 +220,8 @@ export function copyProfileLocal(from: number, to: number) {
   for (const key of PROFILE_LS_KEYS) {
     try {
       const v = localStorage.getItem(scopedKey(key, from));
-      if (v != null && localStorage.getItem(scopedKey(key, to)) == null) localStorage.setItem(scopedKey(key, to), v);
+      if (v != null && localStorage.getItem(scopedKey(key, to)) == null)
+        localStorage.setItem(scopedKey(key, to), v);
     } catch {
       // Best effort.
     }
@@ -229,9 +258,20 @@ export function isValidPin(pin: string): boolean {
 }
 
 async function derive(pin: string, salt: Uint8Array): Promise<string> {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(pin),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
   const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt: salt as BufferSource, iterations: PIN_ITERATIONS },
+    {
+      name: "PBKDF2",
+      hash: "SHA-256",
+      salt: salt as BufferSource,
+      iterations: PIN_ITERATIONS,
+    },
     key,
     256,
   );
@@ -239,7 +279,8 @@ async function derive(pin: string, salt: Uint8Array): Promise<string> {
 }
 
 export async function setProfilePin(id: number, pin: string | null) {
-  if (pin != null && !isValidPin(pin)) throw new Error(`A PIN is ${PIN_LENGTH} digits.`);
+  if (pin != null && !isValidPin(pin))
+    throw new Error(`A PIN is ${PIN_LENGTH} digits.`);
   let next: PinHash | undefined;
   if (pin != null) {
     const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -255,18 +296,27 @@ const tries = new Map<number, { count: number; until: number }>();
 export type PinCheck = { ok: true } | { ok: false; retryInMs: number };
 
 /** True for an unlocked profile. */
-export async function verifyProfilePin(id: number, pin: string, now = Date.now()): Promise<PinCheck> {
+export async function verifyProfilePin(
+  id: number,
+  pin: string,
+  now = Date.now(),
+): Promise<PinCheck> {
   const profile = read().find((x) => x.id === id);
   if (!profile?.pin) return { ok: true };
   const t = tries.get(id) ?? { count: 0, until: 0 };
   if (now < t.until) return { ok: false, retryInMs: t.until - now };
-  const ok = isValidPin(pin) && (await derive(pin, fromB64(profile.pin.salt))) === profile.pin.hash;
+  const ok =
+    isValidPin(pin) &&
+    (await derive(pin, fromB64(profile.pin.salt))) === profile.pin.hash;
   if (ok) {
     tries.delete(id);
     return { ok: true };
   }
   const count = t.count + 1;
   const locked = count >= MAX_TRIES;
-  tries.set(id, { count: locked ? 0 : count, until: locked ? now + COOLDOWN_MS : 0 });
+  tries.set(id, {
+    count: locked ? 0 : count,
+    until: locked ? now + COOLDOWN_MS : 0,
+  });
   return { ok: false, retryInMs: locked ? COOLDOWN_MS : 0 };
 }

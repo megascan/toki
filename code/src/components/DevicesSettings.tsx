@@ -5,9 +5,10 @@
  * Settings right now. Local profiles can't be paired: a phone reads the list
  * from AniList, and a local list never leaves this computer.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+
 import { Check, Copy } from "lucide-react";
 import qrcode from "qrcode-generator";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
 import { useAuth } from "@/lib/auth-context";
 import { isLocalProfile, profileSeed, useProfiles } from "@/lib/profiles";
@@ -20,7 +21,10 @@ type ServerStatus = {
   error: string | null;
 };
 
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function invoke<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
   const { invoke: inv } = await import("@tauri-apps/api/core");
   return inv<T>(cmd, args);
 }
@@ -39,7 +43,9 @@ export function ServerProfilesSync() {
       local: isLocalProfile(p),
       seed: profileSeed(p.id),
     }));
-    void invoke("server_set_profiles", { profiles: list }).catch(() => undefined);
+    void invoke("server_set_profiles", { profiles: list }).catch(
+      () => undefined,
+    );
   }, [profiles]);
   return null;
 }
@@ -55,7 +61,10 @@ export function DevicesSettings() {
     setBusy(true);
     setError(null);
     try {
-      const next = await invoke<ServerStatus>("server_configure", { enabled, port: port ?? null });
+      const next = await invoke<ServerStatus>("server_configure", {
+        enabled,
+        port: port ?? null,
+      });
       setStatus(next);
       setPortDraft(String(next.port));
     } catch (e) {
@@ -116,10 +125,16 @@ export function DevicesSettings() {
               id="server-port"
               inputMode="numeric"
               value={portDraft}
-              onChange={(e) => setPortDraft(e.target.value.replace(/\D/g, "").slice(0, 5))}
+              onChange={(e) =>
+                setPortDraft(e.target.value.replace(/\D/g, "").slice(0, 5))
+              }
               className="toki-field h-8 w-24 font-mono text-xs tabular-nums"
             />
-            <button type="submit" disabled={busy || !portValid || port === status.port} className="toki-btn h-8 text-xs">
+            <button
+              type="submit"
+              disabled={busy || !portValid || port === status.port}
+              className="toki-btn h-8 text-xs"
+            >
               Save
             </button>
           </form>
@@ -147,27 +162,40 @@ export function DevicesSettings() {
   );
 }
 
-function PairGroup({ profile }: { profile: { id: number; name: string; avatar: string | null } }) {
+function PairGroup({
+  profile,
+}: {
+  profile: { id: number; name: string; avatar: string | null };
+}) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [generation, setGeneration] = useState(0);
 
   useEffect(() => {
+    void generation;
     let cancelled = false;
     invoke<{ url: string }>("server_pair", {
       profile: { id: profile.id, name: profile.name, avatar: profile.avatar },
       seed: profileSeed(profile.id),
     })
       .then((r) => !cancelled && setUrl(r.url))
-      .catch((e: unknown) => !cancelled && setError(e instanceof Error ? e.message : String(e)));
+      .catch(
+        (e: unknown) =>
+          !cancelled && setError(e instanceof Error ? e.message : String(e)),
+      );
     return () => {
       cancelled = true;
     };
   }, [profile.id, profile.name, profile.avatar, generation]);
 
   async function unlink() {
-    if (!window.confirm(`Sign out every phone and tablet paired as ${profile.name}? They'll need the new QR code.`)) return;
+    if (
+      !window.confirm(
+        `Sign out every phone and tablet paired as ${profile.name}? They'll need the new QR code.`,
+      )
+    )
+      return;
     try {
       await invoke("server_unpair", { profileId: profile.id });
       setUrl(null);
@@ -183,17 +211,28 @@ function PairGroup({ profile }: { profile: { id: number; name: string; avatar: s
       description="Scan with the phone's camera. Anyone with this code can use Toki as you — like handing them your sign-in."
     >
       <div className="flex flex-col items-center gap-5 px-4 py-5 sm:flex-row sm:items-start">
-        {url ? <QrCode text={url} /> : <div className="size-44 shrink-0 rounded-lg bg-surface-active" aria-hidden />}
+        {url ? (
+          <QrCode text={url} />
+        ) : (
+          <div
+            className="size-44 shrink-0 rounded-lg bg-surface-active"
+            aria-hidden
+          />
+        )}
         <ol className="min-w-0 flex-1 list-decimal space-y-2 pl-4 text-sm text-text-secondary marker:text-text-muted">
           <li>Connect the phone to the same Wi-Fi as this computer.</li>
           <li>Scan the code, or open the link below on the phone.</li>
           <li>
-            Add it to the home screen when Toki suggests it — it opens like an app, already signed in.
+            Add it to the home screen when Toki suggests it — it opens like an
+            app, already signed in.
           </li>
         </ol>
       </div>
       {url ? (
-        <SettingsRow label="Pairing link" hint={<code className="break-all text-text-secondary">{url}</code>}>
+        <SettingsRow
+          label="Pairing link"
+          hint={<code className="break-all text-text-secondary">{url}</code>}
+        >
           <button
             type="button"
             onClick={() =>
@@ -204,12 +243,19 @@ function PairGroup({ profile }: { profile: { id: number; name: string; avatar: s
             }
             className="toki-btn inline-flex h-8 items-center gap-1.5 text-xs"
           >
-            {copied ? <Check className="size-3.5" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
+            {copied ? (
+              <Check className="size-3.5" aria-hidden />
+            ) : (
+              <Copy className="size-3.5" aria-hidden />
+            )}
             {copied ? "Copied" : "Copy"}
           </button>
         </SettingsRow>
       ) : null}
-      <SettingsRow label="Unlink devices" hint={`Signs out every device paired as ${profile.name} and makes a new code.`}>
+      <SettingsRow
+        label="Unlink devices"
+        hint={`Signs out every device paired as ${profile.name} and makes a new code.`}
+      >
         <button
           type="button"
           onClick={() => void unlink()}
@@ -235,7 +281,9 @@ function QrCode({ text }: { text: string }) {
     qr.make();
     const n = qr.getModuleCount();
     let d = "";
-    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) d += `M${c} ${r}h1v1h-1z`;
+    for (let r = 0; r < n; r++)
+      for (let c = 0; c < n; c++)
+        if (qr.isDark(r, c)) d += `M${c} ${r}h1v1h-1z`;
     return { size: n, path: d };
   }, [text]);
   const quiet = 3;

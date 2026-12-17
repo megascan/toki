@@ -2,18 +2,25 @@
  * The rest of a show page: cast, related shows, recommendations, the details
  * card and the streaming-source card. Presentation only.
  */
-import type { ReactNode } from "react";
+
 import { Link } from "@tanstack/react-router";
 import { ExternalLink } from "lucide-react";
-import { animeTarget } from "@/components/AnimeMenu";
+import type { ReactNode } from "react";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
+import { animeTarget } from "@/components/AnimeMenu";
 import { Cover, StatusLabel } from "@/components/anime";
 import { Img } from "@/components/Img";
 import { Shelf } from "@/components/Shelf";
 import { MEDIA_STATUS, sourceLabel } from "@/components/show/ShowHero";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
-import type { CharacterEdge, FuzzyDate, Media, MediaListEntry, RelatedMedia } from "@/lib/anilist/types";
+import type {
+  CharacterEdge,
+  FuzzyDate,
+  Media,
+  MediaListEntry,
+  RelatedMedia,
+} from "@/lib/anilist/types";
 import { useListedMap } from "@/lib/discover/hooks";
 import { cn } from "@/lib/utils";
 
@@ -32,10 +39,20 @@ const RELATION: Record<string, { label: string; order: number }> = {
   OTHER: { label: "Other", order: 9 },
 };
 
-function MiniCard({ media, label, entry }: { media: RelatedMedia; label?: string; entry?: MediaListEntry }) {
+function MiniCard({
+  media,
+  label,
+  entry,
+}: {
+  media: RelatedMedia;
+  label?: string;
+  entry?: MediaListEntry;
+}) {
   const title = mediaDisplayTitle(media);
   const hover = useAnimeHoverCard(media);
-  const meta = [label, media.format?.replace(/_/g, " "), media.seasonYear].filter(Boolean).join(" · ");
+  const meta = [label, media.format?.replace(/_/g, " "), media.seasonYear]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <article {...animeTarget(media)} className="group w-[140px] shrink-0">
       <Link
@@ -45,7 +62,10 @@ function MiniCard({ media, label, entry }: { media: RelatedMedia; label?: string
         aria-label={title}
         {...hover.trigger}
       >
-        <Cover entry={{ media }} className="h-full w-full transition-transform duration-200 group-hover:scale-[1.02]" />
+        <Cover
+          entry={{ media }}
+          className="h-full w-full transition-transform duration-200 group-hover:scale-[1.02]"
+        />
         {media.averageScore ? (
           <span className="absolute right-1.5 top-1.5 rounded bg-bg/80 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-text">
             ★ {(media.averageScore / 10).toFixed(1)}
@@ -73,12 +93,26 @@ function MiniCard({ media, label, entry }: { media: RelatedMedia; label?: string
 export function RelatedShelf({ media }: { media: Media }) {
   const listed = useListedMap();
   const edges = (media.relations?.edges ?? [])
-    .filter((e) => e.node && e.node.type === "ANIME" && e.node.format !== "MUSIC" && e.relationType !== "CHARACTER")
-    .sort((a, b) => (RELATION[a.relationType ?? ""]?.order ?? 99) - (RELATION[b.relationType ?? ""]?.order ?? 99))
+    .filter(
+      (e) =>
+        e.node &&
+        e.node.type === "ANIME" &&
+        e.node.format !== "MUSIC" &&
+        e.relationType !== "CHARACTER",
+    )
+    .sort(
+      (a, b) =>
+        (RELATION[a.relationType ?? ""]?.order ?? 99) -
+        (RELATION[b.relationType ?? ""]?.order ?? 99),
+    )
     .slice(0, 16);
   if (!edges.length) return null;
   return (
-    <Shelf title="Related" count={edges.length} subtitle="Seasons, sequels and side stories">
+    <Shelf
+      title="Related"
+      count={edges.length}
+      subtitle="Seasons, sequels and side stories"
+    >
       {edges.map((e) => (
         <MiniCard
           key={e.node!.id}
@@ -98,7 +132,11 @@ export function RecommendedShelf({ media }: { media: Media }) {
     .map((n) => n.mediaRecommendation!);
   if (!recs.length) return null;
   return (
-    <Shelf title="If you like this" count={recs.length} subtitle="What AniList users recommend alongside it">
+    <Shelf
+      title="If you like this"
+      count={recs.length}
+      subtitle="What AniList users recommend alongside it"
+    >
       {recs.map((m) => (
         <MiniCard key={m.id} media={m} entry={listed.get(m.id)} />
       ))}
@@ -108,18 +146,32 @@ export function RecommendedShelf({ media }: { media: Media }) {
 
 // ─── Cast ───────────────────────────────────────────────────────────────────
 
-const ROLE: Record<string, string> = { MAIN: "Main", SUPPORTING: "Supporting", BACKGROUND: "Background" };
+const ROLE: Record<string, string> = {
+  MAIN: "Main",
+  SUPPORTING: "Supporting",
+  BACKGROUND: "Background",
+};
 
 export function CastShelf({ media }: { media: Media }) {
-  const edges = (media.characters?.edges ?? []).filter((e): e is CharacterEdge & { node: NonNullable<CharacterEdge["node"]> } => Boolean(e.node));
+  const edges = (media.characters?.edges ?? []).filter(
+    (e): e is CharacterEdge & { node: NonNullable<CharacterEdge["node"]> } =>
+      Boolean(e.node),
+  );
   if (!edges.length) return null;
   return (
     <Shelf title="Characters & voice cast" count={edges.length}>
       {edges.map((e) => {
         const va = e.voiceActors?.[0];
         return (
-          <article key={e.node.id} className="flex w-[300px] max-w-[85cqw] shrink-0 overflow-hidden rounded-lg border border-border bg-surface">
-            <Person image={e.node.image?.medium} name={e.node.name.userPreferred ?? e.node.name.full} sub={ROLE[e.role ?? ""] ?? ""} />
+          <article
+            key={e.node.id}
+            className="flex w-[300px] max-w-[85cqw] shrink-0 overflow-hidden rounded-lg border border-border bg-surface"
+          >
+            <Person
+              image={e.node.image?.medium}
+              name={e.node.name.userPreferred ?? e.node.name.full}
+              sub={ROLE[e.role ?? ""] ?? ""}
+            />
             {va ? (
               <Person
                 image={va.image?.medium}
@@ -135,16 +187,33 @@ export function CastShelf({ media }: { media: Media }) {
   );
 }
 
-function Person({ image, name, sub, align = "start" }: { image?: string | null; name: string | null; sub: string; align?: "start" | "end" }) {
+function Person({
+  image,
+  name,
+  sub,
+  align = "start",
+}: {
+  image?: string | null;
+  name: string | null;
+  sub: string;
+  align?: "start" | "end";
+}) {
   return (
-    <div className={cn("flex min-w-0 flex-1 items-center gap-2.5 p-2", align === "end" && "flex-row-reverse text-right")}>
+    <div
+      className={cn(
+        "flex min-w-0 flex-1 items-center gap-2.5 p-2",
+        align === "end" && "flex-row-reverse text-right",
+      )}
+    >
       {image ? (
         <Img src={image} className="h-16 w-11 shrink-0 rounded object-cover" />
       ) : (
         <div className="h-16 w-11 shrink-0 rounded bg-surface-active" />
       )}
       <div className="min-w-0">
-        <div className="line-clamp-2 text-xs font-medium leading-snug text-text">{name ?? "Unknown"}</div>
+        <div className="line-clamp-2 text-xs font-medium leading-snug text-text">
+          {name ?? "Unknown"}
+        </div>
         <div className="mt-0.5 text-[11px] text-text-muted">{sub}</div>
       </div>
     </div>
@@ -156,11 +225,14 @@ function Person({ image, name, sub, align = "start" }: { image?: string | null; 
 function fuzzy(d?: FuzzyDate | null): string | null {
   if (!d?.year) return null;
   if (!d.month) return String(d.year);
-  return new Date(d.year, d.month - 1, d.day ?? 1).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    ...(d.day ? { day: "numeric" } : {}),
-  });
+  return new Date(d.year, d.month - 1, d.day ?? 1).toLocaleDateString(
+    undefined,
+    {
+      year: "numeric",
+      month: "short",
+      ...(d.day ? { day: "numeric" } : {}),
+    },
+  );
 }
 
 export function DetailsCard({ media: m }: { media: Media }) {
@@ -169,21 +241,46 @@ export function DetailsCard({ media: m }: { media: Media }) {
   const rows: [string, ReactNode][] = (
     [
       ["Format", m.format?.replace(/_/g, " ")],
-      ["Episodes", m.episodes ? `${m.episodes}${m.duration ? ` × ${m.duration} min` : ""}` : null],
-      ["Status", m.status ? MEDIA_STATUS[m.status] ?? m.status : null],
-      ["Aired", start ? (end && end !== start ? `${start} – ${end}` : m.status === "RELEASING" ? `${start} – now` : start) : null],
-      ["Season", m.season && m.seasonYear ? seasonLabel(m.season, m.seasonYear) : null],
+      [
+        "Episodes",
+        m.episodes
+          ? `${m.episodes}${m.duration ? ` × ${m.duration} min` : ""}`
+          : null,
+      ],
+      ["Status", m.status ? (MEDIA_STATUS[m.status] ?? m.status) : null],
+      [
+        "Aired",
+        start
+          ? end && end !== start
+            ? `${start} – ${end}`
+            : m.status === "RELEASING"
+              ? `${start} – now`
+              : start
+          : null,
+      ],
+      [
+        "Season",
+        m.season && m.seasonYear ? seasonLabel(m.season, m.seasonYear) : null,
+      ],
       ["Studio", m.studios?.nodes.map((s) => s.name).join(", ") || null],
       ["Source", sourceLabel(m.source)],
       ["Country", m.countryOfOrigin],
-      ["Popularity", m.popularity ? `${m.popularity.toLocaleString()} on lists` : null],
+      [
+        "Popularity",
+        m.popularity ? `${m.popularity.toLocaleString()} on lists` : null,
+      ],
       ["Favourites", m.favourites ? m.favourites.toLocaleString() : null],
     ] as [string, ReactNode][]
   ).filter(([, v]) => v);
-  const tags = (m.tags ?? []).filter((t) => !t.isMediaSpoiler && (t.rank ?? 0) >= 60).slice(0, 10);
+  const tags = (m.tags ?? [])
+    .filter((t) => !t.isMediaSpoiler && (t.rank ?? 0) >= 60)
+    .slice(0, 10);
 
   return (
-    <section className="rounded-xl border border-border bg-surface p-4" aria-labelledby="details-title">
+    <section
+      className="rounded-xl border border-border bg-surface p-4"
+      aria-labelledby="details-title"
+    >
       <h2 id="details-title" className="toki-section-title mb-3">
         Details
       </h2>
@@ -242,7 +339,10 @@ export function SourceCard({
   onNth: (n: number) => void;
 }) {
   return (
-    <section className="rounded-xl border border-border bg-surface p-4" aria-labelledby="source-title">
+    <section
+      className="rounded-xl border border-border bg-surface p-4"
+      aria-labelledby="source-title"
+    >
       <div className="flex items-center justify-between gap-2">
         <h2 id="source-title" className="toki-section-title">
           Streaming source
@@ -257,7 +357,8 @@ export function SourceCard({
         </button>
       </div>
       <p className="mt-2 truncate text-[13px] text-text-secondary">
-        ani-cli · “{query.trim() || "not set"}”{selectNth > 1 ? ` · result ${selectNth}` : ""}
+        ani-cli · “{query.trim() || "not set"}”
+        {selectNth > 1 ? ` · result ${selectNth}` : ""}
       </p>
       {open ? (
         <div className="mt-3 space-y-2">
@@ -277,13 +378,16 @@ export function SourceCard({
                 type="number"
                 min={1}
                 value={selectNth}
-                onChange={(e) => onNth(Math.max(1, Number(e.target.value) || 1))}
+                onChange={(e) =>
+                  onNth(Math.max(1, Number(e.target.value) || 1))
+                }
                 className="toki-field-sm h-9 w-full py-0 pointer-coarse:h-11"
               />
             </label>
           </div>
           <p className="text-xs leading-relaxed text-text-muted">
-            Wrong show playing? Change the search or pick a later result, then play again — Toki remembers it for this show.
+            Wrong show playing? Change the search or pick a later result, then
+            play again — Toki remembers it for this show.
           </p>
         </div>
       ) : null}

@@ -1,10 +1,5 @@
 export type MediaListStatus =
-  | "CURRENT"
-  | "PLANNING"
-  | "COMPLETED"
-  | "DROPPED"
-  | "PAUSED"
-  | "REPEATING";
+  "CURRENT" | "PLANNING" | "COMPLETED" | "DROPPED" | "PAUSED" | "REPEATING";
 
 export type MediaTitle = {
   romaji: string | null;
@@ -66,10 +61,23 @@ export type Media = {
   popularity?: number | null;
   /** Show page only (MediaById) from here down. */
   favourites?: number | null;
-  tags?: Array<{ name: string; rank: number | null; isMediaSpoiler: boolean | null }> | null;
-  airingSchedule?: { nodes: Array<{ episode: number; airingAt: number }> } | null;
-  relations?: { edges: Array<{ relationType: string | null; node: RelatedMedia | null }> } | null;
-  recommendations?: { nodes: Array<{ rating: number | null; mediaRecommendation: RelatedMedia | null }> } | null;
+  tags?: Array<{
+    name: string;
+    rank: number | null;
+    isMediaSpoiler: boolean | null;
+  }> | null;
+  airingSchedule?: {
+    nodes: Array<{ episode: number; airingAt: number }>;
+  } | null;
+  relations?: {
+    edges: Array<{ relationType: string | null; node: RelatedMedia | null }>;
+  } | null;
+  recommendations?: {
+    nodes: Array<{
+      rating: number | null;
+      mediaRecommendation: RelatedMedia | null;
+    }>;
+  } | null;
   characters?: { edges: Array<CharacterEdge> } | null;
 };
 
@@ -87,7 +95,11 @@ export type RelatedMedia = {
   coverImage: CoverImage;
 };
 
-type Person = { id: number; name: { full: string | null; userPreferred: string | null }; image: { medium: string | null } | null };
+type Person = {
+  id: number;
+  name: { full: string | null; userPreferred: string | null };
+  image: { medium: string | null } | null;
+};
 
 export type CharacterEdge = {
   role: "MAIN" | "SUPPORTING" | "BACKGROUND" | null;
@@ -129,7 +141,8 @@ export type MediaListCollection = {
 };
 
 /** How the user scores on AniList; list scores come back in this format. */
-export type ScoreFormat = "POINT_100" | "POINT_10_DECIMAL" | "POINT_10" | "POINT_5" | "POINT_3";
+export type ScoreFormat =
+  "POINT_100" | "POINT_10_DECIMAL" | "POINT_10" | "POINT_5" | "POINT_3";
 
 export type Viewer = {
   id: number;

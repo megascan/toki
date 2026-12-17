@@ -17,7 +17,11 @@ declare global {
 const KEY_LS = "toki:remote:key";
 
 export function inRemote(): boolean {
-  return typeof window !== "undefined" && Boolean(window.__TOKI_REMOTE__) && !inTauri();
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.__TOKI_REMOTE__) &&
+    !inTauri()
+  );
 }
 
 export function remoteKey(): string | null {
@@ -50,7 +54,11 @@ export function captureRemoteKey(): boolean {
     if (isStandalone() && fromLink === readLs(UNPAIRED_LS)) declined = true;
     else setRemoteKey(fromLink);
     url.searchParams.delete("key");
-    window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+    window.history.replaceState(
+      window.history.state,
+      "",
+      url.pathname + url.search + url.hash,
+    );
   }
   linkManifest();
   return declined;
@@ -111,7 +119,9 @@ function linkManifest() {
     document.head.appendChild(link);
   }
   const key = remoteKey();
-  link.href = key ? `/manifest.webmanifest?key=${encodeURIComponent(key)}` : "/manifest.webmanifest";
+  link.href = key
+    ? `/manifest.webmanifest?key=${encodeURIComponent(key)}`
+    : "/manifest.webmanifest";
 }
 
 export class RemoteUnpairedError extends Error {
@@ -128,20 +138,33 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
   try {
     res = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
-      headers: { "X-Toki-Key": key, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      headers: {
+        "X-Toki-Key": key,
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
-    throw new Error("Can't reach Toki on your computer. Is it running, and on the same network?");
+    throw new Error(
+      "Can't reach Toki on your computer. Is it running, and on the same network?",
+    );
   }
-  const data = (await res.json().catch(() => null)) as { error?: string } | null;
+  const data = (await res.json().catch(() => null)) as {
+    error?: string;
+  } | null;
   if (res.status === 401) throw new RemoteUnpairedError(data?.error);
-  if (!res.ok) throw new Error(data?.error ?? `Toki on your computer answered ${res.status}.`);
+  if (!res.ok)
+    throw new Error(
+      data?.error ?? `Toki on your computer answered ${res.status}.`,
+    );
   return data as T;
 }
 
 /** Same contract as Tauri's `invoke`, for the commands server.rs allows. */
-export function remoteInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+export function remoteInvoke<T>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
   return request<T>(`/api/invoke/${encodeURIComponent(cmd)}`, args);
 }
 
@@ -158,7 +181,12 @@ export function fetchRemoteSession(): Promise<RemoteSession> {
 
 // ─── Unpaired: pick a profile and sign in as it ─────────────────────────────
 
-export type HostProfile = { id: number; name: string; avatar: string | null; local: boolean };
+export type HostProfile = {
+  id: number;
+  name: string;
+  avatar: string | null;
+  local: boolean;
+};
 
 /** No key needed: the server answers these for unpaired devices. */
 async function publicRequest<T>(path: string, body?: unknown): Promise<T> {
@@ -170,10 +198,17 @@ async function publicRequest<T>(path: string, body?: unknown): Promise<T> {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
-    throw new Error("Can't reach Toki on your computer. Is it running, and on the same network?");
+    throw new Error(
+      "Can't reach Toki on your computer. Is it running, and on the same network?",
+    );
   }
-  const data = (await res.json().catch(() => null)) as { error?: string } | null;
-  if (!res.ok) throw new Error(data?.error ?? `Toki on your computer answered ${res.status}.`);
+  const data = (await res.json().catch(() => null)) as {
+    error?: string;
+  } | null;
+  if (!res.ok)
+    throw new Error(
+      data?.error ?? `Toki on your computer answered ${res.status}.`,
+    );
   return data as T;
 }
 
@@ -183,8 +218,14 @@ export function fetchHostProfiles(): Promise<HostProfile[]> {
 }
 
 /** Prove this device is the profile's AniList account; returns its pairing key. */
-export async function claimHostProfile(profileId: number, token: string): Promise<string> {
-  const { key } = await publicRequest<{ key: string }>("/api/claim", { profileId, token });
+export async function claimHostProfile(
+  profileId: number,
+  token: string,
+): Promise<string> {
+  const { key } = await publicRequest<{ key: string }>("/api/claim", {
+    profileId,
+    token,
+  });
   return key;
 }
 
@@ -202,7 +243,11 @@ export type InstallPlatform = "ios" | "android" | "other";
 export function installPlatform(): InstallPlatform {
   const ua = navigator.userAgent;
   // iPadOS reports itself as a Mac; touch points give it away.
-  if (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "ios";
+  if (
+    /iPhone|iPad|iPod/.test(ua) ||
+    (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
+  )
+    return "ios";
   if (/Android/.test(ua)) return "android";
   return "other";
 }

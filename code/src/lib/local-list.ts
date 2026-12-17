@@ -13,7 +13,11 @@
  * (one entry per show).
  */
 import { Store } from "@tauri-apps/plugin-store";
-import { fetchMediaSummaries, mediaSummary, type SaveListInput } from "@/lib/anilist/api";
+import {
+  fetchMediaSummaries,
+  mediaSummary,
+  type SaveListInput,
+} from "@/lib/anilist/api";
 import type {
   FuzzyDate,
   Media,
@@ -45,9 +49,15 @@ async function load(profileId: number): Promise<LocalList> {
   const s = await store();
   const raw = s
     ? await s.get<LocalList>(storeKey(profileId))
-    : (JSON.parse(localStorage.getItem(LS_PREFIX + profileId) ?? "null") as LocalList | null);
+    : (JSON.parse(
+        localStorage.getItem(LS_PREFIX + profileId) ?? "null",
+      ) as LocalList | null);
   if (!raw || !Array.isArray(raw.entries)) return EMPTY();
-  return { version: 1, entries: raw.entries, refreshedAt: raw.refreshedAt ?? 0 };
+  return {
+    version: 1,
+    entries: raw.entries,
+    refreshedAt: raw.refreshedAt ?? 0,
+  };
 }
 
 async function save(profileId: number, list: LocalList): Promise<void> {
@@ -66,18 +76,28 @@ const locks = new Map<number, Promise<unknown>>();
 function withLock<T>(profileId: number, fn: () => Promise<T>): Promise<T> {
   const prev = locks.get(profileId) ?? Promise.resolve();
   const next = prev.then(fn, fn);
-  locks.set(profileId, next.catch(() => undefined));
+  locks.set(
+    profileId,
+    next.catch(() => undefined),
+  );
   return next;
 }
 
 // ─── Reads ──────────────────────────────────────────────────────────────────
 
-export async function getLocalEntries(profileId: number): Promise<MediaListEntry[]> {
+export async function getLocalEntries(
+  profileId: number,
+): Promise<MediaListEntry[]> {
   return (await load(profileId)).entries;
 }
 
-export async function getLocalEntry(profileId: number, mediaId: number): Promise<MediaListEntry | null> {
-  return (await load(profileId)).entries.find((e) => e.mediaId === mediaId) ?? null;
+export async function getLocalEntry(
+  profileId: number,
+  mediaId: number,
+): Promise<MediaListEntry | null> {
+  return (
+    (await load(profileId)).entries.find((e) => e.mediaId === mediaId) ?? null
+  );
 }
 
 /** Status groups named the way AniList names them, so list code treats both alike. */
@@ -90,7 +110,10 @@ const GROUPS: Array<[MediaListStatus, string]> = [
   ["DROPPED", "Dropped"],
 ];
 
-export async function getLocalCollection(profileId: number, name: string): Promise<MediaListCollection> {
+export async function getLocalCollection(
+  profileId: number,
+  name: string,
+): Promise<MediaListCollection> {
   const { entries } = await load(profileId);
   return {
     user: { id: profileId, name, avatar: { large: null, medium: null } },
@@ -128,21 +151,38 @@ export function blankEntry(media: Media): MediaListEntry {
 }
 
 /** What AniList does on its side of a save: dates on start/finish, rewatch count. */
-export function applySave(base: MediaListEntry, input: SaveListInput, now = new Date()): MediaListEntry {
+export function applySave(
+  base: MediaListEntry,
+  input: SaveListInput,
+  now = new Date(),
+): MediaListEntry {
   const status = input.status ?? base.status;
   const next: MediaListEntry = {
     ...base,
     status,
     progress: Math.max(0, Math.floor(input.progress ?? base.progress)),
-    score: Math.min(10, Math.max(0, Math.round((input.score ?? base.score) * 10) / 10)),
+    score: Math.min(
+      10,
+      Math.max(0, Math.round((input.score ?? base.score) * 10) / 10),
+    ),
     notes: input.notes !== undefined ? input.notes || null : base.notes,
     updatedAt: Math.floor(now.getTime() / 1000),
   };
-  const day: FuzzyDate = { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate() };
+  const day: FuzzyDate = {
+    year: now.getFullYear(),
+    month: now.getMonth() + 1,
+    day: now.getDate(),
+  };
   if (status !== base.status) {
-    if ((status === "CURRENT" || status === "COMPLETED") && !hasDate(next.startedAt)) next.startedAt = day;
-    if (status === "COMPLETED" && !hasDate(next.completedAt)) next.completedAt = day;
-    if (status === "COMPLETED" && base.status === "REPEATING") next.repeat = (base.repeat ?? 0) + 1;
+    if (
+      (status === "CURRENT" || status === "COMPLETED") &&
+      !hasDate(next.startedAt)
+    )
+      next.startedAt = day;
+    if (status === "COMPLETED" && !hasDate(next.completedAt))
+      next.completedAt = day;
+    if (status === "COMPLETED" && base.status === "REPEATING")
+      next.repeat = (base.repeat ?? 0) + 1;
   }
   return next;
 }
@@ -159,18 +199,24 @@ export function saveLocalEntry(
   return withLock(profileId, async () => {
     const list = await load(profileId);
     const at = list.entries.findIndex(
-      (e) => (input.id != null && e.id === input.id) || (input.mediaId != null && e.mediaId === input.mediaId),
+      (e) =>
+        (input.id != null && e.id === input.id) ||
+        (input.mediaId != null && e.mediaId === input.mediaId),
     );
     let base: MediaListEntry;
     if (at >= 0) {
       base = list.entries[at];
     } else {
-      if (!input.mediaId) throw new Error("That entry isn't on this list anymore.");
+      if (!input.mediaId)
+        throw new Error("That entry isn't on this list anymore.");
       const found =
         media && media.id === input.mediaId
           ? media
           : (await fetchMediaSummaries([input.mediaId]).catch(() => []))[0];
-      if (!found) throw new Error("Couldn't look up that show. Check your connection and try again.");
+      if (!found)
+        throw new Error(
+          "Couldn't look up that show. Check your connection and try again.",
+        );
       // Starts as Planning, so adding straight to Watching stamps the start date.
       base = blankEntry(found);
     }
@@ -183,7 +229,10 @@ export function saveLocalEntry(
   });
 }
 
-export function deleteLocalEntry(profileId: number, entryId: number): Promise<boolean> {
+export function deleteLocalEntry(
+  profileId: number,
+  entryId: number,
+): Promise<boolean> {
   return withLock(profileId, async () => {
     const list = await load(profileId);
     const entries = list.entries.filter((e) => e.id !== entryId);
@@ -209,7 +258,11 @@ export function mergeLocalEntries(
     const byMedia = new Map(list.entries.map((e) => [e.mediaId, e] as const));
     const result: MergeResult = { added: 0, updated: 0, skipped: 0 };
     for (const raw of incoming) {
-      const e: MediaListEntry = { ...raw, id: raw.mediaId, media: mediaSummary(raw.media) };
+      const e: MediaListEntry = {
+        ...raw,
+        id: raw.mediaId,
+        media: mediaSummary(raw.media),
+      };
       if (!byMedia.has(e.mediaId)) result.added++;
       else if (replace) result.updated++;
       else {
@@ -240,13 +293,24 @@ const refreshing = new Map<number, Promise<boolean>>();
  * titles) when it's older than REFRESH_MS. Resolves true if anything was
  * rewritten. Offline just rejects; the snapshots stay as they were.
  */
-export function refreshLocalMedia(profileId: number, { force = false } = {}): Promise<boolean> {
+export function refreshLocalMedia(
+  profileId: number,
+  { force = false } = {},
+): Promise<boolean> {
   const running = refreshing.get(profileId);
   if (running) return running;
   const job = (async () => {
     const list = await load(profileId);
-    if (!list.entries.length || (!force && Date.now() - list.refreshedAt < REFRESH_MS)) return false;
-    const fresh = new Map((await fetchMediaSummaries(list.entries.map((e) => e.mediaId))).map((m) => [m.id, m]));
+    if (
+      !list.entries.length ||
+      (!force && Date.now() - list.refreshedAt < REFRESH_MS)
+    )
+      return false;
+    const fresh = new Map(
+      (await fetchMediaSummaries(list.entries.map((e) => e.mediaId))).map(
+        (m) => [m.id, m],
+      ),
+    );
     return withLock(profileId, async () => {
       const current = await load(profileId);
       const entries = current.entries.map((e) => {

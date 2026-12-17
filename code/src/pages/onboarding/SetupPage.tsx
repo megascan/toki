@@ -3,11 +3,18 @@
  * hasn't done (lib/setup.ts), and from Settings → "Run setup again" (replay
  * runs every step). Same look as onboarding, only the steps that matter.
  */
-import { useEffect, useState } from "react";
+
 import { Navigate, useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowRight, CheckCircle2, Clock, Wand2 } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useAuth } from "@/lib/auth-context";
-import { SETUP_STEPS, missingSteps, setupPromptShown, snoozeSetup, type SetupStepMeta } from "@/lib/setup";
+import {
+  missingSteps,
+  SETUP_STEPS,
+  type SetupStepMeta,
+  setupPromptShown,
+  snoozeSetup,
+} from "@/lib/setup";
 import { OnboardingLayout } from "./layout";
 import { SetupStepView } from "./setupSteps";
 import { GhostButton, PrimaryButton, StepFrame } from "./ui";
@@ -16,7 +23,10 @@ export type SetupSearch = { all?: boolean; from?: string };
 
 export function parseSetupSearch(search: Record<string, unknown>): SetupSearch {
   return {
-    all: search.all === true || search.all === "1" || search.all === 1 ? true : undefined,
+    all:
+      search.all === true || search.all === "1" || search.all === 1
+        ? true
+        : undefined,
     // Only in-app paths (never somewhere arbitrary), and never back into setup itself.
     from:
       typeof search.from === "string" &&
@@ -35,7 +45,9 @@ export function SetupPage() {
   const navigate = useNavigate();
   const { viewer } = useAuth();
   // Fixed for this visit, so finishing a step doesn't shift the list mid-flow.
-  const [steps] = useState<SetupStepMeta[]>(() => (all ? SETUP_STEPS : missingSteps()));
+  const [steps] = useState<SetupStepMeta[]>(() =>
+    all ? SETUP_STEPS : missingSteps(),
+  );
   const [phase, setPhase] = useState<Phase>("intro");
   // Shown now — don't auto-redirect here again this session.
   useEffect(() => setupPromptShown(), []);
@@ -55,12 +67,16 @@ export function SetupPage() {
         }
       : null;
 
-  let content;
+  let content: ReactNode;
   if (phase === "intro") {
     content = (
       <StepFrame
         eyebrow={all ? "Setup" : "What's new"}
-        title={all ? "Run setup again" : `Welcome back${viewer ? `, ${viewer.name}` : ""}!`}
+        title={
+          all
+            ? "Run setup again"
+            : `Welcome back${viewer ? `, ${viewer.name}` : ""}!`
+        }
         lead={
           all
             ? "Go through Toki's setup steps again — your current choices are kept until you change them."
@@ -88,7 +104,10 @@ export function SetupPage() {
       >
         <ul className="space-y-2">
           {steps.map((s) => (
-            <li key={s.id} className="flex gap-3 rounded-lg border border-border bg-surface p-3.5">
+            <li
+              key={s.id}
+              className="flex gap-3 rounded-lg border border-border bg-surface p-3.5"
+            >
               <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-accent/10 text-accent">
                 <Wand2 className="size-3.5" aria-hidden />
               </span>
@@ -102,7 +121,8 @@ export function SetupPage() {
         {!all ? (
           <p className="flex items-center gap-1.5 text-xs text-text-muted">
             <Clock className="size-3.5" aria-hidden />
-            "Not now" asks again in a week. You can also finish from Home or Settings.
+            "Not now" asks again in a week. You can also finish from Home or
+            Settings.
           </p>
         ) : null}
       </StepFrame>

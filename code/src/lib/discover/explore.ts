@@ -5,7 +5,11 @@
  * upcoming candidates plus top-rated standouts from a few rarely-watched
  * genres (a handful of extra requests). Pure functions.
  */
-import { entryProgressFactor, scoreMediaAgainstProfile, type TagWeight } from "./engine";
+import {
+  entryProgressFactor,
+  scoreMediaAgainstProfile,
+  type TagWeight,
+} from "./engine";
 import type { CandidateMedia, TasteNode } from "./fetch";
 
 /** A genre counts as "rarely watched" below this share of your taste list. */
@@ -18,8 +22,24 @@ const MAX_PER_GENRE = 2;
 
 /** AniList's fixed genre set (Hentai omitted — never explored). */
 export const ANILIST_GENRES = [
-  "Action", "Adventure", "Comedy", "Drama", "Ecchi", "Fantasy", "Horror", "Mahou Shoujo", "Mecha",
-  "Music", "Mystery", "Psychological", "Romance", "Sci-Fi", "Slice of Life", "Sports", "Supernatural", "Thriller",
+  "Action",
+  "Adventure",
+  "Comedy",
+  "Drama",
+  "Ecchi",
+  "Fantasy",
+  "Horror",
+  "Mahou Shoujo",
+  "Mecha",
+  "Music",
+  "Mystery",
+  "Psychological",
+  "Romance",
+  "Sci-Fi",
+  "Slice of Life",
+  "Sports",
+  "Supernatural",
+  "Thriller",
 ];
 /** Genres queried for standouts per scan. */
 export const GENRES_PER_SCAN = 4;
@@ -32,13 +52,21 @@ export function pickExploreGenres(
   shares: Map<string, number>,
   options: { includeAdult: boolean; day?: number },
 ): string[] {
-  const pool = ANILIST_GENRES.filter((g) => (shares.get(g) ?? 0) < UNFAMILIAR_SHARE)
+  const pool = ANILIST_GENRES.filter(
+    (g) => (shares.get(g) ?? 0) < UNFAMILIAR_SHARE,
+  )
     .filter((g) => options.includeAdult || g !== "Ecchi")
-    .sort((a, b) => (shares.get(a) ?? 0) - (shares.get(b) ?? 0) || a.localeCompare(b));
+    .sort(
+      (a, b) =>
+        (shares.get(a) ?? 0) - (shares.get(b) ?? 0) || a.localeCompare(b),
+    );
   if (pool.length <= GENRES_PER_SCAN) return pool;
   const day = options.day ?? Math.floor(Date.now() / 86_400_000);
   const start = day % pool.length;
-  return Array.from({ length: GENRES_PER_SCAN }, (_, k) => pool[(start + k) % pool.length]);
+  return Array.from(
+    { length: GENRES_PER_SCAN },
+    (_, k) => pool[(start + k) % pool.length],
+  );
 }
 
 export type ExploreReason = {
@@ -55,7 +83,8 @@ export function genreShares(taste: TasteNode[]): Map<string, number> {
   for (const entry of taste) {
     if (entryProgressFactor(entry) <= 0) continue;
     total += 1;
-    for (const g of new Set(entry.media?.genres ?? [])) counts.set(g, (counts.get(g) ?? 0) + 1);
+    for (const g of new Set(entry.media?.genres ?? []))
+      counts.set(g, (counts.get(g) ?? 0) + 1);
   }
   const shares = new Map<string, number>();
   if (total === 0) return shares;
@@ -67,9 +96,15 @@ export function genreShares(taste: TasteNode[]): Map<string, number> {
  * Quality signal: AniList average score, or — for upcoming shows that have
  * none yet — "hyped" (top half of upcoming popularity) counts as the floor.
  */
-function quality(media: CandidateMedia, upcomingPopularityMedian: number): number | null {
+function quality(
+  media: CandidateMedia,
+  upcomingPopularityMedian: number,
+): number | null {
   if (media.averageScore != null) return media.averageScore;
-  if (media.status === "NOT_YET_RELEASED" && (media.popularity ?? 0) >= upcomingPopularityMedian) {
+  if (
+    media.status === "NOT_YET_RELEASED" &&
+    (media.popularity ?? 0) >= upcomingPopularityMedian
+  ) {
     return MIN_QUALITY;
   }
   return null;
@@ -80,8 +115,17 @@ function quality(media: CandidateMedia, upcomingPopularityMedian: number): numbe
  * "Gintama: THE FINAL" → "gintama"): text before ":", letters/digits only,
  * first three words (two would merge "Kimi no Na wa" with "Kimi no Suizou").
  */
-export function franchiseKey(title: { romaji?: string | null; english?: string | null; userPreferred?: string | null }): string {
-  const raw = (title.romaji || title.english || title.userPreferred || "").split(":")[0];
+export function franchiseKey(title: {
+  romaji?: string | null;
+  english?: string | null;
+  userPreferred?: string | null;
+}): string {
+  const raw = (
+    title.romaji ||
+    title.english ||
+    title.userPreferred ||
+    ""
+  ).split(":")[0];
   const words = raw
     .toLowerCase()
     .normalize("NFKD")
@@ -125,7 +169,9 @@ export function exploreCandidates(
   const shares = genreShares(taste);
   if (!shares.size) return [];
   const popMedian = median(
-    candidates.filter((c) => c.status === "NOT_YET_RELEASED").map((c) => c.popularity ?? 0),
+    candidates
+      .filter((c) => c.status === "NOT_YET_RELEASED")
+      .map((c) => c.popularity ?? 0),
   );
 
   const ranked = [];
@@ -136,7 +182,11 @@ export function exploreCandidates(
     if (!options.includeAdult && genres.includes("Ecchi")) continue;
 
     // Must be genuinely outside your taste, not a near-miss of a For you pick.
-    const { score } = scoreMediaAgainstProfile(media, options.profile, options.minTagRank);
+    const { score } = scoreMediaAgainstProfile(
+      media,
+      options.profile,
+      options.minTagRank,
+    );
     if (score >= options.matchCeiling) continue;
 
     const novel = genres
@@ -152,7 +202,10 @@ export function exploreCandidates(
       media,
       quality: q,
       rank: (q / 100) * (0.6 + 0.4 * novelty),
-      reason: { genres: novel.slice(0, 2), brandNew: novel.every((g) => !shares.has(g)) },
+      reason: {
+        genres: novel.slice(0, 2),
+        brandNew: novel.every((g) => !shares.has(g)),
+      },
     });
   }
 
@@ -176,5 +229,7 @@ export function exploreCandidates(
 
 export function reasonText(reason: ExploreReason): string {
   const names = reason.genres.join(" & ");
-  return reason.brandNew ? `${names} — new for you` : `You rarely watch ${names}`;
+  return reason.brandNew
+    ? `${names} — new for you`
+    : `You rarely watch ${names}`;
 }

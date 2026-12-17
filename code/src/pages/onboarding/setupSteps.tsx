@@ -8,12 +8,21 @@ import { markStepsDone, type SetupStepId } from "@/lib/setup";
 import { PrefsStep } from "./steps";
 import { TasteModelStep } from "./tasteModelStep";
 
-const SETUP_STEP_COMPONENTS: Record<SetupStepId, ComponentType<{ onNext: () => void }>> = {
+const SETUP_STEP_COMPONENTS: Record<
+  SetupStepId,
+  ComponentType<{ onNext: () => void }>
+> = {
   prefs: PrefsStep,
   "taste-model": TasteModelStep,
 };
 
-export function SetupStepView({ id, onNext }: { id: SetupStepId; onNext: () => void }) {
+export function SetupStepView({
+  id,
+  onNext,
+}: {
+  id: SetupStepId;
+  onNext: () => void;
+}) {
   const Step = SETUP_STEP_COMPONENTS[id];
   return (
     <Step

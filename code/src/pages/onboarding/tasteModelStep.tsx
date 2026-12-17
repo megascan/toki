@@ -4,8 +4,16 @@
  * through setup while it finishes.
  */
 import { ArrowRight, CheckCircle2, Cpu, Download, Lock } from "lucide-react";
-import { DownloadProgress, mb, useEmbedderStatus } from "@/components/TasteModel";
-import { cancelEmbedderInstall, startEmbedderInstall, useEmbedderInstall } from "@/lib/discover/embedder";
+import {
+  DownloadProgress,
+  mb,
+  useEmbedderStatus,
+} from "@/components/TasteModel";
+import {
+  cancelEmbedderInstall,
+  startEmbedderInstall,
+  useEmbedderInstall,
+} from "@/lib/discover/embedder";
 import { GhostButton, InlineError, PrimaryButton, StepFrame } from "./ui";
 
 export function TasteModelStep({ onNext }: { onNext: () => void }) {
@@ -58,11 +66,16 @@ export function TasteModelStep({ onNext }: { onNext: () => void }) {
         downloading ? (
           <>
             {continueButton}
-            <GhostButton onClick={() => void cancelEmbedderInstall()}>Cancel download</GhostButton>
+            <GhostButton onClick={() => void cancelEmbedderInstall()}>
+              Cancel download
+            </GhostButton>
           </>
         ) : (
           <>
-            <PrimaryButton onClick={() => void startEmbedderInstall()} autoFocus>
+            <PrimaryButton
+              onClick={() => void startEmbedderInstall()}
+              autoFocus
+            >
               <Download className="size-4" aria-hidden />
               {install.phase === "error" ? "Try again" : `Download (${size})`}
             </PrimaryButton>
@@ -74,7 +87,9 @@ export function TasteModelStep({ onNext }: { onNext: () => void }) {
       {downloading ? (
         <div className="space-y-2">
           <DownloadProgress progress={install.progress} />
-          <p className="text-xs text-text-muted">You can keep going — it finishes in the background.</p>
+          <p className="text-xs text-text-muted">
+            You can keep going — it finishes in the background.
+          </p>
         </div>
       ) : (
         <ul className="space-y-2 text-sm text-text-secondary">
@@ -84,11 +99,14 @@ export function TasteModelStep({ onNext }: { onNext: () => void }) {
           </li>
           <li className="flex gap-2.5">
             <Cpu className="mt-0.5 size-4 shrink-0 text-accent" aria-hidden />
-            One-time {size} download (Google's open EmbeddingGemma model). Remove it anytime in Settings.
+            One-time {size} download (Google's open EmbeddingGemma model).
+            Remove it anytime in Settings.
           </li>
         </ul>
       )}
-      {install.phase === "error" && install.error ? <InlineError>{install.error}</InlineError> : null}
+      {install.phase === "error" && install.error ? (
+        <InlineError>{install.error}</InlineError>
+      ) : null}
     </StepFrame>
   );
 }

@@ -27,11 +27,17 @@ export function dismissToast(id: number) {
   emit();
 }
 
-export function toast(message: string, opts: Omit<Toast, "id" | "message"> = {}): number {
+export function toast(
+  message: string,
+  opts: Omit<Toast, "id" | "message"> = {},
+): number {
   const id = nextId++;
   // Newest last; keep the stack short.
   toasts = [...toasts, { id, message, ...opts }].slice(-3);
-  timers.set(id, window.setTimeout(() => dismissToast(id), opts.action ? 6000 : 3500));
+  timers.set(
+    id,
+    window.setTimeout(() => dismissToast(id), opts.action ? 6000 : 3500),
+  );
   emit();
   return id;
 }

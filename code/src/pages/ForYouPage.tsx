@@ -3,11 +3,32 @@
  * strip), why each one matches, the shows outside your usual genres, and the
  * taste profile behind it all. Opening it marks the feed seen.
  */
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+
 import { Link } from "@tanstack/react-router";
-import { Compass, Gem, Loader2, Pickaxe, Play, Plus, Radar, Shuffle, SlidersHorizontal, Sparkles, X } from "lucide-react";
-import { animeTarget } from "@/components/AnimeMenu";
+import {
+  Compass,
+  Gem,
+  Loader2,
+  Pickaxe,
+  Play,
+  Plus,
+  Radar,
+  Shuffle,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from "lucide-react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
+import { animeTarget } from "@/components/AnimeMenu";
 import { Cover } from "@/components/anime";
 import { Img } from "@/components/Img";
 import { PlanWatchButtons } from "@/components/PlanWatchButtons";
@@ -18,8 +39,8 @@ import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
 import { useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
 import type { MediaListStatus } from "@/lib/anilist/types";
+import { type DeepPick, useDeepDive } from "@/lib/discover/deep";
 import { mediaStatusLabel } from "@/lib/discover/discord";
-import { useDeepDive, type DeepPick } from "@/lib/discover/deep";
 import { reasonText } from "@/lib/discover/explore";
 import {
   useBackfillPickTitles,
@@ -60,7 +81,10 @@ export function ForYouPage() {
   const [filter, setFilter] = useState<Filter>("all");
   const [sort, setSort] = useState<Sort>("match");
 
-  const isNew = (p: Pick) => seenBefore !== null && p.foundAt > seenBefore;
+  const isNew = useCallback(
+    (p: Pick) => seenBefore !== null && p.foundAt > seenBefore,
+    [seenBefore],
+  );
   const newCount = picks.filter(isNew).length;
   const maxScore = Math.max(1, ...picks.map((p) => p.score));
 
@@ -76,15 +100,20 @@ export function ForYouPage() {
     );
     const at = (p: Pick) => p.media.nextAiringEpisode?.airingAt ?? Infinity;
     return [...list].sort((a, b) =>
-      sort === "newest" ? b.foundAt - a.foundAt : sort === "soonest" ? at(a) - at(b) : b.score - a.score,
+      sort === "newest"
+        ? b.foundAt - a.foundAt
+        : sort === "soonest"
+          ? at(a) - at(b)
+          : b.score - a.score,
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isNew reads seenBefore
-  }, [picks, filter, sort, seenBefore]);
+  }, [picks, filter, sort, isNew]);
 
   // Top pick: the best match from the latest scan (else the best overall).
   const latestScan = Math.max(0, ...picks.map((p) => p.scanId));
   const top =
-    [...picks].filter((p) => p.scanId === latestScan).sort((a, b) => b.score - a.score)[0] ??
+    [...picks]
+      .filter((p) => p.scanId === latestScan)
+      .sort((a, b) => b.score - a.score)[0] ??
     [...picks].sort((a, b) => b.score - a.score)[0];
 
   const last = data?.lastScan;
@@ -122,7 +151,11 @@ export function ForYouPage() {
               disabled={running}
               className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-md bg-accent px-4 text-sm font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-60 pointer-coarse:h-11"
             >
-              {running ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <Radar className="size-4" aria-hidden />}
+              {running ? (
+                <Loader2 className="size-4 animate-spin" aria-hidden />
+              ) : (
+                <Radar className="size-4" aria-hidden />
+              )}
               {running ? "Scanning…" : "Scan now"}
             </button>
             <Link
@@ -137,17 +170,29 @@ export function ForYouPage() {
           </div>
         </header>
 
-        {running && phase === "learning" && progress?.total ? <SynopsisProgress progress={progress} /> : null}
+        {running && phase === "learning" && progress?.total ? (
+          <SynopsisProgress progress={progress} />
+        ) : null}
         {last?.status === "error" && !running ? (
-          <p className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error" role="alert">
+          <p
+            className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error"
+            role="alert"
+          >
             Last scan failed: {last.error}
           </p>
         ) : null}
 
         {isLoading ? (
-          <div className="h-[340px] animate-pulse rounded-xl bg-surface" aria-hidden />
+          <div
+            className="h-[340px] animate-pulse rounded-xl bg-surface"
+            aria-hidden
+          />
         ) : !picks.length ? (
-          <EmptyFeed scanned={Boolean(last)} running={running} onScan={() => void run()} />
+          <EmptyFeed
+            scanned={Boolean(last)}
+            running={running}
+            onScan={() => void run()}
+          />
         ) : (
           <>
             {top ? (
@@ -178,13 +223,28 @@ export function ForYouPage() {
                     </label>
                   }
                 />
-                <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter picks">
+                <div
+                  className="flex flex-wrap gap-1.5"
+                  role="tablist"
+                  aria-label="Filter picks"
+                >
                   {(
                     [
                       ["all", "All", picks.length],
                       ["new", "New", newCount],
-                      ["airing", "Airing", picks.filter((p) => p.media.status === "RELEASING").length],
-                      ["upcoming", "Upcoming", picks.filter((p) => p.media.status === "NOT_YET_RELEASED").length],
+                      [
+                        "airing",
+                        "Airing",
+                        picks.filter((p) => p.media.status === "RELEASING")
+                          .length,
+                      ],
+                      [
+                        "upcoming",
+                        "Upcoming",
+                        picks.filter(
+                          (p) => p.media.status === "NOT_YET_RELEASED",
+                        ).length,
+                      ],
                     ] as const
                   ).map(([key, label, count]) => (
                     <button
@@ -195,18 +255,32 @@ export function ForYouPage() {
                       onClick={() => setFilter(key)}
                       className={cn(
                         "flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors pointer-coarse:h-10",
-                        filter === key ? "bg-accent/10 text-accent" : "text-text-secondary hover:bg-surface-hover hover:text-text",
+                        filter === key
+                          ? "bg-accent/10 text-accent"
+                          : "text-text-secondary hover:bg-surface-hover hover:text-text",
                       )}
                     >
                       {label}
-                      <span className={cn("text-xs tabular-nums", filter === key ? "text-accent/80" : "text-text-muted")}>{count}</span>
+                      <span
+                        className={cn(
+                          "text-xs tabular-nums",
+                          filter === key ? "text-accent/80" : "text-text-muted",
+                        )}
+                      >
+                        {count}
+                      </span>
                     </button>
                   ))}
                 </div>
                 {shown.length ? (
                   <div className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-x-4 gap-y-7">
                     {shown.map((p) => (
-                      <PickTile key={p.media.id} pick={p} isNew={isNew(p)} match={p.score / maxScore} />
+                      <PickTile
+                        key={p.media.id}
+                        pick={p}
+                        isNew={isNew(p)}
+                        match={p.score / maxScore}
+                      />
                     ))}
                   </div>
                 ) : (
@@ -257,9 +331,12 @@ export function ForYouPage() {
             <div className="rounded-xl border border-border bg-surface p-5">
               <TasteProfile tags={data?.profile ?? []} />
               <p className="mt-5 max-w-3xl text-xs leading-relaxed text-text-muted">
-                Each tag is weighted by your score, how strongly it fits a show, and how far you watched. Shows already on your
-                list are never suggested, and anything you hide stays hidden.
-                {last ? ` Last scan looked at ${last.candidates.toLocaleString()} airing and upcoming shows.` : ""}
+                Each tag is weighted by your score, how strongly it fits a show,
+                and how far you watched. Shows already on your list are never
+                suggested, and anything you hide stays hidden.
+                {last
+                  ? ` Last scan looked at ${last.candidates.toLocaleString()} airing and upcoming shows.`
+                  : ""}
               </p>
             </div>
           </section>
@@ -274,7 +351,16 @@ export function ForYouPage() {
 // ─── Keep digging (endless) ─────────────────────────────────────────────────
 
 function KeepDigging() {
-  const { picks, fetchNextPage, hasNextPage, isFetching, isFetchingNextPage, isError, isLoading, refetch } = useDeepDive();
+  const {
+    picks,
+    fetchNextPage,
+    hasNextPage,
+    isFetching,
+    isFetchingNextPage,
+    isError,
+    isLoading,
+    refetch,
+  } = useDeepDive();
   const sentinel = useRef<HTMLDivElement>(null);
   const maxScore = Math.max(1, ...picks.map((p) => p.score));
   const gems = picks.filter((p) => p.gem).length;
@@ -285,7 +371,13 @@ function KeepDigging() {
     if (!el) return;
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries[0]?.isIntersecting && hasNextPage && !isFetching && !isError) void fetchNextPage();
+        if (
+          entries[0]?.isIntersecting &&
+          hasNextPage &&
+          !isFetching &&
+          !isError
+        )
+          void fetchNextPage();
       },
       { rootMargin: "1200px 0px" },
     );
@@ -310,22 +402,31 @@ function KeepDigging() {
             : "Matches from AniList's whole catalogue, finished shows included"
         }
       />
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-x-4 gap-y-7" aria-busy={isFetching}>
+      <div
+        className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-x-4 gap-y-7"
+        aria-busy={isFetching}
+      >
         {picks.map((p) => (
           <DeepTile key={p.media.id} pick={p} match={p.score / maxScore} />
         ))}
         {isLoading || isFetchingNextPage
-          ? Array.from({ length: 6 }, (_, i) => (
-              <div key={`skeleton-${i}`} className="space-y-2" aria-hidden>
-                <div className="aspect-[2/3] animate-pulse rounded-lg bg-surface" />
-                <div className="h-3 w-4/5 animate-pulse rounded bg-surface" />
-                <div className="h-2.5 w-1/2 animate-pulse rounded bg-surface" />
-              </div>
-            ))
+          ? Array.from({ length: 6 }, (_, idx) => `deep-skeleton-${idx}`).map(
+              (skeletonKey) => (
+                <div key={skeletonKey} className="space-y-2" aria-hidden>
+                  <div className="aspect-[2/3] animate-pulse rounded-lg bg-surface" />
+                  <div className="h-3 w-4/5 animate-pulse rounded bg-surface" />
+                  <div className="h-2.5 w-1/2 animate-pulse rounded bg-surface" />
+                </div>
+              ),
+            )
           : null}
       </div>
 
-      <div ref={sentinel} className="flex min-h-12 items-center justify-center" role="status">
+      <div
+        ref={sentinel}
+        className="flex min-h-12 items-center justify-center"
+        role="status"
+      >
         {isError ? (
           <div className="flex items-center gap-3 text-sm text-text-secondary">
             AniList is busy — couldn't dig further right now.
@@ -343,11 +444,18 @@ function KeepDigging() {
             Digging through the catalogue…
           </span>
         ) : hasNextPage ? (
-          <button type="button" onClick={() => void fetchNextPage()} className="toki-btn h-9 pointer-coarse:h-11">
+          <button
+            type="button"
+            onClick={() => void fetchNextPage()}
+            className="toki-btn h-9 pointer-coarse:h-11"
+          >
             Load more
           </button>
         ) : picks.length ? (
-          <span className="text-sm text-text-muted">That's everything that matches your taste — for now. Scan again as your list grows.</span>
+          <span className="text-sm text-text-muted">
+            That's everything that matches your taste — for now. Scan again as
+            your list grows.
+          </span>
         ) : null}
       </div>
     </section>
@@ -369,7 +477,12 @@ function DeepTile({ pick, match }: { pick: DeepPick; match: number }) {
             Hidden gem
           </span>
         ) : (
-          <span className={cn("rounded bg-bg/80 px-1.5 py-0.5 text-[10px] font-semibold uppercase", m.status === "RELEASING" ? "text-accent" : "text-text-secondary")}>
+          <span
+            className={cn(
+              "rounded bg-bg/80 px-1.5 py-0.5 text-[10px] font-semibold uppercase",
+              m.status === "RELEASING" ? "text-accent" : "text-text-secondary",
+            )}
+          >
             {mediaStatusLabel(m.status)}
           </span>
         )
@@ -390,7 +503,9 @@ function Rise({ i, children }: { i: number; children: ReactNode }) {
 
 function meta(m: PickMedia): string {
   return [
-    m.season && m.seasonYear ? seasonLabel(m.season, m.seasonYear) : m.seasonYear,
+    m.season && m.seasonYear
+      ? seasonLabel(m.season, m.seasonYear)
+      : m.seasonYear,
     m.format?.replace(/_/g, " "),
     m.episodes ? `${m.episodes} eps` : null,
   ]
@@ -401,8 +516,12 @@ function meta(m: PickMedia): string {
 /** "Because you watched X", when the taste model found the closest show (otherwise the tag chips say why). */
 function useWhy(pick: Pick): string | null {
   const listed = useListedMap();
-  const becauseEntry = pick.because ? listed.get(pick.because.mediaId) : undefined;
-  const because = becauseEntry ? mediaDisplayTitle(becauseEntry.media) : pick.because?.title;
+  const becauseEntry = pick.because
+    ? listed.get(pick.because.mediaId)
+    : undefined;
+  const because = becauseEntry
+    ? mediaDisplayTitle(becauseEntry.media)
+    : pick.because?.title;
   return because ? `Because you watched ${because}` : null;
 }
 
@@ -416,12 +535,20 @@ function useAddToList(media: PickMedia) {
       try {
         const created = await save.mutateAsync({ mediaId: media.id, status });
         toast(`Added ${title} to ${statusLabel(status)}.`, {
-          action: { label: "Undo", run: () => void del.mutateAsync(created.id) },
+          action: {
+            label: "Undo",
+            run: () => void del.mutateAsync(created.id),
+          },
         });
       } catch (e) {
-        toast(e instanceof Error && e.message ? `Couldn't update your list: ${e.message}` : "Couldn't update your list.", {
-          tone: "error",
-        });
+        toast(
+          e instanceof Error && e.message
+            ? `Couldn't update your list: ${e.message}`
+            : "Couldn't update your list.",
+          {
+            tone: "error",
+          },
+        );
       }
     },
   };
@@ -436,12 +563,27 @@ function TopPick({ pick, isNew }: { pick: Pick; isNew: boolean }) {
   const art = m.coverImage.large;
   const next = m.nextAiringEpisode;
   return (
-    <section {...animeTarget(m)} className="relative isolate overflow-hidden rounded-xl border border-border bg-surface" aria-label="Top pick">
-      {m.coverImage.color ? <div className="absolute inset-0 -z-20 opacity-25" style={{ backgroundColor: m.coverImage.color }} /> : null}
+    <section
+      {...animeTarget(m)}
+      className="relative isolate overflow-hidden rounded-xl border border-border bg-surface"
+      aria-label="Top pick"
+    >
+      {m.coverImage.color ? (
+        <div
+          className="absolute inset-0 -z-20 opacity-25"
+          style={{ backgroundColor: m.coverImage.color }}
+        />
+      ) : null}
       {m.bannerImage ? (
-        <Img src={m.bannerImage} className="absolute inset-0 -z-20 h-full w-full object-cover object-[center_30%] opacity-70" />
+        <Img
+          src={m.bannerImage}
+          className="absolute inset-0 -z-20 h-full w-full object-cover object-[center_30%] opacity-70"
+        />
       ) : art ? (
-        <Img src={art} className="absolute inset-0 -z-20 h-full w-full scale-110 object-cover opacity-40 blur-2xl" />
+        <Img
+          src={art}
+          className="absolute inset-0 -z-20 h-full w-full scale-110 object-cover opacity-40 blur-2xl"
+        />
       ) : null}
       <div className="absolute inset-0 -z-10 bg-gradient-to-r from-bg via-bg/80 to-bg/20" />
       <div className="absolute inset-0 -z-10 bg-gradient-to-t from-bg/80 to-transparent" />
@@ -462,10 +604,14 @@ function TopPick({ pick, isNew }: { pick: Pick; isNew: boolean }) {
               <Sparkles className="size-3.5" aria-hidden />
               Top pick
             </span>
-            {isNew ? <span className="toki-section-title text-accent">New</span> : null}
+            {isNew ? (
+              <span className="toki-section-title text-accent">New</span>
+            ) : null}
             <span className="rounded bg-bg/70 px-2 py-0.5 text-xs font-medium text-text-secondary ring-1 ring-white/10">
               {mediaStatusLabel(m.status)}
-              {next?.episode != null && next.timeUntilAiring != null ? ` · Ep ${next.episode} in ${formatTimeUntil(next.timeUntilAiring)}` : ""}
+              {next?.episode != null && next.timeUntilAiring != null
+                ? ` · Ep ${next.episode} in ${formatTimeUntil(next.timeUntilAiring)}`
+                : ""}
             </span>
           </div>
           <Link
@@ -476,12 +622,23 @@ function TopPick({ pick, isNew }: { pick: Pick; isNew: boolean }) {
             {title}
           </Link>
           <p className="text-sm text-text-secondary">
-            {[m.averageScore ? `★ ${(m.averageScore / 10).toFixed(1)}` : null, meta(m), m.genres?.slice(0, 3).join(", ")].filter(Boolean).join(" · ")}
+            {[
+              m.averageScore ? `★ ${(m.averageScore / 10).toFixed(1)}` : null,
+              meta(m),
+              m.genres?.slice(0, 3).join(", "),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </p>
-          <p className="text-[15px] font-medium text-text">{why ?? "Matches what you love:"}</p>
+          <p className="text-[15px] font-medium text-text">
+            {why ?? "Matches what you love:"}
+          </p>
           <div className="flex flex-wrap gap-1.5">
             {pick.matchedTags.slice(0, 6).map((t) => (
-              <span key={t} className="rounded-md bg-bg/60 px-2 py-0.5 text-xs text-text-secondary ring-1 ring-white/10">
+              <span
+                key={t}
+                className="rounded-md bg-bg/60 px-2 py-0.5 text-xs text-text-secondary ring-1 ring-white/10"
+              >
                 {t}
               </span>
             ))}
@@ -550,8 +707,13 @@ function Tile({
           aria-label={title}
           {...hover.trigger}
         >
-          <Cover entry={{ media: m }} className="h-full w-full transition-transform duration-200 group-hover:scale-[1.02]" />
-          <div className="absolute left-2 top-2 flex flex-wrap gap-1">{badge}</div>
+          <Cover
+            entry={{ media: m }}
+            className="h-full w-full transition-transform duration-200 group-hover:scale-[1.02]"
+          />
+          <div className="absolute left-2 top-2 flex flex-wrap gap-1">
+            {badge}
+          </div>
           {m.averageScore ? (
             <span className="absolute bottom-2 left-2 rounded bg-bg/80 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-text">
               ★ {(m.averageScore / 10).toFixed(1)}
@@ -580,31 +742,60 @@ function Tile({
         </Link>
         <div className="truncate text-xs text-text-muted">{meta(m)}</div>
         {match != null ? (
-          <div className="flex items-center gap-2" title="How strongly this matches your taste profile">
+          <div
+            className="flex items-center gap-2"
+            title="How strongly this matches your taste profile"
+          >
             <div className="h-1 flex-1 overflow-hidden rounded-full bg-border">
-              <div className="h-full rounded-full bg-accent" style={{ width: `${Math.max(8, Math.round(match * 100))}%` }} />
+              <div
+                className="h-full rounded-full bg-accent"
+                style={{ width: `${Math.max(8, Math.round(match * 100))}%` }}
+              />
             </div>
-            <span className="text-[11px] font-medium tabular-nums text-text-secondary">{Math.round(match * 100)}%</span>
+            <span className="text-[11px] font-medium tabular-nums text-text-secondary">
+              {Math.round(match * 100)}%
+            </span>
           </div>
         ) : null}
-        {why ? <p className="line-clamp-2 text-xs text-text-secondary">{why}</p> : null}
+        {why ? (
+          <p className="line-clamp-2 text-xs text-text-secondary">{why}</p>
+        ) : null}
         <div className="flex flex-wrap gap-1">
           {chips.slice(0, 3).map((c) => (
             <span
               key={c}
-              className={cn("rounded px-1.5 py-0.5 text-[11px]", chipTone === "novel" ? "bg-info/15 text-info" : "bg-surface-active text-text-secondary")}
+              className={cn(
+                "rounded px-1.5 py-0.5 text-[11px]",
+                chipTone === "novel"
+                  ? "bg-info/15 text-info"
+                  : "bg-surface-active text-text-secondary",
+              )}
             >
               {c}
             </span>
           ))}
         </div>
-        <PlanWatchButtons title={title} pending={pending} onAdd={(st) => void add(st)} stretch className="mt-auto pt-1" />
+        <PlanWatchButtons
+          title={title}
+          pending={pending}
+          onAdd={(st) => void add(st)}
+          stretch
+          className="mt-auto pt-1"
+        />
       </div>
     </article>
   );
 }
 
-function PickTile({ pick, isNew, match }: { pick: Pick; isNew: boolean; match: number }) {
+function PickTile({
+  pick,
+  isNew,
+  match,
+}: {
+  pick: Pick;
+  isNew: boolean;
+  match: number;
+}) {
   const why = useWhy(pick);
   const m = pick.media;
   return (
@@ -615,11 +806,17 @@ function PickTile({ pick, isNew, match }: { pick: Pick; isNew: boolean; match: n
       match={match}
       badge={
         <>
-          {isNew ? <span className="rounded bg-accent px-1.5 py-0.5 text-[10px] font-bold uppercase text-accent-fg">New</span> : null}
+          {isNew ? (
+            <span className="rounded bg-accent px-1.5 py-0.5 text-[10px] font-bold uppercase text-accent-fg">
+              New
+            </span>
+          ) : null}
           <span
             className={cn(
               "rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase",
-              m.status === "RELEASING" ? "bg-bg/80 text-accent" : "bg-bg/80 text-info",
+              m.status === "RELEASING"
+                ? "bg-bg/80 text-accent"
+                : "bg-bg/80 text-info",
             )}
           >
             {mediaStatusLabel(m.status)}
@@ -631,15 +828,34 @@ function PickTile({ pick, isNew, match }: { pick: Pick; isNew: boolean; match: n
 }
 
 function ExploreTile({ pick }: { pick: ExplorePick }) {
-  return <Tile media={pick.media} why={reasonText(pick.reason)} chips={pick.reason.genres} chipTone="novel" />;
+  return (
+    <Tile
+      media={pick.media}
+      why={reasonText(pick.reason)}
+      chips={pick.reason.genres}
+      chipTone="novel"
+    />
+  );
 }
 
-function EmptyFeed({ scanned, running, onScan }: { scanned: boolean; running: boolean; onScan: () => void }) {
+function EmptyFeed({
+  scanned,
+  running,
+  onScan,
+}: {
+  scanned: boolean;
+  running: boolean;
+  onScan: () => void;
+}) {
   return (
     <section className="mx-auto max-w-lg py-14 text-center">
       <Sparkles className="mx-auto size-8 text-accent" aria-hidden />
       <h2 className="mt-4 text-[22px] font-semibold tracking-tight text-text">
-        {running ? "Finding your picks…" : scanned ? "Nothing new matched this time" : "Let's find you something"}
+        {running
+          ? "Finding your picks…"
+          : scanned
+            ? "Nothing new matched this time"
+            : "Let's find you something"}
       </h2>
       <p className="mt-2 text-[15px] leading-relaxed text-text-secondary">
         {running

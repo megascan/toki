@@ -1,15 +1,16 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
   createElement,
+  type ReactNode,
   useCallback,
   useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { fetchViewer } from "@/lib/anilist/api";
 import {
   clearLegacyToken,
   clearStoredToken,
@@ -21,22 +22,21 @@ import {
 } from "@/lib/anilist/auth";
 import { AniListError } from "@/lib/anilist/client";
 import { clearListCache } from "@/lib/anilist/list-cache";
-import { fetchViewer } from "@/lib/anilist/api";
 import type { Viewer } from "@/lib/anilist/types";
 import { adoptUnscopedDiscover, clearDiscover } from "@/lib/discover/store";
-import { LOCAL_SCORE_FORMAT, clearLocalList } from "@/lib/local-list";
+import { clearLocalList, LOCAL_SCORE_FORMAT } from "@/lib/local-list";
 import {
   adoptUnscopedLocal,
   clearProfileLocal,
-  createLocalProfile as registerLocalProfile,
   deleteProfile,
   getProfiles,
   isLocalProfile,
   markSignedOut,
+  type Profile,
+  createLocalProfile as registerLocalProfile,
   setActiveProfileId,
   upsertProfile,
   useProfiles,
-  type Profile,
 } from "@/lib/profiles";
 
 type AuthState = {
@@ -75,7 +75,11 @@ function isAuthFailure(err: unknown): boolean {
   if (err instanceof AniListError) {
     if (err.status === 401 || err.status === 403) return true;
     const m = err.message.toLowerCase();
-    return m.includes("unauthorized") || m.includes("invalid token") || m.includes("not logged in");
+    return (
+      m.includes("unauthorized") ||
+      m.includes("invalid token") ||
+      m.includes("not logged in")
+    );
   }
   if (err instanceof Error) {
     const m = err.message.toLowerCase();
@@ -105,7 +109,9 @@ async function migrateLegacySession(): Promise<void> {
   }
   await setStoredToken(id, legacy);
   adoptUnscopedLocal(id);
-  await adoptUnscopedDiscover(id).catch((e) => console.warn("toki: discovery migration failed", e));
+  await adoptUnscopedDiscover(id).catch((e) =>
+    console.warn("toki: discovery migration failed", e),
+  );
   upsertProfile({
     id,
     name: viewer?.name ?? "You",
@@ -152,12 +158,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         await migrateLegacySession();
       } catch (e) {
-        console.warn("toki: could not migrate the existing sign-in to a profile", e);
+        console.warn(
+          "toki: could not migrate the existing sign-in to a profile",
+          e,
+        );
       }
       // One person → straight in (unless they locked it with a PIN). More than
       // one → "Who's watching?" every launch.
       const list = getProfiles();
-      if (!cancelled && list.length === 1 && !list[0].signedOut && !list[0].pin) await switchProfile(list[0].id);
+      if (!cancelled && list.length === 1 && !list[0].signedOut && !list[0].pin)
+        await switchProfile(list[0].id);
       if (!cancelled) setBootstrapped(true);
     })();
     return () => {
@@ -179,7 +189,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const remoteViewer = viewerQuery.data;
   useEffect(() => {
     if (!remoteViewer || remoteViewer.id !== session?.id) return;
-    upsertProfile({ id: remoteViewer.id, name: remoteViewer.name, avatar: remoteViewer.avatar.medium ?? remoteViewer.avatar.large });
+    upsertProfile({
+      id: remoteViewer.id,
+      name: remoteViewer.name,
+      avatar: remoteViewer.avatar.medium ?? remoteViewer.avatar.large,
+    });
   }, [remoteViewer, session?.id]);
 
   const leaveProfile = useCallback(() => setSession(null), [setSession]);
@@ -234,7 +248,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         adoptUnscopedLocal(who.id);
         await adoptUnscopedDiscover(who.id).catch(() => undefined);
       }
-      upsertProfile({ id: who.id, name: who.name, avatar: who.avatar.medium ?? who.avatar.large });
+      upsertProfile({
+        id: who.id,
+        name: who.name,
+        avatar: who.avatar.medium ?? who.avatar.large,
+      });
       queryClient.setQueryData(["anilist", "viewer", next], who);
       setSession({ id: who.id, token: next });
       return true;
@@ -258,7 +276,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const activeProfile = useMemo(
-    () => (session ? (profiles.find((p) => p.id === session.id) ?? null) : null),
+    () =>
+      session ? (profiles.find((p) => p.id === session.id) ?? null) : null,
     [profiles, session],
   );
 
@@ -270,7 +289,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         ? {
             id: activeProfile.id,
             name: activeProfile.name,
-            avatar: { large: activeProfile.avatar, medium: activeProfile.avatar },
+            avatar: {
+              large: activeProfile.avatar,
+              medium: activeProfile.avatar,
+            },
             mediaListOptions: { scoreFormat: LOCAL_SCORE_FORMAT },
           }
         : null,
@@ -285,7 +307,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       viewer: localViewer ?? viewerQuery.data ?? null,
       viewerError: (viewerQuery.error as Error | null) ?? null,
       signInError,
-      ready: bootstrapped && (!token || (!viewerQuery.isLoading && !viewerQuery.isFetching)),
+      ready:
+        bootstrapped &&
+        (!token || (!viewerQuery.isLoading && !viewerQuery.isFetching)),
       profiles,
       activeProfile,
       switchProfile,

@@ -15,7 +15,7 @@
     <script>
       // Last resort, before the bundle loads: if Toki crashes or its script
       // never arrives (flaky network to the server), say so instead of a blank page.
-      (function () {
+      (() => {
         function show(message) {
           var root = document.getElementById("root");
           if (!root || root.childElementCount || document.getElementById("toki-crash")) return;
@@ -34,7 +34,7 @@
           reload.textContent = "Reload";
           reload.style.cssText =
             "align-self:flex-start;padding:8px 16px;border:0;border-radius:8px;background:#f84982;color:#1a0710;font:inherit;font-weight:600";
-          reload.onclick = function () {
+          reload.onclick = () => {
             location.reload();
           };
           box.append(title, detail, reload);
@@ -42,7 +42,7 @@
         }
         window.addEventListener(
           "error",
-          function (e) {
+          (e) => {
             var t = e.target;
             if (t && t !== window && (t.src || t.href)) {
               if (t.tagName === "SCRIPT") show("Couldn't load " + (t.src || t.href) + ". Check the connection to your computer.");
@@ -50,7 +50,7 @@
             }
             // React unmounts the whole tree on an uncaught render error; check once it has.
             var msg = (e.error && e.error.message) || e.message || "Unknown error";
-            setTimeout(function () {
+            setTimeout(() => {
               show(msg);
             }, 0);
           },

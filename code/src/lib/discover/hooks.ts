@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { anilistRequest } from "@/lib/anilist/client";
 import { useAllEntries } from "@/lib/anilist/hooks";
 import type { MediaListEntry } from "@/lib/anilist/types";
@@ -9,15 +16,16 @@ import { toast } from "@/lib/toast";
 import type { Progress } from "./embedder";
 import { runScan, type ScanPhase } from "./scan";
 import {
-  loadDiscover,
-  updateDiscover,
   type DiscoverSettings,
   type DiscoverState,
+  loadDiscover,
   type PickMedia,
+  updateDiscover,
 } from "./store";
 
 const DAY_S = 86_400;
-const discoverKey = (profileId: number | null) => ["discover", profileId] as const;
+const discoverKey = (profileId: number | null) =>
+  ["discover", profileId] as const;
 
 /** Active profile's discovery state. */
 export function useDiscover() {
@@ -32,7 +40,11 @@ export function useDiscover() {
 
 // ─── Single-flight scan, observable from anywhere ───────────────────────────
 
-type ScanState = { running: boolean; phase: ScanPhase | null; progress?: Progress };
+type ScanState = {
+  running: boolean;
+  phase: ScanPhase | null;
+  progress?: Progress;
+};
 let scanState: ScanState = { running: false, phase: null };
 const listeners = new Set<() => void>();
 function setScanState(next: ScanState) {
@@ -144,7 +156,9 @@ export function useBackfillPickTitles() {
 
   useEffect(() => {
     if (!data || profileId == null || backfilled.has(profileId)) return;
-    const stale = [...data.picks, ...data.explore].filter((p) => p.media.synonyms === undefined).map((p) => p.media.id);
+    const stale = [...data.picks, ...data.explore]
+      .filter((p) => p.media.synonyms === undefined)
+      .map((p) => p.media.id);
     backfilled.add(profileId);
     if (!stale.length) return;
     void (async () => {
@@ -161,9 +175,15 @@ export function useBackfillPickTitles() {
       if (!fresh.size) return;
       const patch = <T extends { media: PickMedia }>(p: T): T => {
         const m = fresh.get(p.media.id);
-        return m ? { ...p, media: { ...p.media, ...m, synonyms: m.synonyms ?? [] } } : p;
+        return m
+          ? { ...p, media: { ...p.media, ...m, synonyms: m.synonyms ?? [] } }
+          : p;
       };
-      await update((prev) => ({ ...prev, picks: prev.picks.map(patch), explore: prev.explore.map(patch) }));
+      await update((prev) => ({
+        ...prev,
+        picks: prev.picks.map(patch),
+        explore: prev.explore.map(patch),
+      }));
     })();
   }, [data, profileId, token, update]);
 }
@@ -186,11 +206,17 @@ export function useVisiblePicks() {
   const listed = useListedMap();
   const prefs = usePrefs();
   return useMemo(() => {
-    const ok = (m: { id: number; format: string | null }) => !listed.has(m.id) && formatAllowed(m.format, prefs);
+    const ok = (m: { id: number; format: string | null }) =>
+      !listed.has(m.id) && formatAllowed(m.format, prefs);
     const picks = (data?.picks ?? []).filter((p) => ok(p.media));
     const explore = (data?.explore ?? []).filter((p) => ok(p.media));
     const seenAt = data?.seenAt ?? 0;
-    return { picks, explore, seenAt, newCount: picks.filter((p) => p.foundAt > seenAt).length };
+    return {
+      picks,
+      explore,
+      seenAt,
+      newCount: picks.filter((p) => p.foundAt > seenAt).length,
+    };
   }, [data, listed, prefs]);
 }
 
@@ -204,13 +230,16 @@ export function useMarkPicksSeen(): number | null {
   const { data } = useDiscover();
   const update = useUpdateDiscover();
   const [before, setBefore] = useState<number | null>(null);
+  const markedKeyRef = useRef<number | "__initial__" | null>(null);
   const lastScanId = data?.lastScan?.id;
   useEffect(() => {
     if (!data) return;
+    const key = lastScanId ?? "__initial__";
+    if (markedKeyRef.current === key) return;
+    markedKeyRef.current = key;
     setBefore((b) => b ?? data.seenAt);
     void update((prev) => ({ ...prev, seenAt: Math.floor(Date.now() / 1000) }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- first load + each new scan only
-  }, [Boolean(data), lastScanId]);
+  }, [data, lastScanId, update]);
   return before;
 }
 
@@ -222,7 +251,11 @@ export function useDismissPick() {
   const update = useUpdateDiscover();
   return useCallback(
     async (mediaId: number, title: string) => {
-      let removed: { picks: DiscoverState["picks"]; explore: DiscoverState["explore"]; wasPicked: boolean } | null = null;
+      let removed: {
+        picks: DiscoverState["picks"];
+        explore: DiscoverState["explore"];
+        wasPicked: boolean;
+      } | null = null;
       await update((prev) => {
         const wasPicked = prev.pickedIds.includes(mediaId);
         removed = { picks: prev.picks, explore: prev.explore, wasPicked };
@@ -239,9 +272,16 @@ export function useDismissPick() {
           run: () =>
             void update((prev) => ({
               ...prev,
-              picks: removed ? restore(prev.picks, removed.picks, mediaId) : prev.picks,
-              explore: removed ? restore(prev.explore, removed.explore, mediaId) : prev.explore,
-              pickedIds: removed && !removed.wasPicked ? prev.pickedIds.filter((id) => id !== mediaId) : prev.pickedIds,
+              picks: removed
+                ? restore(prev.picks, removed.picks, mediaId)
+                : prev.picks,
+              explore: removed
+                ? restore(prev.explore, removed.explore, mediaId)
+                : prev.explore,
+              pickedIds:
+                removed && !removed.wasPicked
+                  ? prev.pickedIds.filter((id) => id !== mediaId)
+                  : prev.pickedIds,
             })),
         },
       });
@@ -251,7 +291,11 @@ export function useDismissPick() {
 }
 
 /** Put one item back where it was in `original`, keeping anything that changed since. */
-function restore<T extends { media: { id: number } }>(current: T[], original: T[], mediaId: number): T[] {
+function restore<T extends { media: { id: number } }>(
+  current: T[],
+  original: T[],
+  mediaId: number,
+): T[] {
   const at = original.findIndex((p) => p.media.id === mediaId);
   if (at < 0 || current.some((p) => p.media.id === mediaId)) return current;
   const next = [...current];

@@ -11,7 +11,11 @@ export function cachedImageUrl(url: string): string {
   return inTauri() ? convertFileSrc(url, "tokiimg") : url;
 }
 
-export type ImageCacheStats = { bytes: number; files: number; maxBytes: number };
+export type ImageCacheStats = {
+  bytes: number;
+  files: number;
+  maxBytes: number;
+};
 
 export function imageCacheStats(): Promise<ImageCacheStats> {
   return invoke<ImageCacheStats>("image_cache_stats");

@@ -7,7 +7,13 @@
  * one person must land in their feed even if someone else switched in meanwhile.
  */
 import { Store } from "@tauri-apps/plugin-store";
-import { inTauri, keyringDelete, keyringGet, keyringSet, type SecretKey } from "@/lib/secrets";
+import {
+  inTauri,
+  keyringDelete,
+  keyringGet,
+  keyringSet,
+  type SecretKey,
+} from "@/lib/secrets";
 import type { TagWeight } from "./engine";
 import type { ExploreReason } from "./explore";
 import type { CandidateMedia } from "./fetch";
@@ -100,24 +106,37 @@ async function store(): Promise<Store | null> {
   return inTauri() ? Store.load(STORE_FILE) : null;
 }
 
-const storeKey = (profileId: number | null) => (profileId == null ? KEY : `${KEY}:${profileId}`);
-const lsKey = (profileId: number | null) => (profileId == null ? LS_KEY : `${LS_KEY}:${profileId}`);
+const storeKey = (profileId: number | null) =>
+  profileId == null ? KEY : `${KEY}:${profileId}`;
+const lsKey = (profileId: number | null) =>
+  profileId == null ? LS_KEY : `${LS_KEY}:${profileId}`;
 
-export async function loadDiscover(profileId: number | null): Promise<DiscoverState> {
+export async function loadDiscover(
+  profileId: number | null,
+): Promise<DiscoverState> {
   try {
     const s = await store();
     const raw = s
       ? await s.get<DiscoverState>(storeKey(profileId))
-      : (JSON.parse(localStorage.getItem(lsKey(profileId)) ?? "null") as DiscoverState | null);
+      : (JSON.parse(
+          localStorage.getItem(lsKey(profileId)) ?? "null",
+        ) as DiscoverState | null);
     if (!raw) return EMPTY;
     // Merge so settings added later get their defaults.
-    return { ...EMPTY, ...raw, settings: { ...DEFAULT_SETTINGS, ...raw.settings } };
+    return {
+      ...EMPTY,
+      ...raw,
+      settings: { ...DEFAULT_SETTINGS, ...raw.settings },
+    };
   } catch {
     return EMPTY;
   }
 }
 
-async function saveDiscover(profileId: number, state: DiscoverState): Promise<void> {
+async function saveDiscover(
+  profileId: number,
+  state: DiscoverState,
+): Promise<void> {
   const s = await store();
   if (!s) {
     localStorage.setItem(lsKey(profileId), JSON.stringify(state));
@@ -141,12 +160,17 @@ export async function updateDiscover(
 
 const LS_WEBHOOK = "toki:discord-webhook";
 
-export async function getWebhookUrl(profileId: number | null): Promise<string | null> {
+export async function getWebhookUrl(
+  profileId: number | null,
+): Promise<string | null> {
   if (!inTauri()) return localStorage.getItem(lsWebhook(profileId));
   return keyringGet(webhookKey(profileId));
 }
 
-export async function setWebhookUrl(profileId: number | null, url: string | null): Promise<void> {
+export async function setWebhookUrl(
+  profileId: number | null,
+  url: string | null,
+): Promise<void> {
   if (!inTauri()) {
     if (url) localStorage.setItem(lsWebhook(profileId), url);
     else localStorage.removeItem(lsWebhook(profileId));
@@ -156,9 +180,12 @@ export async function setWebhookUrl(profileId: number | null, url: string | null
   else await keyringDelete(webhookKey(profileId));
 }
 
-const lsWebhook = (profileId: number | null) => (profileId == null ? LS_WEBHOOK : `${LS_WEBHOOK}:${profileId}`);
+const lsWebhook = (profileId: number | null) =>
+  profileId == null ? LS_WEBHOOK : `${LS_WEBHOOK}:${profileId}`;
 const webhookKey = (profileId: number | null): SecretKey =>
-  profileId == null ? "discord_webhook_url" : `discord_webhook_url:${profileId}`;
+  profileId == null
+    ? "discord_webhook_url"
+    : `discord_webhook_url:${profileId}`;
 
 // ─── Profiles ───────────────────────────────────────────────────────────────
 
@@ -167,7 +194,9 @@ export async function adoptUnscopedDiscover(profileId: number): Promise<void> {
   const s = await store();
   const legacy = s
     ? await s.get<DiscoverState>(KEY)
-    : (JSON.parse(localStorage.getItem(LS_KEY) ?? "null") as DiscoverState | null);
+    : (JSON.parse(
+        localStorage.getItem(LS_KEY) ?? "null",
+      ) as DiscoverState | null);
   if (legacy) {
     await saveDiscover(profileId, legacy);
     if (s) {

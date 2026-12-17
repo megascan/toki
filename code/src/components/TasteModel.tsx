@@ -2,24 +2,33 @@
  * Taste model UI bits shared by setup, Settings → Discovery and For you:
  * download progress, install status, and the first scan's "reading synopses" bar.
  */
-import { useEffect, useState } from "react";
+
 import { Loader2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { SettingsRow } from "@/components/settings";
 import {
   cancelEmbedderInstall,
+  type EmbedderStatus,
   embedderStatus,
+  type Progress,
   removeEmbedder,
   startEmbedderInstall,
   useEmbedderInstall,
-  type EmbedderStatus,
-  type Progress,
 } from "@/lib/discover/embedder";
 import { markStepsDone } from "@/lib/setup";
 
 export const mb = (bytes: number) => `${Math.round(bytes / 1_000_000)} MB`;
 
-export function ProgressBar({ progress, label }: { progress: Progress | null; label: string }) {
-  const pct = progress?.total ? Math.min(100, (progress.done / progress.total) * 100) : 0;
+export function ProgressBar({
+  progress,
+  label,
+}: {
+  progress: Progress | null;
+  label: string;
+}) {
+  const pct = progress?.total
+    ? Math.min(100, (progress.done / progress.total) * 100)
+    : 0;
   return (
     <div
       className="h-1.5 overflow-hidden rounded-full bg-surface-active"
@@ -29,7 +38,10 @@ export function ProgressBar({ progress, label }: { progress: Progress | null; la
       aria-valuemax={100}
       aria-valuenow={Math.round(pct)}
     >
-      <div className="h-full rounded-full bg-accent transition-[width] duration-300" style={{ width: `${pct}%` }} />
+      <div
+        className="h-full rounded-full bg-accent transition-[width] duration-300"
+        style={{ width: `${pct}%` }}
+      />
     </div>
   );
 }
@@ -40,6 +52,7 @@ export function useEmbedderStatus(): [EmbedderStatus | null, () => void] {
   const [status, setStatus] = useState<EmbedderStatus | null>(null);
   const [revision, setRevision] = useState(0);
   useEffect(() => {
+    void revision;
     let cancelled = false;
     void embedderStatus()
       .then((s) => !cancelled && setStatus(s))
@@ -58,7 +71,9 @@ export function DownloadProgress({ progress }: { progress: Progress | null }) {
     <div className="space-y-1.5">
       <ProgressBar progress={progress} label="Downloading the taste model" />
       <p className="text-xs tabular-nums text-text-muted">
-        {progress?.total ? `${mb(progress.done)} / ${mb(progress.total)}` : "Starting download…"}
+        {progress?.total
+          ? `${mb(progress.done)} / ${mb(progress.total)}`
+          : "Starting download…"}
       </p>
     </div>
   );
@@ -78,13 +93,21 @@ export function TasteModelRow() {
     : `Optional ${mb(status.downloadBytes)} download. Lets For you match on synopses, not only tags. Runs on this computer — your list never leaves it.`;
 
   return (
-    <SettingsRow stacked={downloading} label="On-device taste model" hint={error ?? install.error ?? hint}>
+    <SettingsRow
+      stacked={downloading}
+      label="On-device taste model"
+      hint={error ?? install.error ?? hint}
+    >
       {downloading ? (
         <div className="flex items-center gap-3">
           <div className="flex-1">
             <DownloadProgress progress={install.progress} />
           </div>
-          <button type="button" onClick={() => void cancelEmbedderInstall()} className="toki-btn h-8">
+          <button
+            type="button"
+            onClick={() => void cancelEmbedderInstall()}
+            className="toki-btn h-8"
+          >
             Cancel
           </button>
         </div>
@@ -96,7 +119,9 @@ export function TasteModelRow() {
             setRemoving(true);
             setError(null);
             removeEmbedder()
-              .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+              .catch((e) =>
+                setError(e instanceof Error ? e.message : String(e)),
+              )
               .finally(() => {
                 setRemoving(false);
                 refresh();
@@ -107,7 +132,11 @@ export function TasteModelRow() {
           {removing ? "Removing…" : "Remove"}
         </button>
       ) : (
-        <button type="button" onClick={() => void startEmbedderInstall()} className="toki-btn-primary h-9 px-4">
+        <button
+          type="button"
+          onClick={() => void startEmbedderInstall()}
+          className="toki-btn-primary h-9 px-4"
+        >
           Download
         </button>
       )}
@@ -124,7 +153,9 @@ export function SynopsisProgress({ progress }: { progress: Progress }) {
         Reading synopses — {progress.done} of {progress.total} shows
       </p>
       <ProgressBar progress={progress} label="Reading synopses" />
-      <p className="text-xs text-text-muted">Only new shows need this, so later scans are quick.</p>
+      <p className="text-xs text-text-muted">
+        Only new shows need this, so later scans are quick.
+      </p>
     </div>
   );
 }

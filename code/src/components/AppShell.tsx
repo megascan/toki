@@ -1,27 +1,42 @@
-import { Link, useCanGoBack, useRouter, useRouterState } from "@tanstack/react-router";
+import {
+  Link,
+  useCanGoBack,
+  useRouter,
+  useRouterState,
+} from "@tanstack/react-router";
 import {
   ChevronLeft,
   ChevronRight,
   Compass,
   House,
   Library,
+  type LucideIcon,
   PanelLeft,
   Settings,
   Sparkles,
   Users,
-  type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import tokiMark from "@/assets/toki.svg";
-import { Cover, NewBadge, ProgressBar } from "@/components/anime";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
 import { AnimeMenuHost, animeTarget } from "@/components/AnimeMenu";
+import { Cover, NewBadge, ProgressBar } from "@/components/anime";
 import { CodecSetupModal } from "@/components/CodecSetupModal";
-import { Toaster } from "@/components/Toaster";
 import { Img } from "@/components/Img";
 import { QuickSearch } from "@/components/QuickSearch";
+import { Toaster } from "@/components/Toaster";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
-import { continueOrder, newEpisodes, progressRatio } from "@/lib/anilist/derive";
+import {
+  continueOrder,
+  newEpisodes,
+  progressRatio,
+} from "@/lib/anilist/derive";
 import { useAllEntries } from "@/lib/anilist/hooks";
 import type { MediaListEntry } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
@@ -44,9 +59,14 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const narrow = useMediaQuery("(max-width: 1023px)");
   const phone = useMediaQuery("(max-width: 639px)");
-  const [pinnedCollapsed, setPinnedCollapsed] = useStoredFlag("toki.sidebar.collapsed");
+  const [pinnedCollapsed, setPinnedCollapsed] = useStoredFlag(
+    "toki.sidebar.collapsed",
+  );
   const collapsed = narrow || pinnedCollapsed;
-  const toggleSidebar = useCallback(() => setPinnedCollapsed((v) => !v), [setPinnedCollapsed]);
+  const toggleSidebar = useCallback(
+    () => setPinnedCollapsed((v) => !v),
+    [setPinnedCollapsed],
+  );
 
   useShortcuts(toggleSidebar);
   useAutoScan();
@@ -54,15 +74,28 @@ export function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className="flex h-full min-h-0 bg-nav text-text">
       {phone ? null : <Sidebar collapsed={collapsed} />}
-      <div className={cn("flex min-w-0 flex-1 flex-col", phone ? "pt-[env(safe-area-inset-top)]" : "pb-2 pr-2")}>
-        <Toolbar canToggle={!narrow} collapsed={collapsed} onToggle={toggleSidebar} compact={phone} />
+      <div
+        className={cn(
+          "flex min-w-0 flex-1 flex-col",
+          phone ? "pt-[env(safe-area-inset-top)]" : "pb-2 pr-2",
+        )}
+      >
+        <Toolbar
+          canToggle={!narrow}
+          collapsed={collapsed}
+          onToggle={toggleSidebar}
+          compact={phone}
+        />
         <main
           className={cn(
             "@container flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-border bg-bg",
             phone ? "border-t" : "rounded-lg border",
           )}
         >
-          <div key={pathname} className="toki-page-in flex min-h-0 flex-1 flex-col">
+          <div
+            key={pathname}
+            className="toki-page-in flex min-h-0 flex-1 flex-col"
+          >
             {children}
           </div>
         </main>
@@ -93,12 +126,21 @@ function useShortcuts(toggleSidebar: () => void) {
   const router = useRouter();
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "b") {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === "b"
+      ) {
         e.preventDefault();
         toggleSidebar();
         return;
       }
-      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        (e.key === "ArrowLeft" || e.key === "ArrowRight")
+      ) {
         e.preventDefault();
         if (e.key === "ArrowLeft") router.history.back();
         else router.history.forward();
@@ -131,13 +173,19 @@ function Toolbar({
     <div
       className={cn(
         "toki-chrome grid h-12 shrink-0 items-center gap-3",
-        compact ? "grid-cols-[auto_minmax(0,1fr)] pl-1 pr-3" : "grid-cols-[1fr_minmax(0,36rem)_1fr]",
+        compact
+          ? "grid-cols-[auto_minmax(0,1fr)] pl-1 pr-3"
+          : "grid-cols-[1fr_minmax(0,36rem)_1fr]",
       )}
     >
       <div className="flex items-center gap-0.5">
         {canToggle && !compact ? (
           <ToolbarButton
-            label={collapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)"}
+            label={
+              collapsed
+                ? "Expand sidebar (Ctrl+B)"
+                : "Collapse sidebar (Ctrl+B)"
+            }
             onClick={onToggle}
             icon={PanelLeft}
           />
@@ -149,7 +197,11 @@ function Toolbar({
           disabled={!canGoBack}
         />
         {compact ? null : (
-          <ToolbarButton label="Forward (Alt+→)" onClick={() => router.history.forward()} icon={ChevronRight} />
+          <ToolbarButton
+            label="Forward (Alt+→)"
+            onClick={() => router.history.forward()}
+            icon={ChevronRight}
+          />
         )}
       </div>
 
@@ -212,12 +264,29 @@ function TabBar() {
           {({ isActive }) => (
             <>
               <span className="relative">
-                <Icon className={cn("size-5", isActive ? "text-accent" : "text-text-muted")} aria-hidden />
+                <Icon
+                  className={cn(
+                    "size-5",
+                    isActive ? "text-accent" : "text-text-muted",
+                  )}
+                  aria-hidden
+                />
                 {to === "/for-you" && newPicks > 0 ? (
-                  <span className="absolute -right-1.5 -top-1 size-2.5 rounded-full border-2 border-nav bg-accent" aria-label={`${newPicks} new`} />
+                  <>
+                    <span
+                      className="absolute -right-1.5 -top-1 size-2.5 rounded-full border-2 border-nav bg-accent"
+                      aria-hidden
+                    />
+                    <span className="sr-only">{newPicks} new</span>
+                  </>
                 ) : null}
               </span>
-              <span className={cn("text-[11px] font-medium", isActive ? "text-accent" : "text-text-secondary")}>
+              <span
+                className={cn(
+                  "text-[11px] font-medium",
+                  isActive ? "text-accent" : "text-text-secondary",
+                )}
+              >
                 {label}
               </span>
             </>
@@ -263,9 +332,25 @@ function Sidebar({ collapsed }: { collapsed: boolean }) {
       )}
       aria-label="Main"
     >
-      <Link to="/" className="flex h-12 shrink-0 items-center gap-2.5 px-1.5" aria-label="Toki home">
-        <img src={tokiMark} alt="" draggable={false} className="size-7 shrink-0" />
-        <span className={cn("text-[17px] font-semibold tracking-tight text-text", labelCls(collapsed))}>Toki</span>
+      <Link
+        to="/"
+        className="flex h-12 shrink-0 items-center gap-2.5 px-1.5"
+        aria-label="Toki home"
+      >
+        <img
+          src={tokiMark}
+          alt=""
+          draggable={false}
+          className="size-7 shrink-0"
+        />
+        <span
+          className={cn(
+            "text-[17px] font-semibold tracking-tight text-text",
+            labelCls(collapsed),
+          )}
+        >
+          Toki
+        </span>
       </Link>
 
       <nav className="relative mt-2 space-y-0.5">
@@ -275,7 +360,9 @@ function Sidebar({ collapsed }: { collapsed: boolean }) {
             "absolute inset-x-0 top-0 h-9 rounded-md bg-accent/10 transition-[transform,opacity] duration-200 ease-[var(--ease-fluid)]",
             activeIndex < 0 && "opacity-0",
           )}
-          style={{ transform: `translateY(${Math.max(0, activeIndex) * NAV_PITCH}px)` }}
+          style={{
+            transform: `translateY(${Math.max(0, activeIndex) * NAV_PITCH}px)`,
+          }}
         />
         {PRIMARY_NAV.map((n) => (
           <NavItem
@@ -291,7 +378,12 @@ function Sidebar({ collapsed }: { collapsed: boolean }) {
       <WatchingList collapsed={collapsed} />
 
       <div className="mt-auto space-y-0.5 pt-3">
-        <NavItem to="/settings" label="Settings" icon={Settings} collapsed={collapsed} />
+        <NavItem
+          to="/settings"
+          label="Settings"
+          icon={Settings}
+          collapsed={collapsed}
+        />
         <UserRow collapsed={collapsed} />
       </div>
     </aside>
@@ -324,17 +416,31 @@ function NavItem({
       to={to}
       title={collapsed ? label : undefined}
       aria-label={badge > 0 ? `${label}, ${badge} new` : label}
-      activeOptions={exact ? { exact: true, includeSearch: false } : { includeSearch: false }}
-      className={cn(base, "text-text-secondary hover:bg-surface-hover hover:text-text")}
+      activeOptions={
+        exact ? { exact: true, includeSearch: false } : { includeSearch: false }
+      }
+      className={cn(
+        base,
+        "text-text-secondary hover:bg-surface-hover hover:text-text",
+      )}
       activeProps={{
-        className: cn(base, "text-accent hover:text-accent", indicator ? "hover:bg-transparent" : "bg-accent/10 hover:bg-accent/10"),
+        className: cn(
+          base,
+          "text-accent hover:text-accent",
+          indicator
+            ? "hover:bg-transparent"
+            : "bg-accent/10 hover:bg-accent/10",
+        ),
       }}
     >
       {({ isActive }) => (
         <>
           <span className="relative shrink-0">
             <Icon
-              className={cn("size-[18px] transition-colors duration-150", isActive ? "text-accent" : "text-text-muted")}
+              className={cn(
+                "size-[18px] transition-colors duration-150",
+                isActive ? "text-accent" : "text-text-muted",
+              )}
               aria-hidden
             />
             {badge > 0 ? (
@@ -374,24 +480,38 @@ function WatchingList({ collapsed }: { collapsed: boolean }) {
   const { all } = useAllEntries();
   const ordered = useMemo(() => {
     const rows = continueOrder(all);
-    return [...rows.filter((e) => e.progress > 0), ...rows.filter((e) => e.progress === 0)];
+    return [
+      ...rows.filter((e) => e.progress > 0),
+      ...rows.filter((e) => e.progress === 0),
+    ];
   }, [all]);
   const watching = ordered.slice(0, SIDEBAR_WATCHING);
   const more = ordered.length - watching.length;
   if (!watching.length) return null;
 
   return (
-    <section className="mt-6 flex min-h-0 flex-1 flex-col" aria-labelledby="sidebar-watching">
+    <section
+      className="mt-6 flex min-h-0 flex-1 flex-col"
+      aria-labelledby="sidebar-watching"
+    >
       <div className="relative mb-2 flex h-4 items-center justify-between px-2.5">
-        <h2 id="sidebar-watching" className={cn("toki-section-title", labelCls(collapsed))}>
+        <h2
+          id="sidebar-watching"
+          className={cn("toki-section-title", labelCls(collapsed))}
+        >
           Watching
-          <span className="ml-1.5 font-normal tabular-nums">{ordered.length}</span>
+          <span className="ml-1.5 font-normal tabular-nums">
+            {ordered.length}
+          </span>
         </h2>
         <Link
           to="/library"
           search={{ status: "CURRENT" }}
           tabIndex={collapsed ? -1 : undefined}
-          className={cn("text-[11px] font-medium text-text-muted transition-colors hover:text-text", labelCls(collapsed))}
+          className={cn(
+            "text-[11px] font-medium text-text-muted transition-colors hover:text-text",
+            labelCls(collapsed),
+          )}
         >
           See all
         </Link>
@@ -425,7 +545,13 @@ function WatchingList({ collapsed }: { collapsed: boolean }) {
 }
 
 /** One row; on the collapsed rail it's only the cover, so the hover card carries the title. */
-function WatchingItem({ entry, collapsed }: { entry: MediaListEntry; collapsed: boolean }) {
+function WatchingItem({
+  entry,
+  collapsed,
+}: {
+  entry: MediaListEntry;
+  collapsed: boolean;
+}) {
   const fresh = newEpisodes(entry);
   const total = entry.media.episodes;
   const ratio = progressRatio(entry);
@@ -458,15 +584,23 @@ function WatchingItem({ entry, collapsed }: { entry: MediaListEntry; collapsed: 
         </div>
         <div className={cn("min-w-0 flex-1", labelCls(collapsed))}>
           <div className="flex items-center gap-1.5">
-            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-text">{title}</span>
+            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-text">
+              {title}
+            </span>
             <NewBadge count={fresh} className="shrink-0" />
           </div>
           <div className="mt-1 flex items-center gap-2">
             <span className="shrink-0 text-[11px] tabular-nums text-text-muted">
-              {entry.progress === 0 ? "Not started" : `Ep ${entry.progress}${total != null ? ` / ${total}` : ""}`}
+              {entry.progress === 0
+                ? "Not started"
+                : `Ep ${entry.progress}${total != null ? ` / ${total}` : ""}`}
             </span>
             {ratio != null && entry.progress > 0 ? (
-              <ProgressBar ratio={ratio} label={`${title} progress`} className="h-[3px] flex-1" />
+              <ProgressBar
+                ratio={ratio}
+                label={`${title} progress`}
+                className="h-[3px] flex-1"
+              />
             ) : null}
           </div>
         </div>
@@ -484,9 +618,18 @@ function UserRow({ collapsed }: { collapsed: boolean }) {
 
   return (
     <div className="mt-2 flex items-center gap-2.5 border-t border-border px-1 pt-3">
-      <Link to="/settings" title={collapsed ? `${viewer.name} · Settings` : undefined} className="shrink-0" aria-label="Account settings">
+      <Link
+        to="/settings"
+        title={collapsed ? `${viewer.name} · Settings` : undefined}
+        className="shrink-0"
+        aria-label="Account settings"
+      >
         {avatar ? (
-          <Img src={avatar} fade={false} className="size-8 rounded-md object-cover" />
+          <Img
+            src={avatar}
+            fade={false}
+            className="size-8 rounded-md object-cover"
+          />
         ) : (
           <div
             className="flex size-8 items-center justify-center rounded-md bg-surface-active text-xs font-semibold uppercase text-text-secondary"
@@ -497,8 +640,12 @@ function UserRow({ collapsed }: { collapsed: boolean }) {
         )}
       </Link>
       <div className={cn("min-w-0 flex-1", labelCls(collapsed))}>
-        <div className="truncate text-[13px] font-medium text-text">{viewer.name}</div>
-        <div className="text-[11px] text-text-muted">{profiles.length > 1 ? `${kind} · ${profiles.length} profiles` : kind}</div>
+        <div className="truncate text-[13px] font-medium text-text">
+          {viewer.name}
+        </div>
+        <div className="text-[11px] text-text-muted">
+          {profiles.length > 1 ? `${kind} · ${profiles.length} profiles` : kind}
+        </div>
       </div>
       <Link
         to="/profiles"

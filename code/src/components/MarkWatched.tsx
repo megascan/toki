@@ -3,8 +3,15 @@
  * Says which episode it marks ("✓ Ep 4"), flashes "Watched" when it lands,
  * and confirms with a toast that can undo it (design.md §29, §33).
  */
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+
 import { Check } from "lucide-react";
+import {
+  type MouseEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { useBumpProgress, useSaveListEntry } from "@/lib/anilist/hooks";
 import type { MediaListEntry } from "@/lib/anilist/types";
@@ -19,18 +26,34 @@ export function useMarkWatched() {
     async (entry: MediaListEntry): Promise<boolean> => {
       const title = mediaDisplayTitle(entry.media);
       const ep = entry.progress + 1;
-      const finishing = entry.media.episodes != null && ep >= entry.media.episodes;
-      const before = { id: entry.id, mediaId: entry.mediaId, progress: entry.progress, status: entry.status };
+      const finishing =
+        entry.media.episodes != null && ep >= entry.media.episodes;
+      const before = {
+        id: entry.id,
+        mediaId: entry.mediaId,
+        progress: entry.progress,
+        status: entry.status,
+      };
       try {
         await bump(entry);
-        toast(finishing ? `Finished ${title}. Nice!` : `Marked episode ${ep} of ${title} watched.`, {
-          action: { label: "Undo", run: () => void save.mutateAsync(before) },
-        });
+        toast(
+          finishing
+            ? `Finished ${title}. Nice!`
+            : `Marked episode ${ep} of ${title} watched.`,
+          {
+            action: { label: "Undo", run: () => void save.mutateAsync(before) },
+          },
+        );
         return true;
       } catch (e) {
-        toast(e instanceof Error && e.message ? `Couldn't update your list: ${e.message}` : "Couldn't update your list.", {
-          tone: "error",
-        });
+        toast(
+          e instanceof Error && e.message
+            ? `Couldn't update your list: ${e.message}`
+            : "Couldn't update your list.",
+          {
+            tone: "error",
+          },
+        );
         return false;
       }
     },
@@ -41,12 +64,21 @@ export function useMarkWatched() {
 /** Can this entry take a quick "next episode"? (Watching / rewatching, not finished.) */
 export function canMarkNext(entry: MediaListEntry): boolean {
   const inProgress = entry.status === "CURRENT" || entry.status === "REPEATING";
-  return inProgress && (entry.media.episodes == null || entry.progress < entry.media.episodes);
+  return (
+    inProgress &&
+    (entry.media.episodes == null || entry.progress < entry.media.episodes)
+  );
 }
 
 const FLASH_MS = 1100;
 
-export function MarkWatchedButton({ entry, className }: { entry: MediaListEntry; className?: string }) {
+export function MarkWatchedButton({
+  entry,
+  className,
+}: {
+  entry: MediaListEntry;
+  className?: string;
+}) {
   const mark = useMarkWatched();
   const [state, setState] = useState<"idle" | "saving" | "done">("idle");
   const timer = useRef<number | undefined>(undefined);
@@ -82,7 +114,11 @@ export function MarkWatchedButton({ entry, className }: { entry: MediaListEntry;
         className,
       )}
     >
-      <Check className={cn("size-3", done && "toki-step-in")} strokeWidth={done ? 3 : 2.5} aria-hidden />
+      <Check
+        className={cn("size-3", done && "toki-step-in")}
+        strokeWidth={done ? 3 : 2.5}
+        aria-hidden
+      />
       {done ? "Watched" : `Ep ${next}`}
     </button>
   );

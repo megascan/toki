@@ -50,7 +50,9 @@ onActiveProfileChange(() => {
 function read(): WatchPrefs {
   if (cache) return cache;
   try {
-    const raw = JSON.parse(localStorage.getItem(scopedKey(KEY)) ?? "null") as Partial<WatchPrefs> | null;
+    const raw = JSON.parse(
+      localStorage.getItem(scopedKey(KEY)) ?? "null",
+    ) as Partial<WatchPrefs> | null;
     cache = { ...DEFAULT_PREFS, ...raw };
     if (!cache.formats?.length) cache.formats = DEFAULT_PREFS.formats;
   } catch {
@@ -77,17 +79,17 @@ export function setPrefs(patch: Partial<WatchPrefs>): WatchPrefs {
 }
 
 export function usePrefs(): WatchPrefs {
-  return useSyncExternalStore(
-    (l) => {
-      listeners.add(l);
-      return () => listeners.delete(l);
-    },
-    read,
-  );
+  return useSyncExternalStore((l) => {
+    listeners.add(l);
+    return () => listeners.delete(l);
+  }, read);
 }
 
 /** Does this AniList format pass the user's format preference? Unknown formats always pass. */
-export function formatAllowed(format: string | null | undefined, prefs: WatchPrefs = read()): boolean {
+export function formatAllowed(
+  format: string | null | undefined,
+  prefs: WatchPrefs = read(),
+): boolean {
   if (!format) return true;
   const known = Object.values(FORMAT_MAP).flat();
   if (!known.includes(format)) return true; // e.g. MUSIC — not something the prefs speak to

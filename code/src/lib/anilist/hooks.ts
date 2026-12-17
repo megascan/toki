@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -6,6 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   deleteMediaListEntry,
   fetchAnimeListCollection,
@@ -13,16 +13,16 @@ import {
   fetchHotAiring,
   fetchMediaById,
   fetchTrendingCovers,
-  saveMediaListEntry,
   type SaveListInput,
+  saveMediaListEntry,
 } from "@/lib/anilist/api";
 import {
-  GENRE_TILES,
-  THEME_TILES,
+  type BrowseFilters,
   browseAnime,
   fetchCatalogue,
   fetchCategoryArt,
-  type BrowseFilters,
+  GENRE_TILES,
+  THEME_TILES,
 } from "@/lib/anilist/browse";
 import { getListCache, setListCache } from "@/lib/anilist/list-cache";
 import type {
@@ -77,7 +77,8 @@ function patchCollectionEntry(
         (entryId != null && e.id === entryId) ||
         (mediaId != null && e.mediaId === mediaId);
       if (!match) return e;
-      if (serverEntry) return { ...serverEntry, media: serverEntry.media ?? e.media };
+      if (serverEntry)
+        return { ...serverEntry, media: serverEntry.media ?? e.media };
       return { ...e, ...patch, media: e.media };
     });
 
@@ -85,7 +86,9 @@ function patchCollectionEntry(
     if (
       serverEntry &&
       mediaId != null &&
-      !group.entries.some((e) => e.mediaId === mediaId || e.id === serverEntry.id) &&
+      !group.entries.some(
+        (e) => e.mediaId === mediaId || e.id === serverEntry.id,
+      ) &&
       group.name &&
       !group.isCustomList
     ) {
@@ -134,7 +137,9 @@ export function useAnimeLists() {
   const { token, viewer, isLocal } = useAuth();
   const userId = viewer?.id;
   const queryClient = useQueryClient();
-  const [cachePlaceholder, setCachePlaceholder] = useState<AnimeListsData | undefined>();
+  const [cachePlaceholder, setCachePlaceholder] = useState<
+    AnimeListsData | undefined
+  >();
 
   // A local list's show snapshots (airing times, new episodes) refresh in the
   // background from the public catalogue; the list itself never leaves here.
@@ -143,7 +148,8 @@ export function useAnimeLists() {
     let cancelled = false;
     void refreshLocalMedia(userId)
       .then((changed) => {
-        if (changed && !cancelled) void queryClient.invalidateQueries({ queryKey: listsKey(userId) });
+        if (changed && !cancelled)
+          void queryClient.invalidateQueries({ queryKey: listsKey(userId) });
       })
       .catch(() => undefined);
     return () => {
@@ -174,7 +180,11 @@ export function useAnimeLists() {
     queryKey: listsKey(userId),
     queryFn: async (): Promise<AnimeListsData> => {
       if (isLocal) {
-        return { collection: await getLocalCollection(userId!, viewer!.name), fromCache: false, cachedAt: null };
+        return {
+          collection: await getLocalCollection(userId!, viewer!.name),
+          fromCache: false,
+          cachedAt: null,
+        };
       }
       try {
         const collection = await fetchAnimeListCollection(token!, userId!);
@@ -200,21 +210,25 @@ export function useAnimeLists() {
 
 export function useEntriesByStatus() {
   const query = useAnimeLists();
-  const byStatus = new Map<MediaListStatus, MediaListEntry[]>();
-  for (const status of STATUS_ORDER) byStatus.set(status, []);
+  const byStatus = useMemo(() => {
+    const map = new Map<MediaListStatus, MediaListEntry[]>();
+    for (const status of STATUS_ORDER) map.set(status, []);
 
-  for (const group of query.data?.collection.lists ?? []) {
-    for (const entry of group.entries) {
-      const bucket = byStatus.get(entry.status) ?? [];
-      if (!bucket.some((e) => e.id === entry.id)) bucket.push(entry);
-      byStatus.set(entry.status, bucket);
+    for (const group of query.data?.collection.lists ?? []) {
+      for (const entry of group.entries) {
+        const bucket = map.get(entry.status) ?? [];
+        if (!bucket.some((e) => e.id === entry.id)) bucket.push(entry);
+        map.set(entry.status, bucket);
+      }
     }
-  }
 
-  for (const [status, entries] of byStatus) {
-    entries.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-    byStatus.set(status, entries);
-  }
+    for (const [status, entries] of map) {
+      entries.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+      map.set(status, entries);
+    }
+
+    return map;
+  }, [query.data]);
 
   const fromCache = Boolean(query.data?.fromCache) || query.isPlaceholderData;
 
@@ -230,10 +244,10 @@ export function useEntriesByStatus() {
 /** Every list entry once (custom lists can repeat an entry across groups). */
 export function useAllEntries() {
   const query = useEntriesByStatus();
+  const { byStatus, statusOrder } = query;
   const all = useMemo(
-    () => query.statusOrder.flatMap((s) => query.byStatus.get(s) ?? []),
-    // byStatus is rebuilt from query.data on every render; key off the data instead.
-    [query.data],
+    () => statusOrder.flatMap((s) => byStatus.get(s) ?? []),
+    [byStatus, statusOrder],
   );
   return { ...query, all };
 }
@@ -244,13 +258,20 @@ export function useBumpProgress() {
   const bump = useCallback(
     async (entry: MediaListEntry) => {
       const total = entry.media.episodes;
-      const next = total != null ? Math.min(entry.progress + 1, total) : entry.progress + 1;
+      const next =
+        total != null
+          ? Math.min(entry.progress + 1, total)
+          : entry.progress + 1;
       const completed = total != null && next >= total;
       await save.mutateAsync({
         id: entry.id,
         mediaId: entry.mediaId,
         progress: next,
-        status: completed ? "COMPLETED" : entry.status === "PLANNING" ? "CURRENT" : entry.status,
+        status: completed
+          ? "COMPLETED"
+          : entry.status === "PLANNING"
+            ? "CURRENT"
+            : entry.status,
       });
     },
     [save],
@@ -328,7 +349,10 @@ export function useEntryForMedia(mediaId: number) {
   const { token, viewer, isLocal } = useAuth();
   return useQuery({
     queryKey: ["anilist", "entry", viewer?.id, mediaId],
-    queryFn: () => (isLocal ? getLocalEntry(viewer!.id, mediaId) : fetchEntryForMedia(token!, viewer!.id, mediaId)),
+    queryFn: () =>
+      isLocal
+        ? getLocalEntry(viewer!.id, mediaId)
+        : fetchEntryForMedia(token!, viewer!.id, mediaId),
     enabled: Boolean((token || isLocal) && viewer?.id && mediaId > 0),
     staleTime: 30_000,
   });
@@ -343,7 +367,17 @@ export function useSaveListEntry() {
     mutationFn: (input: SaveListInput) =>
       isLocal
         ? // A show page's data saves the lookup when adding a new show.
-          saveLocalEntry(userId!, input, input.mediaId ? queryClient.getQueryData<Media>(["anilist", "media", input.mediaId]) : null)
+          saveLocalEntry(
+            userId!,
+            input,
+            input.mediaId
+              ? queryClient.getQueryData<Media>([
+                  "anilist",
+                  "media",
+                  input.mediaId,
+                ])
+              : null,
+          )
         : saveMediaListEntry(token!, input),
     onMutate: async (input) => {
       await queryClient.cancelQueries({ queryKey: ["anilist", "lists"] });
@@ -367,19 +401,34 @@ export function useSaveListEntry() {
       if (prevLists) {
         queryClient.setQueryData(
           listsKeyFull,
-          patchCollectionEntry(prevLists, input.id, input.mediaId, optimisticPatch),
+          patchCollectionEntry(
+            prevLists,
+            input.id,
+            input.mediaId,
+            optimisticPatch,
+          ),
         );
       }
 
       if (input.mediaId != null && prevEntry) {
-        queryClient.setQueryData(entryKey, { ...prevEntry, ...optimisticPatch });
+        queryClient.setQueryData(entryKey, {
+          ...prevEntry,
+          ...optimisticPatch,
+        });
       }
 
-      return { prevLists, prevEntry, listsKeyFull, entryKey, mediaId: input.mediaId };
+      return {
+        prevLists,
+        prevEntry,
+        listsKeyFull,
+        entryKey,
+        mediaId: input.mediaId,
+      };
     },
     onError: (_err, _input, ctx) => {
       if (!ctx) return;
-      if (ctx.prevLists) queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
+      if (ctx.prevLists)
+        queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
       if (ctx.mediaId != null && ctx.prevEntry !== undefined) {
         queryClient.setQueryData(ctx.entryKey, ctx.prevEntry);
       }
@@ -390,12 +439,21 @@ export function useSaveListEntry() {
       if (current) {
         queryClient.setQueryData(
           listsKeyFull,
-          patchCollectionEntry(current, serverEntry.id, serverEntry.mediaId, {}, serverEntry),
+          patchCollectionEntry(
+            current,
+            serverEntry.id,
+            serverEntry.mediaId,
+            {},
+            serverEntry,
+          ),
         );
       }
       if (serverEntry.mediaId || input.mediaId) {
         const mid = serverEntry.mediaId ?? input.mediaId!;
-        queryClient.setQueryData(["anilist", "entry", userId, mid], serverEntry);
+        queryClient.setQueryData(
+          ["anilist", "entry", userId, mid],
+          serverEntry,
+        );
       }
       // Refresh durable cache in background (a local list is its own store)
       if (userId && !isLocal) {
@@ -417,19 +475,26 @@ export function useDeleteListEntry() {
   const userId = viewer?.id;
 
   return useMutation({
-    mutationFn: (id: number) => (isLocal ? deleteLocalEntry(userId!, id) : deleteMediaListEntry(token!, id)),
+    mutationFn: (id: number) =>
+      isLocal
+        ? deleteLocalEntry(userId!, id)
+        : deleteMediaListEntry(token!, id),
     onMutate: async (id) => {
       await queryClient.cancelQueries({ queryKey: ["anilist", "lists"] });
       await queryClient.cancelQueries({ queryKey: ["anilist", "entry"] });
       const listsKeyFull = listsKey(userId);
       const prevLists = queryClient.getQueryData<AnimeListsData>(listsKeyFull);
       if (prevLists) {
-        queryClient.setQueryData(listsKeyFull, removeCollectionEntry(prevLists, id));
+        queryClient.setQueryData(
+          listsKeyFull,
+          removeCollectionEntry(prevLists, id),
+        );
       }
       return { prevLists, listsKeyFull };
     },
     onError: (_err, _id, ctx) => {
-      if (ctx?.prevLists) queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
+      if (ctx?.prevLists)
+        queryClient.setQueryData(ctx.listsKeyFull, ctx.prevLists);
     },
     onSettled: async () => {
       void queryClient.invalidateQueries({ queryKey: ["anilist", "lists"] });

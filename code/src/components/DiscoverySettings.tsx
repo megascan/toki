@@ -1,12 +1,18 @@
 import { useEffect, useState } from "react";
-import { sendDiscordTest } from "@/lib/discover/discord";
-import { useDiscover, useSaveDiscoverSettings } from "@/lib/discover/hooks";
-import { DEFAULT_SETTINGS, getWebhookUrl, setWebhookUrl, type DiscoverSettings } from "@/lib/discover/store";
-import { useAuth } from "@/lib/auth-context";
 import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
 import { TasteModelRow } from "@/components/TasteModel";
+import { useAuth } from "@/lib/auth-context";
+import { sendDiscordTest } from "@/lib/discover/discord";
+import { useDiscover, useSaveDiscoverSettings } from "@/lib/discover/hooks";
+import {
+  DEFAULT_SETTINGS,
+  type DiscoverSettings,
+  getWebhookUrl,
+  setWebhookUrl,
+} from "@/lib/discover/store";
 
-const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(n || lo)));
+const clamp = (n: number, lo: number, hi: number) =>
+  Math.min(hi, Math.max(lo, Math.round(n || lo)));
 
 /** Settings → Discovery: scan + taste-profile knobs and optional Discord alerts. */
 export function DiscoverySettings() {
@@ -16,7 +22,10 @@ export function DiscoverySettings() {
   const [draft, setDraft] = useState<DiscoverSettings>(DEFAULT_SETTINGS);
   const [webhook, setWebhook] = useState("");
   const [savedWebhook, setSavedWebhook] = useState<string | null>(null);
-  const [status, setStatus] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [status, setStatus] = useState<{
+    tone: "ok" | "error";
+    text: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -32,8 +41,10 @@ export function DiscoverySettings() {
       .catch(() => undefined);
   }, [profileId]);
 
-  const set = <K extends keyof DiscoverSettings>(key: K, value: DiscoverSettings[K]) =>
-    setDraft((d) => ({ ...d, [key]: value }));
+  const set = <K extends keyof DiscoverSettings>(
+    key: K,
+    value: DiscoverSettings[K],
+  ) => setDraft((d) => ({ ...d, [key]: value }));
 
   async function onSave() {
     setBusy(true);
@@ -53,7 +64,10 @@ export function DiscoverySettings() {
       }
       setStatus({ tone: "ok", text: "Saved. Changes apply to the next scan." });
     } catch (e) {
-      setStatus({ tone: "error", text: e instanceof Error ? e.message : "Couldn't save" });
+      setStatus({
+        tone: "error",
+        text: e instanceof Error ? e.message : "Couldn't save",
+      });
     } finally {
       setBusy(false);
     }
@@ -66,9 +80,15 @@ export function DiscoverySettings() {
     setStatus(null);
     try {
       await sendDiscordTest(url);
-      setStatus({ tone: "ok", text: "Test message sent — check your channel." });
+      setStatus({
+        tone: "ok",
+        text: "Test message sent — check your channel.",
+      });
     } catch (e) {
-      setStatus({ tone: "error", text: e instanceof Error ? e.message : "Test failed" });
+      setStatus({
+        tone: "error",
+        text: e instanceof Error ? e.message : "Test failed",
+      });
     } finally {
       setBusy(false);
     }
@@ -77,10 +97,23 @@ export function DiscoverySettings() {
   return (
     <div className="space-y-8">
       <SettingsGroup title="Scanning">
-        <SettingsRow label="Scan daily" hint="When Toki is open and the last scan is over a day old." htmlFor="discover-daily">
-          <Switch id="discover-daily" label="Scan daily" checked={draft.dailyScan} onChange={(v) => set("dailyScan", v)} />
+        <SettingsRow
+          label="Scan daily"
+          hint="When Toki is open and the last scan is over a day old."
+          htmlFor="discover-daily"
+        >
+          <Switch
+            id="discover-daily"
+            label="Scan daily"
+            checked={draft.dailyScan}
+            onChange={(v) => set("dailyScan", v)}
+          />
         </SettingsRow>
-        <SettingsRow label="Include adult titles" hint="Let 18+ shows into picks and Outside your usual." htmlFor="discover-adult">
+        <SettingsRow
+          label="Include adult titles"
+          hint="Let 18+ shows into picks and Outside your usual."
+          htmlFor="discover-adult"
+        >
           <Switch
             id="discover-adult"
             label="Include adult titles"
@@ -90,7 +123,10 @@ export function DiscoverySettings() {
         </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup title="Taste profile" description="How your list is boiled down into the tags For you matches against.">
+      <SettingsGroup
+        title="Taste profile"
+        description="How your list is boiled down into the tags For you matches against."
+      >
         <TasteModelRow />
         <NumberRow
           id="discover-top-tags"
@@ -140,7 +176,12 @@ export function DiscoverySettings() {
               onChange={(e) => setWebhook(e.target.value)}
               className="toki-field h-9 min-w-0 flex-1 font-mono text-xs"
             />
-            <button type="button" onClick={() => void onTest()} disabled={busy || !webhook.trim()} className="toki-btn h-9">
+            <button
+              type="button"
+              onClick={() => void onTest()}
+              disabled={busy || !webhook.trim()}
+              className="toki-btn h-9"
+            >
               Send test
             </button>
           </div>
@@ -149,13 +190,27 @@ export function DiscoverySettings() {
 
       <div className="flex flex-wrap items-center justify-end gap-3">
         {status ? (
-          <p className={status.tone === "ok" ? "mr-auto text-sm text-success" : "mr-auto text-sm text-error"} role="status">
+          <p
+            className={
+              status.tone === "ok"
+                ? "mr-auto text-sm text-success"
+                : "mr-auto text-sm text-error"
+            }
+            role="status"
+          >
             {status.text}
           </p>
         ) : (
-          <p className="mr-auto text-xs text-text-muted">Changes apply to the next scan.</p>
+          <p className="mr-auto text-xs text-text-muted">
+            Changes apply to the next scan.
+          </p>
         )}
-        <button type="button" onClick={() => void onSave()} disabled={busy} className="toki-btn-primary h-9 px-4">
+        <button
+          type="button"
+          onClick={() => void onSave()}
+          disabled={busy}
+          className="toki-btn-primary h-9 px-4"
+        >
           {busy ? "Saving…" : "Save changes"}
         </button>
       </div>

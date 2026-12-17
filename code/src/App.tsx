@@ -1,12 +1,12 @@
 import { QueryClient } from "@tanstack/react-query";
 import { PersistQueryClientProvider } from "@tanstack/react-query-persist-client";
 import {
-  Navigate,
-  Outlet,
-  RouterProvider,
   createRootRoute,
   createRoute,
   createRouter,
+  Navigate,
+  Outlet,
+  RouterProvider,
   useNavigate,
   useRouterState,
   useSearch,
@@ -15,29 +15,29 @@ import { useEffect, useRef, useState } from "react";
 import { AppShell } from "@/components/AppShell";
 import { ServerProfilesSync } from "@/components/DevicesSettings";
 import { RemoteGate } from "@/components/RemoteGate";
-import { inTauri } from "@/lib/secrets";
-import { AuthProvider, useAuth } from "@/lib/auth-context";
 import { parseOAuthCallback } from "@/lib/anilist/auth";
+import { parseBrowseFilters } from "@/lib/anilist/browse";
+import { AuthProvider, useAuth } from "@/lib/auth-context";
 import { usePrefs } from "@/lib/prefs";
 import { isLocalProfile } from "@/lib/profiles";
 import {
+  configurePersistedQueries,
   QUERY_CACHE_BUSTER,
   QUERY_CACHE_MAX_AGE,
-  configurePersistedQueries,
   queryPersister,
   shouldPersistQuery,
 } from "@/lib/query-cache";
+import { inTauri } from "@/lib/secrets";
 import { shouldPromptThisSession } from "@/lib/setup";
-import { SetupPage, parseSetupSearch } from "@/pages/onboarding/SetupPage";
 import { ForYouPage } from "@/pages/ForYouPage";
 import { HomePage } from "@/pages/HomePage";
 import { LibraryPage, parseLibrarySearch } from "@/pages/LibraryPage";
-import { OnboardingPage } from "@/pages/onboarding/OnboardingPage";
-import { ProfilesPage } from "@/pages/ProfilesPage";
 import { MediaPage } from "@/pages/MediaPage";
+import { OnboardingPage } from "@/pages/onboarding/OnboardingPage";
+import { parseSetupSearch, SetupPage } from "@/pages/onboarding/SetupPage";
+import { ProfilesPage } from "@/pages/ProfilesPage";
 import { SearchPage } from "@/pages/SearchPage";
-import { parseBrowseFilters } from "@/lib/anilist/browse";
-import { SettingsPage, parseSettingsSearch } from "@/pages/SettingsPage";
+import { parseSettingsSearch, SettingsPage } from "@/pages/SettingsPage";
 import "./index.css";
 
 const queryClient = new QueryClient({
@@ -65,7 +65,9 @@ function DeepLinkBridge() {
 
     void (async () => {
       try {
-        const { onOpenUrl, getCurrent } = await import("@tauri-apps/plugin-deep-link");
+        const { onOpenUrl, getCurrent } = await import(
+          "@tauri-apps/plugin-deep-link"
+        );
         const handle = async (urls: string[]) => {
           for (const url of urls) {
             if (parseOAuthCallback(url)) {
@@ -111,7 +113,11 @@ function AuthedLayout() {
 
   // Nobody picked yet (several people use this Toki) or their sign-in expired.
   if (!signedIn) {
-    return profiles.length ? <Navigate to="/profiles" /> : <Navigate to="/login" />;
+    return profiles.length ? (
+      <Navigate to="/profiles" />
+    ) : (
+      <Navigate to="/login" />
+    );
   }
 
   // A release added setup steps this user hasn't done → catch-up flow (once per
@@ -137,10 +143,12 @@ function LoginGate() {
   // keep the onboarding mounted after sign-in so it can show its "You're in"
   // step — and don't swap in the spinner while the new token's Viewer query loads.
   const flowActive = useRef<boolean | null>(null);
-  if (ready && flowActive.current === null) flowActive.current = !signedIn && !profiles.length;
+  if (ready && flowActive.current === null)
+    flowActive.current = !signedIn && !profiles.length;
 
   if (flowActive.current === null) return <Starting />;
-  if (!flowActive.current) return <Navigate to={signedIn ? "/" : "/profiles"} />;
+  if (!flowActive.current)
+    return <Navigate to={signedIn ? "/" : "/profiles"} />;
   return <OnboardingPage onFinish={() => void navigate({ to: "/" })} />;
 }
 
@@ -151,12 +159,21 @@ function ProfilesGate() {
   return <ProfilesPage />;
 }
 
-type AddProfileSearch = { reauth?: number; resetPin?: boolean; upgrade?: number };
+type AddProfileSearch = {
+  reauth?: number;
+  resetPin?: boolean;
+  upgrade?: number;
+};
 
-function parseAddProfileSearch(search: Record<string, unknown>): AddProfileSearch {
+function parseAddProfileSearch(
+  search: Record<string, unknown>,
+): AddProfileSearch {
   const id = Number(search.reauth);
   const reauth = Number.isInteger(id) && id > 0 ? id : undefined;
-  const resetPin = search.resetPin === true || search.resetPin === "1" || search.resetPin === "true";
+  const resetPin =
+    search.resetPin === true ||
+    search.resetPin === "1" ||
+    search.resetPin === "true";
   // Local profiles (negative ids) moving to AniList.
   const from = Number(search.upgrade);
   const upgrade = Number.isInteger(from) && from < 0 ? from : undefined;
@@ -169,8 +186,12 @@ function AddProfileGate() {
   const { reauth, resetPin, upgrade } = useSearch({ from: "/profiles/add" });
   const navigate = useNavigate();
   // Fixed for this visit — the profile's name may refresh after sign-in.
-  const [reauthName] = useState(() => profiles.find((p) => p.id === reauth)?.name);
-  const [upgradeName] = useState(() => profiles.find((p) => p.id === upgrade && isLocalProfile(p))?.name);
+  const [reauthName] = useState(
+    () => profiles.find((p) => p.id === reauth)?.name,
+  );
+  const [upgradeName] = useState(
+    () => profiles.find((p) => p.id === upgrade && isLocalProfile(p))?.name,
+  );
   // Once the flow is up, keep it mounted while the new sign-in's Viewer loads.
   const started = useRef(false);
   if (ready) started.current = true;
@@ -185,10 +206,17 @@ function AddProfileGate() {
               kind: "upgrade",
               fromId: upgrade,
               name: upgradeName,
-              onCancel: () => void navigate({ to: "/settings", search: { tab: "account" } }),
+              onCancel: () =>
+                void navigate({ to: "/settings", search: { tab: "account" } }),
             }
           : reauth && reauthName
-            ? { kind: "reauth", id: reauth, name: reauthName, resetPin: Boolean(resetPin), onCancel: toPicker }
+            ? {
+                kind: "reauth",
+                id: reauth,
+                name: reauthName,
+                resetPin: Boolean(resetPin),
+                onCancel: toPicker,
+              }
             : { kind: "add-profile", onCancel: toPicker }
       }
     />
@@ -209,7 +237,8 @@ const rootRoute = createRootRoute({
 function SetupGate() {
   const { signedIn, ready, profiles } = useAuth();
   if (!ready) return <Starting />;
-  if (!signedIn) return <Navigate to={profiles.length ? "/profiles" : "/login"} />;
+  if (!signedIn)
+    return <Navigate to={profiles.length ? "/profiles" : "/login"} />;
   return <SetupPage />;
 }
 
@@ -289,7 +318,14 @@ const routeTree = rootRoute.addChildren([
   setupRoute,
   profilesRoute,
   addProfileRoute,
-  authedRoute.addChildren([homeRoute, forYouRoute, libraryRoute, searchRoute, settingsRoute, mediaRoute]),
+  authedRoute.addChildren([
+    homeRoute,
+    forYouRoute,
+    libraryRoute,
+    searchRoute,
+    settingsRoute,
+    mediaRoute,
+  ]),
 ]);
 
 const router = createRouter({ routeTree });
@@ -302,7 +338,10 @@ declare module "@tanstack/react-router" {
 
 export default function App() {
   return (
-    <PersistQueryClientProvider client={queryClient} persistOptions={persistOptions}>
+    <PersistQueryClientProvider
+      client={queryClient}
+      persistOptions={persistOptions}
+    >
       <RemoteGate>
         <AuthProvider>
           <RouterProvider router={router} />

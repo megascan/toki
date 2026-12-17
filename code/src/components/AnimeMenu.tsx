@@ -11,7 +11,7 @@
  * and the keyboard Menu key / Shift+F10 on a focused card. Touch gets a bottom
  * sheet with big rows; mouse and keyboard get a menu at the pointer.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   Bookmark,
@@ -20,6 +20,7 @@ import {
   Copy,
   ExternalLink,
   Info,
+  type LucideIcon,
   Minus,
   Pause,
   Play,
@@ -27,13 +28,28 @@ import {
   RotateCcw,
   Trash2,
   XCircle,
-  type LucideIcon,
 } from "lucide-react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Cover } from "@/components/anime";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
-import { useBumpProgress, useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
-import type { Media, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
+import {
+  useBumpProgress,
+  useDeleteListEntry,
+  useSaveListEntry,
+} from "@/lib/anilist/hooks";
+import type {
+  Media,
+  MediaListEntry,
+  MediaListStatus,
+} from "@/lib/anilist/types";
 import { useListedMap } from "@/lib/discover/hooks";
 import { toast } from "@/lib/toast";
 import { cn, statusLabel } from "@/lib/utils";
@@ -56,7 +72,13 @@ export function animeTarget(media: MenuMedia): { "data-anime-id": number } {
 
 // ─── Host ───────────────────────────────────────────────────────────────────
 
-type Opened = { media: MenuMedia; x: number; y: number; sheet: boolean; trigger: HTMLElement };
+type Opened = {
+  media: MenuMedia;
+  x: number;
+  y: number;
+  sheet: boolean;
+  trigger: HTMLElement;
+};
 
 const HOLD_MS = 500;
 const HOLD_SLOP = 10;
@@ -64,10 +86,17 @@ const HOLD_SLOP = 10;
 export function AnimeMenuHost({ phone }: { phone: boolean }) {
   const [menu, setMenu] = useState<Opened | null>(null);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  useEffect(() => setMenu(null), [pathname]);
+  const prevPathname = useRef(pathname);
+  useEffect(() => {
+    if (prevPathname.current !== pathname) {
+      prevPathname.current = pathname;
+      setMenu(null);
+    }
+  }, [pathname]);
 
   useEffect(() => {
-    const find = (t: EventTarget | null) => (t instanceof Element ? t.closest<HTMLElement>("[data-anime-id]") : null);
+    const find = (t: EventTarget | null) =>
+      t instanceof Element ? t.closest<HTMLElement>("[data-anime-id]") : null;
     const openFor = (el: HTMLElement, x: number, y: number, sheet: boolean) => {
       const media = registry.get(Number(el.dataset.animeId));
       if (!media) return false;
@@ -75,7 +104,8 @@ export function AnimeMenuHost({ phone }: { phone: boolean }) {
       return true;
     };
 
-    let hold: { el: HTMLElement; x: number; y: number; timer: number } | null = null;
+    let hold: { el: HTMLElement; x: number; y: number; timer: number } | null =
+      null;
     let swallowClickUntil = 0;
     let heldAt = 0;
     const cancelHold = () => {
@@ -86,11 +116,16 @@ export function AnimeMenuHost({ phone }: { phone: boolean }) {
     function onContextMenu(e: MouseEvent) {
       const el = find(e.target);
       // Text fields keep the native menu (copy / paste).
-      if (!el || (e.target as Element).closest("input, textarea, [contenteditable]")) return;
+      if (
+        !el ||
+        (e.target as Element).closest("input, textarea, [contenteditable]")
+      )
+        return;
       e.preventDefault();
       // Android fires contextmenu for a long press too — the hold already opened it.
       if (Date.now() - heldAt < 1000) return;
-      const touch = "pointerType" in e && (e as PointerEvent).pointerType === "touch";
+      const touch =
+        "pointerType" in e && (e as PointerEvent).pointerType === "touch";
       openFor(el, e.clientX, e.clientY, phone || touch);
     }
 
@@ -116,7 +151,12 @@ export function AnimeMenuHost({ phone }: { phone: boolean }) {
 
     function onTouchMove(e: TouchEvent) {
       const t = e.touches[0];
-      if (hold && t && Math.hypot(t.clientX - hold.x, t.clientY - hold.y) > HOLD_SLOP) cancelHold();
+      if (
+        hold &&
+        t &&
+        Math.hypot(t.clientX - hold.x, t.clientY - hold.y) > HOLD_SLOP
+      )
+        cancelHold();
     }
 
     // The finger lifting after a hold would otherwise "click" the card underneath.
@@ -163,7 +203,8 @@ export function AnimeMenuHost({ phone }: { phone: boolean }) {
       opened={menu}
       onClose={(refocus) => {
         setMenu(null);
-        if (refocus) menu.trigger.querySelector<HTMLElement>("a, button")?.focus();
+        if (refocus)
+          menu.trigger.querySelector<HTMLElement>("a, button")?.focus();
       }}
     />
   );
@@ -181,10 +222,18 @@ const STATUSES: { status: MediaListStatus; icon: LucideIcon }[] = [
 ];
 
 function errorText(e: unknown): string {
-  return e instanceof Error && e.message ? `Couldn't update your list: ${e.message}` : "Couldn't update your list.";
+  return e instanceof Error && e.message
+    ? `Couldn't update your list: ${e.message}`
+    : "Couldn't update your list.";
 }
 
-function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: boolean) => void }) {
+function AnimeMenu({
+  opened,
+  onClose,
+}: {
+  opened: Opened;
+  onClose: (refocus?: boolean) => void;
+}) {
   const { media, sheet } = opened;
   const entry = useListedMap().get(media.id);
   const save = useSaveListEntry();
@@ -192,7 +241,11 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
   const { bump } = useBumpProgress();
   const navigate = useNavigate();
   const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ left: opened.x, top: opened.y, ready: sheet });
+  const [pos, setPos] = useState({
+    left: opened.x,
+    top: opened.y,
+    ready: sheet,
+  });
   const title = mediaDisplayTitle(media);
   const total = media.episodes ?? null;
 
@@ -201,14 +254,23 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
     if (sheet || !ref.current) return;
     const { width, height } = ref.current.getBoundingClientRect();
     const m = 8;
-    const left = opened.x + width > window.innerWidth - m ? Math.max(m, opened.x - width) : opened.x;
-    const top = opened.y + height > window.innerHeight - m ? Math.max(m, opened.y - height) : opened.y;
+    const left =
+      opened.x + width > window.innerWidth - m
+        ? Math.max(m, opened.x - width)
+        : opened.x;
+    const top =
+      opened.y + height > window.innerHeight - m
+        ? Math.max(m, opened.y - height)
+        : opened.y;
     setPos({ left, top, ready: true });
   }, [sheet, opened.x, opened.y]);
 
   // Focus the first item once it's visible (hidden elements can't take focus).
   useEffect(() => {
-    if (pos.ready) ref.current?.querySelector<HTMLElement>("[role^='menuitem']:not([disabled])")?.focus();
+    if (pos.ready)
+      ref.current
+        ?.querySelector<HTMLElement>("[role^='menuitem']:not([disabled])")
+        ?.focus();
   }, [pos.ready]);
 
   // Dismiss on outside press, scroll, resize, or leaving the window.
@@ -217,16 +279,17 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
       if (!ref.current?.contains(e.target as Node)) onClose();
     };
     const close = () => onClose();
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !ref.current?.contains(document.activeElement)) onClose(true);
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !ref.current?.contains(document.activeElement))
+        onClose(true);
     };
-    document.addEventListener("keydown", escape);
+    document.addEventListener("keydown", onEscape);
     document.addEventListener("pointerdown", outside, true);
     window.addEventListener("scroll", outside, true);
     window.addEventListener("resize", close);
     window.addEventListener("blur", close);
     return () => {
-      document.removeEventListener("keydown", escape);
+      document.removeEventListener("keydown", onEscape);
       document.removeEventListener("pointerdown", outside, true);
       window.removeEventListener("scroll", outside, true);
       window.removeEventListener("resize", close);
@@ -235,7 +298,11 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
   }, [onClose]);
 
   function onKeyDown(e: ReactKeyboardEvent) {
-    const items = [...(ref.current?.querySelectorAll<HTMLElement>("[role^='menuitem']:not([disabled])") ?? [])];
+    const items = [
+      ...(ref.current?.querySelectorAll<HTMLElement>(
+        "[role^='menuitem']:not([disabled])",
+      ) ?? []),
+    ];
     const i = items.indexOf(document.activeElement as HTMLElement);
     const go = (n: number) => items[(n + items.length) % items.length]?.focus();
     if (e.key === "ArrowDown") go(i + 1);
@@ -256,14 +323,34 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
       if (entry) {
         if (entry.status === status) return;
         const before = { status: entry.status, progress: entry.progress };
-        await save.mutateAsync({ id: entry.id, mediaId: media.id, status, ...(completing ? { progress: total } : {}) });
+        await save.mutateAsync({
+          id: entry.id,
+          mediaId: media.id,
+          status,
+          ...(completing ? { progress: total } : {}),
+        });
         toast(`Moved ${title} to ${statusLabel(status)}.`, {
-          action: { label: "Undo", run: () => void save.mutateAsync({ id: entry.id, mediaId: media.id, ...before }) },
+          action: {
+            label: "Undo",
+            run: () =>
+              void save.mutateAsync({
+                id: entry.id,
+                mediaId: media.id,
+                ...before,
+              }),
+          },
         });
       } else {
-        const created = await save.mutateAsync({ mediaId: media.id, status, ...(completing ? { progress: total } : {}) });
+        const created = await save.mutateAsync({
+          mediaId: media.id,
+          status,
+          ...(completing ? { progress: total } : {}),
+        });
         toast(`Added ${title} to ${statusLabel(status)}.`, {
-          action: { label: "Undo", run: () => void del.mutateAsync(created.id) },
+          action: {
+            label: "Undo",
+            run: () => void del.mutateAsync(created.id),
+          },
         });
       }
     } catch (e) {
@@ -273,7 +360,13 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
 
   async function remove(e: MediaListEntry) {
     onClose();
-    const snapshot = { mediaId: media.id, status: e.status, progress: e.progress, score: e.score, notes: e.notes };
+    const snapshot = {
+      mediaId: media.id,
+      status: e.status,
+      progress: e.progress,
+      score: e.score,
+      notes: e.notes,
+    };
     try {
       await del.mutateAsync(e.id);
       toast(`Removed ${title} from your list.`, {
@@ -291,7 +384,11 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
         await bump(e);
         if (finishing) toast(`Finished ${title}. Nice!`);
       } else {
-        await save.mutateAsync({ id: e.id, mediaId: media.id, progress: Math.max(0, e.progress - 1) });
+        await save.mutateAsync({
+          id: e.id,
+          mediaId: media.id,
+          progress: Math.max(0, e.progress - 1),
+        });
       }
     } catch (err) {
       toast(errorText(err), { tone: "error" });
@@ -307,17 +404,45 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
 
   const body = (
     <>
-      <div className={cn("flex items-center gap-3", sheet ? "px-4 pb-3 pt-1" : "px-2.5 pb-2 pt-1.5")}>
-        <Cover entry={{ media }} size="medium" className={cn("shrink-0 rounded", sheet ? "h-16 w-11" : "h-12 w-8")} />
+      <div
+        className={cn(
+          "flex items-center gap-3",
+          sheet ? "px-4 pb-3 pt-1" : "px-2.5 pb-2 pt-1.5",
+        )}
+      >
+        <Cover
+          entry={{ media }}
+          size="medium"
+          className={cn("shrink-0 rounded", sheet ? "h-16 w-11" : "h-12 w-8")}
+        />
         <div className="min-w-0">
-          <div className={cn("line-clamp-2 font-semibold leading-snug text-text", sheet ? "text-[15px]" : "text-[13px]")}>{title}</div>
+          <div
+            className={cn(
+              "line-clamp-2 font-semibold leading-snug text-text",
+              sheet ? "text-[15px]" : "text-[13px]",
+            )}
+          >
+            {title}
+          </div>
           <div className="mt-0.5 text-xs text-text-muted">{subtitle}</div>
         </div>
       </div>
 
       {canStep ? (
-        <div className={cn("flex items-center justify-between border-t border-border", sheet ? "px-4 py-2.5" : "px-2.5 py-1.5")}>
-          <span className={cn("text-text-secondary", sheet ? "text-[15px]" : "text-[13px]")}>Progress</span>
+        <div
+          className={cn(
+            "flex items-center justify-between border-t border-border",
+            sheet ? "px-4 py-2.5" : "px-2.5 py-1.5",
+          )}
+        >
+          <span
+            className={cn(
+              "text-text-secondary",
+              sheet ? "text-[15px]" : "text-[13px]",
+            )}
+          >
+            Progress
+          </span>
           <div className="flex items-center gap-1">
             <StepButton
               label={`Unmark episode ${entry.progress}`}
@@ -326,9 +451,17 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
               big={sheet}
               onClick={() => void step(entry, -1)}
             />
-            <span className={cn("min-w-[4.5rem] text-center font-semibold tabular-nums text-text", sheet ? "text-[15px]" : "text-[13px]")}>
+            <span
+              className={cn(
+                "min-w-[4.5rem] text-center font-semibold tabular-nums text-text",
+                sheet ? "text-[15px]" : "text-[13px]",
+              )}
+            >
               {entry.progress}
-              <span className="font-normal text-text-muted"> / {total ?? "?"}</span>
+              <span className="font-normal text-text-muted">
+                {" "}
+                / {total ?? "?"}
+              </span>
             </span>
             <StepButton
               label={`Mark episode ${entry.progress + 1} watched`}
@@ -342,11 +475,22 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
       ) : null}
 
       <Group label={entry ? "Move to" : "Add to your list"} sheet={sheet}>
-        {(entry ? STATUSES : STATUSES.filter((s) => ["CURRENT", "PLANNING", "COMPLETED"].includes(s.status))).map(({ status, icon }) => (
+        {(entry
+          ? STATUSES
+          : STATUSES.filter((s) =>
+              ["CURRENT", "PLANNING", "COMPLETED"].includes(s.status),
+            )
+        ).map(({ status, icon }) => (
           <Item
             key={status}
             icon={icon}
-            label={entry ? statusLabel(status) : status === "CURRENT" ? "Start watching" : statusLabel(status)}
+            label={
+              entry
+                ? statusLabel(status)
+                : status === "CURRENT"
+                  ? "Start watching"
+                  : statusLabel(status)
+            }
             checked={entry ? entry.status === status : undefined}
             sheet={sheet}
             onSelect={() => void setStatus(status)}
@@ -361,7 +505,10 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
           sheet={sheet}
           onSelect={() => {
             onClose();
-            void navigate({ to: "/media/$id", params: { id: String(media.id) } });
+            void navigate({
+              to: "/media/$id",
+              params: { id: String(media.id) },
+            });
           }}
         />
         <Item
@@ -370,7 +517,9 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
           sheet={sheet}
           onSelect={() => {
             onClose();
-            void openExternal(media.siteUrl ?? `https://anilist.co/anime/${media.id}`);
+            void openExternal(
+              media.siteUrl ?? `https://anilist.co/anime/${media.id}`,
+            );
           }}
         />
         <Item
@@ -389,7 +538,13 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
 
       {entry ? (
         <Group sheet={sheet}>
-          <Item icon={Trash2} label="Remove from list" danger sheet={sheet} onSelect={() => void remove(entry)} />
+          <Item
+            icon={Trash2}
+            label="Remove from list"
+            danger
+            sheet={sheet}
+            onSelect={() => void remove(entry)}
+          />
         </Group>
       ) : null}
     </>
@@ -397,15 +552,23 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
 
   if (sheet) {
     return (
-      <div className="fixed inset-0 z-[70]" onKeyDown={onKeyDown}>
-        <div className="absolute inset-0 bg-black/55 [animation:toki-step-in_160ms_ease-out_both]" onClick={() => onClose()} aria-hidden />
+      <div className="fixed inset-0 z-[70]">
+        <div
+          className="absolute inset-0 bg-black/55 [animation:toki-step-in_160ms_ease-out_both]"
+          onClick={() => onClose()}
+          aria-hidden
+        />
         <div
           ref={ref}
           role="menu"
           aria-label={title}
+          onKeyDown={onKeyDown}
           className="toki-step-in absolute inset-x-0 bottom-0 max-h-[85vh] overflow-y-auto rounded-t-xl border-t border-border bg-surface pb-[calc(env(safe-area-inset-bottom)+0.5rem)] pt-2"
         >
-          <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-border" aria-hidden />
+          <div
+            className="mx-auto mb-2 h-1 w-10 rounded-full bg-border"
+            aria-hidden
+          />
           {body}
           <div className="sticky bottom-0 bg-surface px-3 pb-1 pt-2">
             <button
@@ -428,7 +591,11 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
       aria-label={title}
       onKeyDown={onKeyDown}
       onContextMenu={(e) => e.preventDefault()}
-      style={{ left: pos.left, top: pos.top, visibility: pos.ready ? "visible" : "hidden" }}
+      style={{
+        left: pos.left,
+        top: pos.top,
+        visibility: pos.ready ? "visible" : "hidden",
+      }}
       className="toki-step-in fixed z-[70] w-64 rounded-lg border border-border bg-surface p-1 shadow-xl shadow-black/50"
     >
       {body}
@@ -436,12 +603,35 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
   );
 }
 
-function Group({ label, sheet, children }: { label?: string; sheet: boolean; children: ReactNode }) {
+function Group({
+  label,
+  sheet,
+  children,
+}: {
+  label?: string;
+  sheet: boolean;
+  children: ReactNode;
+}) {
   return (
-    <div className={cn("border-t border-border", sheet ? "px-2 py-1.5" : "py-1")} role="group" aria-label={label}>
-      {label ? <div className={cn("toki-section-title", sheet ? "px-2 pb-1 pt-1.5" : "px-2.5 pb-0.5 pt-1")}>{label}</div> : null}
+    <fieldset
+      className={cn(
+        "m-0 border-0 border-t border-border p-0",
+        sheet ? "px-2 py-1.5" : "py-1",
+      )}
+      aria-label={label}
+    >
+      {label ? (
+        <div
+          className={cn(
+            "toki-section-title",
+            sheet ? "px-2 pb-1 pt-1.5" : "px-2.5 pb-0.5 pt-1",
+          )}
+        >
+          {label}
+        </div>
+      ) : null}
       {children}
-    </div>
+    </fieldset>
   );
 }
 
@@ -460,25 +650,55 @@ function Item({
   danger?: boolean;
   sheet: boolean;
 }) {
+  const className = cn(
+    "flex w-full items-center gap-2.5 rounded-md text-left outline-none transition-colors duration-100",
+    sheet ? "h-11 px-2 text-[15px]" : "h-8 px-2.5 text-[13px]",
+    danger
+      ? "text-error hover:bg-error/10 focus-visible:bg-error/10"
+      : "text-text hover:bg-surface-hover focus-visible:bg-surface-hover",
+    checked && "text-accent",
+  );
+  const content = (
+    <>
+      <Icon
+        className={cn(
+          "shrink-0",
+          sheet ? "size-[18px]" : "size-4",
+          danger ? "text-error" : checked ? "text-accent" : "text-text-muted",
+        )}
+        aria-hidden
+      />
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {checked ? (
+        <Check className="size-4 shrink-0 text-accent" aria-hidden />
+      ) : null}
+    </>
+  );
+
+  if (checked === undefined) {
+    return (
+      <button
+        type="button"
+        role="menuitem"
+        tabIndex={-1}
+        onClick={onSelect}
+        className={className}
+      >
+        {content}
+      </button>
+    );
+  }
+
   return (
     <button
       type="button"
-      role={checked === undefined ? "menuitem" : "menuitemradio"}
+      role="menuitemradio"
       aria-checked={checked}
       tabIndex={-1}
       onClick={onSelect}
-      className={cn(
-        "flex w-full items-center gap-2.5 rounded-md text-left outline-none transition-colors duration-100",
-        sheet ? "h-11 px-2 text-[15px]" : "h-8 px-2.5 text-[13px]",
-        danger
-          ? "text-error hover:bg-error/10 focus-visible:bg-error/10"
-          : "text-text hover:bg-surface-hover focus-visible:bg-surface-hover",
-        checked && "text-accent",
-      )}
+      className={className}
     >
-      <Icon className={cn("shrink-0", sheet ? "size-[18px]" : "size-4", danger ? "text-error" : checked ? "text-accent" : "text-text-muted")} aria-hidden />
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {checked ? <Check className="size-4 shrink-0 text-accent" aria-hidden /> : null}
+      {content}
     </button>
   );
 }

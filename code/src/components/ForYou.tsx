@@ -3,14 +3,20 @@
  * engine) and "Outside your usual" (well-rated shows in genres you rarely
  * watch). Both come from the same scan.
  */
-import type { CSSProperties } from "react";
+
 import { Link } from "@tanstack/react-router";
-import { ArrowRight, Compass, Info, Loader2, Radar, Shuffle } from "lucide-react";
+import {
+  ArrowRight,
+  Compass,
+  Info,
+  Loader2,
+  Radar,
+  Shuffle,
+} from "lucide-react";
+import type { CSSProperties } from "react";
 import { ExploreCard, PickCard } from "@/components/picks";
-import { SynopsisProgress } from "@/components/TasteModel";
 import { SectionHeading, Shelf } from "@/components/Shelf";
-import { formatAllowed, usePrefs } from "@/lib/prefs";
-import { formatTimeAgo } from "@/lib/time";
+import { SynopsisProgress } from "@/components/TasteModel";
 import {
   useBackfillPickTitles,
   useDiscover,
@@ -20,6 +26,8 @@ import {
   useVisiblePicks,
 } from "@/lib/discover/hooks";
 import type { ScanPhase } from "@/lib/discover/scan";
+import { formatAllowed, usePrefs } from "@/lib/prefs";
+import { formatTimeAgo } from "@/lib/time";
 
 const PHASE_TEXT: Record<ScanPhase, string> = {
   taste: "Reading your taste…",
@@ -60,11 +68,23 @@ export function ForYouSection({ i }: { i: number }) {
 
   const actions = (
     <>
-      <span className="mr-1 hidden text-xs text-text-muted @3xl:inline" role="status">
+      <span
+        className="mr-1 hidden text-xs text-text-muted @3xl:inline"
+        role="status"
+      >
         {status}
       </span>
-      <button type="button" onClick={() => void run()} disabled={running} className={linkBtn}>
-        {running ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : <Radar className="size-3.5" aria-hidden />}
+      <button
+        type="button"
+        onClick={() => void run()}
+        disabled={running}
+        className={linkBtn}
+      >
+        {running ? (
+          <Loader2 className="size-3.5 animate-spin" aria-hidden />
+        ) : (
+          <Radar className="size-3.5" aria-hidden />
+        )}
         {running ? "Scanning" : "Scan"}
       </button>
       <Link to="/for-you" className={linkBtn}>
@@ -92,10 +112,7 @@ export function ForYouSection({ i }: { i: number }) {
         <Shelf title={title} subtitle={SUBTITLE} action={actions}>
           {picks.map((p) => (
             <div key={p.media.id} className={CARD}>
-              <PickCard
-                pick={p}
-                isNew={p.foundAt > feed.seenAt}
-              />
+              <PickCard pick={p} isNew={p.foundAt > feed.seenAt} />
             </div>
           ))}
         </Shelf>
@@ -124,19 +141,29 @@ export function ForYouSection({ i }: { i: number }) {
         </section>
       )}
 
-      {running && phase === "learning" && progress?.total ? <SynopsisProgress progress={progress} /> : null}
+      {running && phase === "learning" && progress?.total ? (
+        <SynopsisProgress progress={progress} />
+      ) : null}
 
       {last?.status === "error" && !running ? (
-        <p className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error" role="alert">
+        <p
+          className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error"
+          role="alert"
+        >
           Last scan failed: {last.error}
         </p>
       ) : last?.error && !running ? (
-        <p className="flex items-start gap-2 rounded-md border border-border bg-surface px-3 py-2 text-sm text-text-secondary" role="status">
-          <Info className="mt-0.5 size-4 shrink-0 text-text-muted" aria-hidden />
+        <p
+          className="flex items-start gap-2 rounded-md border border-border bg-surface px-3 py-2 text-sm text-text-secondary"
+          role="status"
+        >
+          <Info
+            className="mt-0.5 size-4 shrink-0 text-text-muted"
+            aria-hidden
+          />
           {last.error}
         </p>
       ) : null}
-
     </div>
   );
 }
@@ -145,7 +172,9 @@ export function OutsideUsualSection({ i }: { i: number }) {
   const { data } = useDiscover();
   const listed = useListedMap();
   const prefs = usePrefs();
-  const picks = (data?.explore ?? []).filter((p) => !listed.has(p.media.id) && formatAllowed(p.media.format, prefs));
+  const picks = (data?.explore ?? []).filter(
+    (p) => !listed.has(p.media.id) && formatAllowed(p.media.format, prefs),
+  );
   if (!picks.length) return null;
 
   return (

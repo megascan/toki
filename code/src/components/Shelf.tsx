@@ -1,5 +1,11 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { cn } from "@/lib/utils";
 
 /**
@@ -29,10 +35,13 @@ export function Shelf({
     if (!el) return;
     const start = el.scrollLeft > 2;
     const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
-    setEdges((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+    setEdges((prev) =>
+      prev.start === start && prev.end === end ? prev : { start, end },
+    );
   }, []);
 
   useEffect(() => {
+    void children;
     const el = ref.current;
     if (!el) return;
     measure();
@@ -67,8 +76,16 @@ export function Shelf({
             {action}
             {edges.start || edges.end ? (
               <div className="ml-1 flex items-center gap-0.5 pointer-coarse:hidden">
-                <ShelfArrow dir={-1} disabled={!edges.start} onClick={() => page(-1)} />
-                <ShelfArrow dir={1} disabled={!edges.end} onClick={() => page(1)} />
+                <ShelfArrow
+                  dir={-1}
+                  disabled={!edges.start}
+                  onClick={() => page(-1)}
+                />
+                <ShelfArrow
+                  dir={1}
+                  disabled={!edges.end}
+                  onClick={() => page(1)}
+                />
               </div>
             ) : null}
           </>
@@ -103,18 +120,39 @@ export function SectionHeading({
   return (
     <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-2">
       <div className="min-w-0 max-w-full">
-        <h2 id={id} className="text-[17px] font-semibold tracking-tight text-text">
+        <h2
+          id={id}
+          className="text-[17px] font-semibold tracking-tight text-text"
+        >
           {title}
-          {count != null ? <span className="ml-2 text-sm font-normal tabular-nums text-text-muted">{count}</span> : null}
+          {count != null ? (
+            <span className="ml-2 text-sm font-normal tabular-nums text-text-muted">
+              {count}
+            </span>
+          ) : null}
         </h2>
-        {subtitle ? <p className="mt-0.5 truncate text-[13px] text-text-muted">{subtitle}</p> : null}
+        {subtitle ? (
+          <p className="mt-0.5 truncate text-[13px] text-text-muted">
+            {subtitle}
+          </p>
+        ) : null}
       </div>
-      {action ? <div className="flex shrink-0 items-center gap-1">{action}</div> : null}
+      {action ? (
+        <div className="flex shrink-0 items-center gap-1">{action}</div>
+      ) : null}
     </div>
   );
 }
 
-function ShelfArrow({ dir, disabled, onClick }: { dir: 1 | -1; disabled: boolean; onClick: () => void }) {
+function ShelfArrow({
+  dir,
+  disabled,
+  onClick,
+}: {
+  dir: 1 | -1;
+  disabled: boolean;
+  onClick: () => void;
+}) {
   const Icon = dir < 0 ? ChevronLeft : ChevronRight;
   return (
     <button

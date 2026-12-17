@@ -36,7 +36,8 @@ export const SETUP_STEPS: SetupStepMeta[] = [
   {
     id: "taste-model",
     title: "Smarter picks",
-    blurb: "An optional on-device model that reads synopses, so For you finds shows like the ones you love.",
+    blurb:
+      "An optional on-device model that reads synopses, so For you finds shows like the ones you love.",
     // Desktop only — the browser preview has no model to download.
     alreadyDone: () => !inTauri(),
   },
@@ -76,7 +77,10 @@ function defaultStorage(): KV {
   return profileStorage();
 }
 
-export function isStepDone(id: SetupStepId, storage: KV = defaultStorage()): boolean {
+export function isStepDone(
+  id: SetupStepId,
+  storage: KV = defaultStorage(),
+): boolean {
   if (load(storage).completed.includes(id)) return true;
   return SETUP_STEPS.find((s) => s.id === id)?.alreadyDone?.(storage) ?? false;
 }
@@ -86,14 +90,26 @@ export function missingSteps(storage: KV = defaultStorage()): SetupStepMeta[] {
   return SETUP_STEPS.filter((s) => !isStepDone(s.id, storage));
 }
 
-export function markStepsDone(ids: SetupStepId[], storage: KV = defaultStorage()) {
+export function markStepsDone(
+  ids: SetupStepId[],
+  storage: KV = defaultStorage(),
+) {
   const state = load(storage);
-  save(storage, { ...state, completed: [...new Set([...state.completed, ...ids])] });
+  save(storage, {
+    ...state,
+    completed: [...new Set([...state.completed, ...ids])],
+  });
 }
 
 export function snoozeSetup(storage: KV = defaultStorage(), now = Date.now()) {
   const state = load(storage);
-  save(storage, { ...state, snoozed: { ids: missingSteps(storage).map((s) => s.id), until: now + SNOOZE_MS } });
+  save(storage, {
+    ...state,
+    snoozed: {
+      ids: missingSteps(storage).map((s) => s.id),
+      until: now + SNOOZE_MS,
+    },
+  });
 }
 
 // ─── Once-per-session launch prompt ─────────────────────────────────────────
@@ -124,7 +140,10 @@ export function setupPromptShown() {
  * either the snooze expired or a step exists that wasn't missing when snoozed
  * (a newer release added it).
  */
-export function shouldPromptSetup(storage: KV = defaultStorage(), now = Date.now()): boolean {
+export function shouldPromptSetup(
+  storage: KV = defaultStorage(),
+  now = Date.now(),
+): boolean {
   const missing = missingSteps(storage);
   if (!missing.length) return false;
   const { snoozed } = load(storage);

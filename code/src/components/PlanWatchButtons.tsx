@@ -25,13 +25,21 @@ export function PlanWatchButtons({
     stretch ? "min-w-0" : "w-[4.75rem]",
   );
   return (
-    <div className={cn(stretch ? "grid grid-cols-2 gap-1.5" : "flex items-center gap-1.5", className)}>
+    <div
+      className={cn(
+        stretch ? "grid grid-cols-2 gap-1.5" : "flex items-center gap-1.5",
+        className,
+      )}
+    >
       <button
         type="button"
         disabled={pending}
         onClick={() => onAdd("PLANNING")}
         aria-label={`Add ${title} to Plan to Watch`}
-        className={cn(base, "border border-border bg-surface text-text-secondary hover:border-text-muted/40 hover:bg-surface-hover hover:text-text")}
+        className={cn(
+          base,
+          "border border-border bg-surface text-text-secondary hover:border-text-muted/40 hover:bg-surface-hover hover:text-text",
+        )}
       >
         <Plus className="size-3.5 shrink-0" aria-hidden />
         Plan
@@ -42,7 +50,10 @@ export function PlanWatchButtons({
         onClick={() => onAdd("CURRENT")}
         aria-label={`Start watching ${title}`}
         // Same box as Plan: the transparent border keeps the heights identical.
-        className={cn(base, "border border-transparent bg-accent text-accent-fg hover:opacity-90")}
+        className={cn(
+          base,
+          "border border-transparent bg-accent text-accent-fg hover:opacity-90",
+        )}
       >
         <Play className="size-3 shrink-0 fill-current" aria-hidden />
         Watch

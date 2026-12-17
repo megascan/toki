@@ -1,6 +1,6 @@
-import { useState } from "react";
 import { Link, useRouterState } from "@tanstack/react-router";
 import { ArrowRight, Wand2, X } from "lucide-react";
+import { useState } from "react";
 import { missingSteps } from "@/lib/setup";
 
 /**
@@ -17,12 +17,17 @@ export function SetupBanner() {
   if (hidden || !missing.length) return null;
 
   return (
-    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-accent/30 bg-accent/5 px-4 py-3" role="status">
+    <div
+      className="flex flex-wrap items-center gap-3 rounded-lg border border-accent/30 bg-accent/5 px-4 py-3"
+      role="status"
+    >
       <Wand2 className="size-4 shrink-0 text-accent" aria-hidden />
       <p className="min-w-0 flex-1 text-sm text-text-secondary">
         <span className="font-semibold text-text">Finish setting up Toki</span>
         {" · "}
-        {missing.length === 1 ? `New: ${missing[0].title}` : `${missing.length} new things to set up`}
+        {missing.length === 1
+          ? `New: ${missing[0].title}`
+          : `${missing.length} new things to set up`}
       </p>
       <Link
         to="/setup"

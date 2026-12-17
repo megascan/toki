@@ -3,11 +3,12 @@
  * you make them (blur / Enter for text), no separate Save buttons. The score
  * control follows the user's AniList scoring system.
  */
-import { useEffect, useState, type ReactNode } from "react";
+
 import {
   Bookmark,
   CheckCircle2,
   Frown,
+  type LucideIcon,
   Meh,
   Minus,
   Pause,
@@ -18,10 +19,14 @@ import {
   Star,
   Trash2,
   XCircle,
-  type LucideIcon,
 } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 import { ProgressBar } from "@/components/anime";
-import type { MediaListEntry, MediaListStatus, ScoreFormat } from "@/lib/anilist/types";
+import type {
+  MediaListEntry,
+  MediaListStatus,
+  ScoreFormat,
+} from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { cn, statusLabel } from "@/lib/utils";
 
@@ -58,7 +63,10 @@ export function ListCard({
   const watched = entry?.progress ?? 0;
   const { isLocal } = useAuth();
   return (
-    <section className="rounded-xl border border-border bg-surface" aria-labelledby="your-list-title">
+    <section
+      className="rounded-xl border border-border bg-surface"
+      aria-labelledby="your-list-title"
+    >
       <div className="flex items-center justify-between gap-2 px-4 pb-2 pt-3.5">
         <h2 id="your-list-title" className="toki-section-title">
           {entry ? "Your list" : "Add to your list"}
@@ -77,10 +85,18 @@ export function ListCard({
               aria-pressed={active}
               className={cn(
                 "flex h-9 items-center gap-2 rounded-md px-2.5 text-[13px] font-medium transition-colors disabled:opacity-60 pointer-coarse:h-11",
-                active ? "bg-accent/12 text-accent ring-1 ring-accent/40" : "text-text-secondary hover:bg-surface-hover hover:text-text",
+                active
+                  ? "bg-accent/12 text-accent ring-1 ring-accent/40"
+                  : "text-text-secondary hover:bg-surface-hover hover:text-text",
               )}
             >
-              <Icon className={cn("size-4 shrink-0", active ? "text-accent" : "text-text-muted")} aria-hidden />
+              <Icon
+                className={cn(
+                  "size-4 shrink-0",
+                  active ? "text-accent" : "text-text-muted",
+                )}
+                aria-hidden
+              />
               <span className="truncate">{statusLabel(status)}</span>
             </button>
           );
@@ -92,12 +108,22 @@ export function ListCard({
           <Field label="Progress">
             <div className="flex items-center gap-3">
               <div className="flex h-9 items-center overflow-hidden rounded-md bg-bg ring-1 ring-border pointer-coarse:h-11">
-                <StepButton label="One episode fewer" disabled={busy || watched <= 0} onClick={() => onProgress(watched - 1)}>
+                <StepButton
+                  label="One episode fewer"
+                  disabled={busy || watched <= 0}
+                  onClick={() => onProgress(watched - 1)}
+                >
                   <Minus className="size-3.5" aria-hidden />
                 </StepButton>
-                <span className="min-w-16 px-1 text-center text-sm font-semibold tabular-nums text-text" aria-live="polite">
+                <span
+                  className="min-w-16 px-1 text-center text-sm font-semibold tabular-nums text-text"
+                  aria-live="polite"
+                >
                   {watched}
-                  <span className="font-normal text-text-muted"> / {totalEps ?? "?"}</span>
+                  <span className="font-normal text-text-muted">
+                    {" "}
+                    / {totalEps ?? "?"}
+                  </span>
                 </span>
                 <StepButton
                   label="One episode more"
@@ -107,16 +133,31 @@ export function ListCard({
                   <Plus className="size-3.5" aria-hidden />
                 </StepButton>
               </div>
-              {totalEps ? <ProgressBar ratio={watched / totalEps} label="Progress" className="flex-1" /> : null}
+              {totalEps ? (
+                <ProgressBar
+                  ratio={watched / totalEps}
+                  label="Progress"
+                  className="flex-1"
+                />
+              ) : null}
             </div>
           </Field>
 
           <Field label="Your score">
-            <ScoreInput value={entry.score} format={scoreFormat} disabled={busy} onChange={onScore} />
+            <ScoreInput
+              value={entry.score}
+              format={scoreFormat}
+              disabled={busy}
+              onChange={onScore}
+            />
           </Field>
 
           <Field label="Notes" hint="private">
-            <NotesInput value={entry.notes ?? ""} disabled={busy} onSave={onNotes} />
+            <NotesInput
+              value={entry.notes ?? ""}
+              disabled={busy}
+              onSave={onNotes}
+            />
           </Field>
 
           <button
@@ -130,25 +171,48 @@ export function ListCard({
           </button>
         </div>
       ) : (
-        <p className="px-4 pb-4 pt-3 text-[13px] text-text-muted">Pick a status to start tracking it — it saves {isLocal ? "on this computer" : "to AniList"}.</p>
+        <p className="px-4 pb-4 pt-3 text-[13px] text-text-muted">
+          Pick a status to start tracking it — it saves{" "}
+          {isLocal ? "on this computer" : "to AniList"}.
+        </p>
       )}
     </section>
   );
 }
 
-function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: ReactNode;
+}) {
   return (
     <div className="space-y-1.5">
       <div className="flex items-baseline justify-between">
         <span className="text-xs font-medium text-text-secondary">{label}</span>
-        {hint ? <span className="text-[11px] text-text-muted">{hint}</span> : null}
+        {hint ? (
+          <span className="text-[11px] text-text-muted">{hint}</span>
+        ) : null}
       </div>
       {children}
     </div>
   );
 }
 
-function StepButton({ label, disabled, onClick, children }: { label: string; disabled: boolean; onClick: () => void; children: ReactNode }) {
+function StepButton({
+  label,
+  disabled,
+  onClick,
+  children,
+}: {
+  label: string;
+  disabled: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
   return (
     <button
       type="button"
@@ -187,26 +251,30 @@ function ScoreInput({
 
   if (format === "POINT_3") {
     return (
-      <div className="flex gap-1.5" role="radiogroup" aria-label="Your score">
+      <fieldset
+        className="m-0 flex gap-1.5 border-0 p-0"
+        aria-label="Your score"
+      >
         {SMILEYS.map(({ value: v, label, icon: Icon }) => (
           <button
             key={v}
             type="button"
-            role="radio"
-            aria-checked={value === v}
+            aria-pressed={value === v}
             disabled={disabled}
             onClick={() => pick(v)}
             title={label}
             className={cn(
               "flex h-9 flex-1 items-center justify-center gap-1.5 rounded-md text-xs font-medium ring-1 transition-colors pointer-coarse:h-11",
-              value === v ? "bg-accent/12 text-accent ring-accent/40" : "text-text-secondary ring-border hover:bg-surface-hover",
+              value === v
+                ? "bg-accent/12 text-accent ring-accent/40"
+                : "text-text-secondary ring-border hover:bg-surface-hover",
             )}
           >
             <Icon className="size-4" aria-hidden />
             {label}
           </button>
         ))}
-      </div>
+      </fieldset>
     );
   }
 
@@ -214,27 +282,39 @@ function ScoreInput({
     const max = format === "POINT_5" ? 5 : 10;
     return (
       <div className="flex items-center gap-3">
-        <div className="flex flex-1 gap-1" role="radiogroup" aria-label={`Your score out of ${max}`}>
+        <fieldset
+          className="m-0 flex flex-1 gap-1 border-0 p-0"
+          aria-label={`Your score out of ${max}`}
+        >
           {Array.from({ length: max }, (_, i) => i + 1).map((n) => (
             <button
               key={n}
               type="button"
-              role="radio"
-              aria-checked={value === n}
+              aria-pressed={value === n}
               aria-label={`${n} out of ${max}`}
               disabled={disabled}
               onClick={() => pick(n)}
               className={cn(
                 "flex h-8 flex-1 items-center justify-center rounded transition-colors pointer-coarse:h-10",
-                format === "POINT_5" ? "" : n <= value ? "bg-accent" : "bg-bg ring-1 ring-border hover:bg-surface-hover",
+                format === "POINT_5"
+                  ? ""
+                  : n <= value
+                    ? "bg-accent"
+                    : "bg-bg ring-1 ring-border hover:bg-surface-hover",
               )}
             >
               {format === "POINT_5" ? (
-                <Star className={cn("size-5", n <= value ? "fill-accent text-accent" : "text-text-muted")} aria-hidden />
+                <Star
+                  className={cn(
+                    "size-5",
+                    n <= value ? "fill-accent text-accent" : "text-text-muted",
+                  )}
+                  aria-hidden
+                />
               ) : null}
             </button>
           ))}
-        </div>
+        </fieldset>
         <span className="w-12 text-right text-sm font-semibold tabular-nums text-text">
           {value > 0 ? value : "—"}
           <span className="font-normal text-text-muted">/{max}</span>
@@ -245,7 +325,15 @@ function ScoreInput({
 
   // POINT_100, POINT_10_DECIMAL (and unknown → the old 0–100 field).
   const max = format === "POINT_10_DECIMAL" ? 10 : 100;
-  return <NumberScore value={value} max={max} step={max === 10 ? 0.1 : 1} disabled={disabled} onChange={onChange} />;
+  return (
+    <NumberScore
+      value={value}
+      max={max}
+      step={max === 10 ? 0.1 : 1}
+      disabled={disabled}
+      onChange={onChange}
+    />
+  );
 }
 
 function NumberScore({
@@ -286,18 +374,33 @@ function NumberScore({
         placeholder="—"
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
-        onKeyDown={(e) => e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()}
+        onKeyDown={(e) =>
+          e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()
+        }
         aria-label={`Your score out of ${max}`}
         aria-invalid={error}
-        className={cn("toki-field-sm h-9 w-20 pointer-coarse:h-11", error && "border-error")}
+        className={cn(
+          "toki-field-sm h-9 w-20 pointer-coarse:h-11",
+          error && "border-error",
+        )}
       />
       <span className="text-sm text-text-muted">/ {max}</span>
-      {error ? <span className="text-xs text-error">0–{max}, or blank to clear</span> : null}
+      {error ? (
+        <span className="text-xs text-error">0–{max}, or blank to clear</span>
+      ) : null}
     </div>
   );
 }
 
-function NotesInput({ value, disabled, onSave }: { value: string; disabled: boolean; onSave: (t: string) => void }) {
+function NotesInput({
+  value,
+  disabled,
+  onSave,
+}: {
+  value: string;
+  disabled: boolean;
+  onSave: (t: string) => void;
+}) {
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
   return (

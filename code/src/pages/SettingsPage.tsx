@@ -1,46 +1,103 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { Compass, Eye, HardDrive, Info, MonitorPlay, Smartphone, UserRound, type LucideIcon } from "lucide-react";
-import { ANILIST_CLIENT_ID, ANILIST_REDIRECT_URI } from "@/lib/anilist/auth";
-import { useAuth } from "@/lib/auth-context";
+import {
+  Compass,
+  Eye,
+  HardDrive,
+  Info,
+  type LucideIcon,
+  MonitorPlay,
+  Smartphone,
+  UserRound,
+} from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
 import { DevicesSettings } from "@/components/DevicesSettings";
 import { DiscoverySettings } from "@/components/DiscoverySettings";
+import { Img } from "@/components/Img";
 import { ListDataSettings } from "@/components/ListTransfer";
-import { WatchPrefsFields } from "@/components/WatchPrefsFields";
-import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
 import { PageHeader } from "@/components/PageHeader";
 import { PinField } from "@/components/PinField";
+import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
+import { WatchPrefsFields } from "@/components/WatchPrefsFields";
+import { ANILIST_CLIENT_ID, ANILIST_REDIRECT_URI } from "@/lib/anilist/auth";
+import { useAuth } from "@/lib/auth-context";
 import { webviewCanPlayStreams } from "@/lib/codecs";
-import { setPrefs, usePrefs } from "@/lib/prefs";
-import { MAX_NAME_LENGTH, PIN_LENGTH, renameProfile, setProfilePin, verifyProfilePin } from "@/lib/profiles";
 import {
+  clearImageCache,
+  type ImageCacheStats,
+  imageCacheStats,
+} from "@/lib/images";
+import {
+  type BinStatus,
   getPlayerSettings,
+  type PlayerProbeResult,
   playerProbe,
   setPlayerSettings,
-  type BinStatus,
-  type PlayerProbeResult,
 } from "@/lib/player/api";
+import { setPrefs, usePrefs } from "@/lib/prefs";
+import {
+  MAX_NAME_LENGTH,
+  PIN_LENGTH,
+  renameProfile,
+  setProfilePin,
+  verifyProfilePin,
+} from "@/lib/profiles";
+import { clearQueryCache, queryCacheBytes } from "@/lib/query-cache";
 import { inRemote, unpairThisDevice } from "@/lib/remote";
 import { inTauri } from "@/lib/secrets";
 import { cn } from "@/lib/utils";
-import { clearImageCache, imageCacheStats, type ImageCacheStats } from "@/lib/images";
-import { clearQueryCache, queryCacheBytes } from "@/lib/query-cache";
-import { Img } from "@/components/Img";
 
 const TABS = [
-  { id: "account", label: "Account", icon: UserRound, blurb: "Your profile, your list's data, profile lock, and who else uses this Toki." },
-  { id: "watching", label: "Watching", icon: Eye, blurb: "What you watch, how it sounds, and how titles read." },
-  { id: "player", label: "Player", icon: MonitorPlay, blurb: "The ani-cli stack Toki finds streams with, and in-app playback." },
-  { id: "discovery", label: "Discovery", icon: Compass, blurb: "How For you builds your taste profile and picks new shows." },
-  { id: "devices", label: "Devices", icon: Smartphone, blurb: "Open Toki from your phone or tablet, over your home network." },
-  { id: "about", label: "About", icon: Info, blurb: "Version, setup, and what's coming." },
-] as const satisfies readonly { id: string; label: string; icon: LucideIcon; blurb: string }[];
+  {
+    id: "account",
+    label: "Account",
+    icon: UserRound,
+    blurb:
+      "Your profile, your list's data, profile lock, and who else uses this Toki.",
+  },
+  {
+    id: "watching",
+    label: "Watching",
+    icon: Eye,
+    blurb: "What you watch, how it sounds, and how titles read.",
+  },
+  {
+    id: "player",
+    label: "Player",
+    icon: MonitorPlay,
+    blurb: "The ani-cli stack Toki finds streams with, and in-app playback.",
+  },
+  {
+    id: "discovery",
+    label: "Discovery",
+    icon: Compass,
+    blurb: "How For you builds your taste profile and picks new shows.",
+  },
+  {
+    id: "devices",
+    label: "Devices",
+    icon: Smartphone,
+    blurb: "Open Toki from your phone or tablet, over your home network.",
+  },
+  {
+    id: "about",
+    label: "About",
+    icon: Info,
+    blurb: "Version, setup, and what's coming.",
+  },
+] as const satisfies readonly {
+  id: string;
+  label: string;
+  icon: LucideIcon;
+  blurb: string;
+}[];
 
 export type SettingsTab = (typeof TABS)[number]["id"];
 export type SettingsSearch = { tab?: SettingsTab };
 
-export function parseSettingsSearch(search: Record<string, unknown>): SettingsSearch {
+export function parseSettingsSearch(
+  search: Record<string, unknown>,
+): SettingsSearch {
   const tab = TABS.find((t) => t.id === search.tab);
   return { tab: tab?.id };
 }
@@ -51,7 +108,9 @@ const DESKTOP_TABS: readonly SettingsTab[] = ["player", "devices"];
 export function SettingsPage() {
   const { tab = "account" } = useSearch({ from: "/authed/settings" });
   const navigate = useNavigate({ from: "/settings" });
-  const [tabs] = useState(() => (inRemote() ? TABS.filter((t) => !DESKTOP_TABS.includes(t.id)) : TABS));
+  const [tabs] = useState(() =>
+    inRemote() ? TABS.filter((t) => !DESKTOP_TABS.includes(t.id)) : TABS,
+  );
   const active = tabs.find((t) => t.id === tab) ?? tabs[0];
 
   return (
@@ -60,7 +119,7 @@ export function SettingsPage() {
         <PageHeader title="Settings" />
 
         <div className="flex flex-col gap-6 @3xl:flex-row @3xl:items-start @3xl:gap-10">
-          <nav
+          <div
             aria-label="Settings sections"
             role="tablist"
             className="toki-shelf -mx-1 flex gap-1 overflow-x-auto px-1 @3xl:sticky @3xl:top-0 @3xl:mx-0 @3xl:w-48 @3xl:shrink-0 @3xl:flex-col @3xl:overflow-visible @3xl:px-0"
@@ -75,7 +134,9 @@ export function SettingsPage() {
                   id={`settings-tab-${id}`}
                   aria-selected={selected}
                   aria-controls="settings-panel"
-                  onClick={() => void navigate({ search: { tab: id }, replace: true })}
+                  onClick={() =>
+                    void navigate({ search: { tab: id }, replace: true })
+                  }
                   className={cn(
                     "flex h-9 shrink-0 items-center gap-3 rounded-md px-3 text-sm font-medium transition-colors duration-150",
                     selected
@@ -83,12 +144,18 @@ export function SettingsPage() {
                       : "text-text-secondary hover:bg-surface-hover hover:text-text",
                   )}
                 >
-                  <Icon className={cn("size-4 shrink-0", selected ? "text-accent" : "text-text-muted")} aria-hidden />
+                  <Icon
+                    className={cn(
+                      "size-4 shrink-0",
+                      selected ? "text-accent" : "text-text-muted",
+                    )}
+                    aria-hidden
+                  />
                   {label}
                 </button>
               );
             })}
-          </nav>
+          </div>
 
           <div
             key={active.id}
@@ -98,8 +165,12 @@ export function SettingsPage() {
             className="toki-step-in min-w-0 max-w-2xl flex-1 space-y-8"
           >
             <header>
-              <h2 className="text-lg font-semibold text-text">{active.label}</h2>
-              <p className="mt-0.5 text-sm text-text-secondary">{active.blurb}</p>
+              <h2 className="text-lg font-semibold text-text">
+                {active.label}
+              </h2>
+              <p className="mt-0.5 text-sm text-text-secondary">
+                {active.blurb}
+              </p>
             </header>
             {active.id === "account" ? <AccountTab /> : null}
             {active.id === "watching" ? <WatchingTab /> : null}
@@ -118,7 +189,8 @@ export function SettingsPage() {
 
 function formatBytes(n: number): string {
   if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+  if (n < 1024 * 1024 * 1024)
+    return `${(n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
@@ -130,8 +202,13 @@ function StorageGroup() {
   const [busy, setBusy] = useState<"images" | "data" | null>(null);
 
   const refresh = useCallback(() => {
-    if (desktop) void imageCacheStats().then(setImages).catch(() => setImages(null));
-    void queryCacheBytes().then(setData).catch(() => setData(null));
+    if (desktop)
+      void imageCacheStats()
+        .then(setImages)
+        .catch(() => setImages(null));
+    void queryCacheBytes()
+      .then(setData)
+      .catch(() => setData(null));
   }, [desktop]);
   useEffect(refresh, [refresh]);
 
@@ -175,7 +252,11 @@ function StorageGroup() {
       ) : null}
       <SettingsRow
         label="Show & search data"
-        hint={data != null ? `${formatBytes(data)} · kept up to 7 days, refreshed when you open it` : "Show pages, search results and categories."}
+        hint={
+          data != null
+            ? `${formatBytes(data)} · kept up to 7 days, refreshed when you open it`
+            : "Show pages, search results and categories."
+        }
       >
         {clearButton("data", !data)}
       </SettingsRow>
@@ -215,19 +296,29 @@ function AccountTab() {
       ) : activeProfile ? (
         <SettingsGroup title="Profiles">
           <SettingsRow
-            label={profiles.length > 1 ? `${profiles.length} profiles on this Toki` : "Share this Toki"}
+            label={
+              profiles.length > 1
+                ? `${profiles.length} profiles on this Toki`
+                : "Share this Toki"
+            }
             hint={
               profiles.length > 1
                 ? "Each has its own list, picks and preferences."
                 : "Add a profile for someone else — with their own AniList, or kept on this computer."
             }
           >
-            <Link to="/profiles" className="toki-btn inline-flex h-8 items-center text-xs">
+            <Link
+              to="/profiles"
+              className="toki-btn inline-flex h-8 items-center text-xs"
+            >
               {profiles.length > 1 ? "Switch profile" : "Add a profile"}
             </Link>
           </SettingsRow>
           {isLocal ? (
-            <DeleteLocalRow name={activeProfile.name} onDelete={() => removeProfile(activeProfile.id)} />
+            <DeleteLocalRow
+              name={activeProfile.name}
+              onDelete={() => removeProfile(activeProfile.id)}
+            />
           ) : (
             <SettingsRow
               label="Sign out"
@@ -257,7 +348,11 @@ function AniListAccountGroup() {
     <SettingsGroup title="AniList">
       <div className="flex items-center gap-4 px-4 py-4">
         {avatar ? (
-          <Img src={avatar} fade={false} className="size-14 shrink-0 rounded-lg object-cover" />
+          <Img
+            src={avatar}
+            fade={false}
+            className="size-14 shrink-0 rounded-lg object-cover"
+          />
         ) : (
           <div className="flex size-14 shrink-0 items-center justify-center rounded-lg bg-surface-active text-lg font-semibold text-text-secondary">
             {viewer?.name.slice(0, 1) ?? "?"}
@@ -266,8 +361,12 @@ function AniListAccountGroup() {
         <div className="min-w-0 flex-1">
           {viewer ? (
             <>
-              <div className="truncate text-base font-semibold text-text">{viewer.name}</div>
-              <div className="text-xs text-text-muted">Signed in with AniList · user {viewer.id}</div>
+              <div className="truncate text-base font-semibold text-text">
+                {viewer.name}
+              </div>
+              <div className="text-xs text-text-muted">
+                Signed in with AniList · user {viewer.id}
+              </div>
             </>
           ) : (
             <div className="text-sm text-text-muted">Not signed in.</div>
@@ -314,21 +413,30 @@ function LocalProfileGroup() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               maxLength={MAX_NAME_LENGTH}
-              autoFocus
               aria-label="Profile name"
               className="toki-field h-9 min-w-0 flex-1"
             />
-            <button type="submit" disabled={!draft.trim()} className="toki-btn-primary h-9 text-xs">
+            <button
+              type="submit"
+              disabled={!draft.trim()}
+              className="toki-btn-primary h-9 text-xs"
+            >
               Save
             </button>
-            <button type="button" onClick={() => setEditing(false)} className="toki-btn h-9 text-xs">
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              className="toki-btn h-9 text-xs"
+            >
               Cancel
             </button>
           </form>
         ) : (
           <>
             <div className="min-w-0 flex-1">
-              <div className="truncate text-base font-semibold text-text">{activeProfile.name}</div>
+              <div className="truncate text-base font-semibold text-text">
+                {activeProfile.name}
+              </div>
               <div className="flex items-center gap-1.5 text-xs text-text-muted">
                 <HardDrive className="size-3" aria-hidden />
                 Saved on this computer only · no account, no sync
@@ -348,8 +456,9 @@ function LocalProfileGroup() {
         )}
       </div>
       <p className="px-4 py-3 text-xs text-text-muted">
-        Your list, scores, notes and progress never leave this computer, and nothing identifies you to anyone. Show
-        details and artwork are looked up in AniList's public catalogue without signing in — the same as browsing
+        Your list, scores, notes and progress never leave this computer, and
+        nothing identifies you to anyone. Show details and artwork are looked up
+        in AniList's public catalogue without signing in — the same as browsing
         anilist.co logged out. Playback still finds streams through ani-cli.
       </p>
     </SettingsGroup>
@@ -357,7 +466,13 @@ function LocalProfileGroup() {
 }
 
 /** Deleting a local profile deletes the only copy of its list: confirm first. */
-function DeleteLocalRow({ name, onDelete }: { name: string; onDelete: () => Promise<void> }) {
+function DeleteLocalRow({
+  name,
+  onDelete,
+}: {
+  name: string;
+  onDelete: () => Promise<void>;
+}) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   return (
@@ -382,7 +497,12 @@ function DeleteLocalRow({ name, onDelete }: { name: string; onDelete: () => Prom
           >
             Delete for good
           </button>
-          <button type="button" onClick={() => setConfirming(false)} disabled={busy} className="toki-btn h-8 text-xs">
+          <button
+            type="button"
+            onClick={() => setConfirming(false)}
+            disabled={busy}
+            className="toki-btn h-8 text-xs"
+          >
             Cancel
           </button>
         </div>
@@ -402,7 +522,7 @@ function DeleteLocalRow({ name, onDelete }: { name: string; onDelete: () => Prom
 type LockStep =
   | { kind: "idle" }
   /** Changing or removing an existing PIN starts by proving you know it. */
-  | { kind: "current"; then: "change" | "remove" }
+  | { kind: "current"; action: "change" | "remove" }
   | { kind: "new" }
   | { kind: "confirm"; first: string };
 
@@ -429,10 +549,14 @@ function ProfileLockGroup() {
       const res = await verifyProfilePin(id, value);
       if (!res.ok) {
         setPin("");
-        setError(res.retryInMs > 0 ? `Too many tries. Wait ${Math.ceil(res.retryInMs / 1000)} seconds.` : "That's not your current PIN.");
+        setError(
+          res.retryInMs > 0
+            ? `Too many tries. Wait ${Math.ceil(res.retryInMs / 1000)} seconds.`
+            : "That's not your current PIN.",
+        );
         return;
       }
-      if (step.then === "remove") {
+      if (step.action === "remove") {
         await setProfilePin(id, null);
         go({ kind: "idle" });
         setNotice("PIN removed. Anyone can open your profile now.");
@@ -479,15 +603,27 @@ function ProfileLockGroup() {
       >
         {prompt ? null : locked ? (
           <div className="flex gap-2">
-            <button type="button" onClick={() => go({ kind: "current", then: "change" })} className="toki-btn h-8 text-xs">
+            <button
+              type="button"
+              onClick={() => go({ kind: "current", action: "change" })}
+              className="toki-btn h-8 text-xs"
+            >
               Change PIN
             </button>
-            <button type="button" onClick={() => go({ kind: "current", then: "remove" })} className="toki-btn h-8 text-xs">
+            <button
+              type="button"
+              onClick={() => go({ kind: "current", action: "remove" })}
+              className="toki-btn h-8 text-xs"
+            >
               Remove PIN
             </button>
           </div>
         ) : (
-          <button type="button" onClick={() => go({ kind: "new" })} className="toki-btn h-8 text-xs">
+          <button
+            type="button"
+            onClick={() => go({ kind: "new" })}
+            className="toki-btn h-8 text-xs"
+          >
             Set a PIN
           </button>
         )}
@@ -507,13 +643,23 @@ function ProfileLockGroup() {
             invalid={Boolean(error)}
             autoFocus
           />
-          {error ? <p className="text-sm text-error" role="alert">{error}</p> : null}
-          <button type="button" onClick={() => go({ kind: "idle" })} className="toki-btn h-8 text-xs">
+          {error ? (
+            <p className="text-sm text-error" role="alert">
+              {error}
+            </p>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => go({ kind: "idle" })}
+            className="toki-btn h-8 text-xs"
+          >
             Cancel
           </button>
         </div>
       ) : notice ? (
-        <p className="px-4 py-3 text-sm text-success" role="status">{notice}</p>
+        <p className="px-4 py-3 text-sm text-success" role="status">
+          {notice}
+        </p>
       ) : null}
     </SettingsGroup>
   );
@@ -535,11 +681,33 @@ function WatchingTab() {
 
 // ─── Player ─────────────────────────────────────────────────────────────────
 
-const TOOLS: { key: "aniCli" | "mpv" | "fzf" | "aniSkip"; label: string; hint: string; optional?: boolean }[] = [
-  { key: "aniCli", label: "ani-cli", hint: "Finds the stream for each episode." },
-  { key: "mpv", label: "mpv", hint: "External player, when you choose Play in mpv." },
-  { key: "fzf", label: "fzf", hint: "Required by ani-cli, even when Toki drives it." },
-  { key: "aniSkip", label: "ani-skip", hint: "OP/ED skipping in mpv.", optional: true },
+const TOOLS: {
+  key: "aniCli" | "mpv" | "fzf" | "aniSkip";
+  label: string;
+  hint: string;
+  optional?: boolean;
+}[] = [
+  {
+    key: "aniCli",
+    label: "ani-cli",
+    hint: "Finds the stream for each episode.",
+  },
+  {
+    key: "mpv",
+    label: "mpv",
+    hint: "External player, when you choose Play in mpv.",
+  },
+  {
+    key: "fzf",
+    label: "fzf",
+    hint: "Required by ani-cli, even when Toki drives it.",
+  },
+  {
+    key: "aniSkip",
+    label: "ani-skip",
+    hint: "OP/ED skipping in mpv.",
+    optional: true,
+  },
 ];
 
 function PlayerTab() {
@@ -589,18 +757,37 @@ function PlayerTab() {
         title="Tools"
         description="Toki uses your system's ani-cli, mpv and fzf — nothing is vendored. Install them with your package manager."
         actions={
-          <button type="button" onClick={() => void onProbe(savedPath)} disabled={busy} className="toki-btn h-7 px-2.5 text-xs">
+          <button
+            type="button"
+            onClick={() => void onProbe(savedPath)}
+            disabled={busy}
+            className="toki-btn h-7 px-2.5 text-xs"
+          >
             {busy ? "Checking…" : "Check again"}
           </button>
         }
       >
         {TOOLS.map(({ key, label, hint, optional }) => (
-          <SettingsRow key={key} label={<code className="font-mono text-[13px]">{label}</code>} hint={hint}>
-            <ToolStatus status={result?.[key] ?? null} optional={optional} busy={busy} />
+          <SettingsRow
+            key={key}
+            label={<code className="font-mono text-[13px]">{label}</code>}
+            hint={hint}
+          >
+            <ToolStatus
+              status={result?.[key] ?? null}
+              optional={optional}
+              busy={busy}
+            />
           </SettingsRow>
         ))}
         {result ? (
-          <p className={cn("px-4 py-3 text-xs", result.ready ? "text-success" : "text-warning")} role="status">
+          <p
+            className={cn(
+              "px-4 py-3 text-xs",
+              result.ready ? "text-success" : "text-warning",
+            )}
+            role="status"
+          >
             {result.ready
               ? "Ready — ani-cli, mpv and fzf found."
               : inTauri()
@@ -618,8 +805,12 @@ function PlayerTab() {
           hint={
             result?.aniCli.path ? (
               <>
-                Using <code className="break-all text-text-secondary">{result.aniCli.path}</code>
-                {savedPath ? " (custom path)" : " (from PATH)"}. Leave blank to find it on PATH.
+                Using{" "}
+                <code className="break-all text-text-secondary">
+                  {result.aniCli.path}
+                </code>
+                {savedPath ? " (custom path)" : " (from PATH)"}. Leave blank to
+                find it on PATH.
               </>
             ) : (
               "Leave blank to find it on PATH."
@@ -641,7 +832,11 @@ function PlayerTab() {
               spellCheck={false}
               className="toki-field h-9 min-w-0 flex-1 font-mono text-xs"
             />
-            <button type="submit" disabled={busy || aniCliPath.trim() === savedPath} className="toki-btn h-9">
+            <button
+              type="submit"
+              disabled={busy || aniCliPath.trim() === savedPath}
+              className="toki-btn h-9"
+            >
               Save
             </button>
           </form>
@@ -658,19 +853,47 @@ function PlayerTab() {
   );
 }
 
-function ToolStatus({ status, optional, busy }: { status: BinStatus | null; optional?: boolean; busy: boolean }) {
-  if (!status) return <StatusPill tone="idle">{busy ? "Checking…" : "Unknown"}</StatusPill>;
+function ToolStatus({
+  status,
+  optional,
+  busy,
+}: {
+  status: BinStatus | null;
+  optional?: boolean;
+  busy: boolean;
+}) {
+  if (!status)
+    return (
+      <StatusPill tone="idle">{busy ? "Checking…" : "Unknown"}</StatusPill>
+    );
   if (status.found) {
     return (
-      <StatusPill tone="ok" title={[status.path, status.version].filter(Boolean).join(" · ") || undefined}>
+      <StatusPill
+        tone="ok"
+        title={
+          [status.path, status.version].filter(Boolean).join(" · ") || undefined
+        }
+      >
         {status.version ? `Found · ${status.version}` : "Found"}
       </StatusPill>
     );
   }
-  return <StatusPill tone={optional ? "idle" : "error"}>{optional ? "Not installed (optional)" : "Missing"}</StatusPill>;
+  return (
+    <StatusPill tone={optional ? "idle" : "error"}>
+      {optional ? "Not installed (optional)" : "Missing"}
+    </StatusPill>
+  );
 }
 
-function StatusPill({ tone, title, children }: { tone: "ok" | "error" | "idle"; title?: string; children: ReactNode }) {
+function StatusPill({
+  tone,
+  title,
+  children,
+}: {
+  tone: "ok" | "error" | "idle";
+  title?: string;
+  children: ReactNode;
+}) {
   return (
     <span
       title={title}
@@ -684,7 +907,11 @@ function StatusPill({ tone, title, children }: { tone: "ok" | "error" | "idle"; 
       <span
         className={cn(
           "size-1.5 shrink-0 rounded-full",
-          tone === "ok" ? "bg-success" : tone === "error" ? "bg-error" : "bg-text-muted/50",
+          tone === "ok"
+            ? "bg-success"
+            : tone === "error"
+              ? "bg-error"
+              : "bg-text-muted/50",
         )}
         aria-hidden
       />
@@ -752,11 +979,23 @@ function AboutTab() {
   return (
     <>
       <SettingsGroup title="Toki">
-        <SettingsRow label="Version" hint="A personal anime tracker on top of AniList, with a built-in player.">
-          <span className="font-mono text-xs text-text-secondary">{version ? `v${version}` : "dev"}</span>
+        <SettingsRow
+          label="Version"
+          hint="A personal anime tracker on top of AniList, with a built-in player."
+        >
+          <span className="font-mono text-xs text-text-secondary">
+            {version ? `v${version}` : "dev"}
+          </span>
         </SettingsRow>
-        <SettingsRow label="Setup" hint="Walk through all of Toki's setup steps again.">
-          <Link to="/setup" search={{ all: true, from: "/settings" }} className="toki-btn inline-flex h-8 items-center text-xs">
+        <SettingsRow
+          label="Setup"
+          hint="Walk through all of Toki's setup steps again."
+        >
+          <Link
+            to="/setup"
+            search={{ all: true, from: "/settings" }}
+            className="toki-btn inline-flex h-8 items-center text-xs"
+          >
             Run setup again
           </Link>
         </SettingsRow>
@@ -766,10 +1005,14 @@ function AboutTab() {
 
       <SettingsGroup title="AniList connection">
         <SettingsRow label="Client ID">
-          <code className="font-mono text-xs text-text-secondary">{ANILIST_CLIENT_ID}</code>
+          <code className="font-mono text-xs text-text-secondary">
+            {ANILIST_CLIENT_ID}
+          </code>
         </SettingsRow>
         <SettingsRow label="Redirect URI">
-          <code className="break-all font-mono text-xs text-text-secondary">{ANILIST_REDIRECT_URI}</code>
+          <code className="break-all font-mono text-xs text-text-secondary">
+            {ANILIST_REDIRECT_URI}
+          </code>
         </SettingsRow>
       </SettingsGroup>
 

@@ -47,12 +47,19 @@ export function PinField({
         className="peer absolute inset-0 opacity-0"
       />
       <span className="flex gap-2.5" aria-hidden>
-        {Array.from({ length: PIN_LENGTH }, (_, i) => (
+        {Array.from(
+          { length: PIN_LENGTH },
+          (_, slot) => `pin-slot-${slot}`,
+        ).map((slotKey, i) => (
           <span
-            key={i}
+            key={slotKey}
             className={cn(
               "flex size-12 items-center justify-center rounded-md border bg-surface text-xl transition-colors",
-              invalid ? "border-error" : i === value.length ? "border-accent peer-focus:border-accent" : "border-border",
+              invalid
+                ? "border-error"
+                : i === value.length
+                  ? "border-accent peer-focus:border-accent"
+                  : "border-border",
               disabled && "opacity-50",
             )}
           >

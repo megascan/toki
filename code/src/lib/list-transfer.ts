@@ -20,7 +20,13 @@ import {
   mediaSummary,
 } from "@/lib/anilist/api";
 import { AniListError } from "@/lib/anilist/client";
-import type { FuzzyDate, Media, MediaListEntry, MediaListStatus, ScoreFormat } from "@/lib/anilist/types";
+import type {
+  FuzzyDate,
+  Media,
+  MediaListEntry,
+  MediaListStatus,
+  ScoreFormat,
+} from "@/lib/anilist/types";
 import type { WatchPrefs } from "@/lib/prefs";
 import { inTauri } from "@/lib/secrets";
 
@@ -30,7 +36,10 @@ import { inTauri } from "@/lib/secrets";
 
 const POINT_3_AS_10: Record<number, number> = { 1: 3.5, 2: 6, 3: 8.5 };
 
-export function toPoint10(score: number, format: ScoreFormat | null | undefined): number {
+export function toPoint10(
+  score: number,
+  format: ScoreFormat | null | undefined,
+): number {
   if (!score) return 0;
   switch (format) {
     case "POINT_100":
@@ -50,7 +59,15 @@ export const BACKUP_FORMAT = "toki-list";
 
 type BackupEntry = Pick<
   MediaListEntry,
-  "mediaId" | "status" | "score" | "progress" | "repeat" | "notes" | "startedAt" | "completedAt" | "updatedAt"
+  | "mediaId"
+  | "status"
+  | "score"
+  | "progress"
+  | "repeat"
+  | "notes"
+  | "startedAt"
+  | "completedAt"
+  | "updatedAt"
 > & { media: Media };
 
 export type TokiBackup = {
@@ -113,10 +130,14 @@ const MAL_TYPE: Record<string, string> = {
   MUSIC: "Music",
 };
 
-const cdata = (s: string) => `<![CDATA[${s.replace(/]]>/g, "]]]]><![CDATA[>")}]]>`;
-const pad = (n: number | null | undefined, len: number) => String(n ?? 0).padStart(len, "0");
+const cdata = (s: string) =>
+  `<![CDATA[${s.replace(/]]>/g, "]]]]><![CDATA[>")}]]>`;
+const pad = (n: number | null | undefined, len: number) =>
+  String(n ?? 0).padStart(len, "0");
 const malDate = (d: FuzzyDate | null | undefined) =>
-  d?.year ? `${pad(d.year, 4)}-${pad(d.month, 2)}-${pad(d.day, 2)}` : "0000-00-00";
+  d?.year
+    ? `${pad(d.year, 4)}-${pad(d.month, 2)}-${pad(d.day, 2)}`
+    : "0000-00-00";
 
 /** MAL export XML. Shows with no MyAnimeList id are left out and counted. */
 export function buildMalXml(
@@ -124,7 +145,8 @@ export function buildMalXml(
   scoreFormat: ScoreFormat | null | undefined,
 ): { xml: string; included: number; skipped: number } {
   const rows = entries.filter((e) => e.media.idMal);
-  const count = (s: string) => rows.filter((e) => MAL_STATUS[e.status] === s).length;
+  const count = (s: string) =>
+    rows.filter((e) => MAL_STATUS[e.status] === s).length;
   const anime = rows.map((e) => {
     const rewatching = e.status === "REPEATING";
     const episodes = e.media.episodes ?? 0;
@@ -170,7 +192,11 @@ ${anime.join("\n")}
  * Desktop: writes to Downloads (src-tauri/src/export.rs) and returns the path.
  * Browser / paired phone: a normal download (returns null).
  */
-export async function saveExportFile(fileName: string, contents: string, mime: string): Promise<string | null> {
+export async function saveExportFile(
+  fileName: string,
+  contents: string,
+  mime: string,
+): Promise<string | null> {
   if (inTauri()) {
     const { invoke } = await import("@tauri-apps/api/core");
     return invoke<string>("export_save", { fileName, contents });
@@ -191,10 +217,19 @@ export async function revealFile(path: string): Promise<void> {
   await revealItemInDir(path);
 }
 
-export function exportFileName(profileName: string, ext: "json" | "xml"): string {
-  const slug = profileName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "list";
+export function exportFileName(
+  profileName: string,
+  ext: "json" | "xml",
+): string {
+  const slug =
+    profileName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "list";
   const day = new Date().toISOString().slice(0, 10);
-  return ext === "xml" ? `toki-${slug}-myanimelist-${day}.xml` : `toki-${slug}-backup-${day}.json`;
+  return ext === "xml"
+    ? `toki-${slug}-myanimelist-${day}.xml`
+    : `toki-${slug}-backup-${day}.json`;
 }
 
 // ─── Reading imports ────────────────────────────────────────────────────────
@@ -208,15 +243,24 @@ export type ParsedImport = {
   profileName?: string;
 };
 
-const STATUSES: MediaListStatus[] = ["CURRENT", "PLANNING", "COMPLETED", "DROPPED", "PAUSED", "REPEATING"];
+const STATUSES: MediaListStatus[] = [
+  "CURRENT",
+  "PLANNING",
+  "COMPLETED",
+  "DROPPED",
+  "PAUSED",
+  "REPEATING",
+];
 const MAX_IMPORT_BYTES = 32 * 1024 * 1024;
 
 async function readText(file: File): Promise<string> {
-  if (file.size > MAX_IMPORT_BYTES) throw new Error("That file is too big to be a list export.");
+  if (file.size > MAX_IMPORT_BYTES)
+    throw new Error("That file is too big to be a list export.");
   const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
   // MAL hands out its export gzipped (.xml.gz).
   if (head[0] === 0x1f && head[1] === 0x8b) {
-    if (typeof DecompressionStream === "undefined") throw new Error("Unzip the .gz file first, then import the .xml inside.");
+    if (typeof DecompressionStream === "undefined")
+      throw new Error("Unzip the .gz file first, then import the .xml inside.");
     const stream = file.stream().pipeThrough(new DecompressionStream("gzip"));
     return new Response(stream).text();
   }
@@ -227,16 +271,23 @@ export async function parseImportFile(file: File): Promise<ParsedImport> {
   const text = (await readText(file)).replace(/^﻿/, "").trim();
   if (text.startsWith("{")) return parseBackup(text);
   if (/<myanimelist[\s>]/.test(text)) return parseMalXml(text);
-  throw new Error("Toki can read its own backups (.json) and MyAnimeList exports (.xml). This file is neither.");
+  throw new Error(
+    "Toki can read its own backups (.json) and MyAnimeList exports (.xml). This file is neither.",
+  );
 }
 
-const num = (v: unknown, fallback = 0) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
+const num = (v: unknown, fallback = 0) =>
+  typeof v === "number" && Number.isFinite(v) ? v : fallback;
 
 function fuzzy(v: unknown): FuzzyDate | null {
   if (!v || typeof v !== "object") return null;
   const d = v as Partial<FuzzyDate>;
   if (!d.year) return null;
-  return { year: num(d.year) || null, month: num(d.month) || null, day: num(d.day) || null };
+  return {
+    year: num(d.year) || null,
+    month: num(d.month) || null,
+    day: num(d.day) || null,
+  };
 }
 
 async function parseBackup(text: string): Promise<ParsedImport> {
@@ -249,17 +300,31 @@ async function parseBackup(text: string): Promise<ParsedImport> {
   if (raw.format !== BACKUP_FORMAT || !Array.isArray(raw.entries)) {
     throw new Error("That JSON file isn't a Toki backup.");
   }
-  if ((raw.version ?? 1) > 1) throw new Error("That backup is from a newer Toki. Update Toki, then import it.");
+  if ((raw.version ?? 1) > 1)
+    throw new Error(
+      "That backup is from a newer Toki. Update Toki, then import it.",
+    );
   const rows = raw.entries.filter(
-    (e): e is BackupEntry => Boolean(e) && Number.isInteger(e.mediaId) && e.mediaId > 0 && STATUSES.includes(e.status),
+    (e): e is BackupEntry =>
+      Boolean(e) &&
+      Number.isInteger(e.mediaId) &&
+      e.mediaId > 0 &&
+      STATUSES.includes(e.status),
   );
   // Snapshots make a backup self-contained; look up any that are missing.
   const missing = rows.filter((e) => !e.media?.title).map((e) => e.mediaId);
-  const looked = new Map((missing.length ? await fetchMediaSummaries(missing) : []).map((m) => [m.id, m]));
+  const looked = new Map(
+    (missing.length ? await fetchMediaSummaries(missing) : []).map((m) => [
+      m.id,
+      m,
+    ]),
+  );
   const entries: MediaListEntry[] = [];
   let unmatched = raw.entries.length - rows.length;
   for (const e of rows) {
-    const media = e.media?.title ? { ...e.media, id: e.mediaId } : looked.get(e.mediaId);
+    const media = e.media?.title
+      ? { ...e.media, id: e.mediaId }
+      : looked.get(e.mediaId);
     if (!media) {
       unmatched++;
       continue;
@@ -285,7 +350,8 @@ async function parseBackup(text: string): Promise<ParsedImport> {
     entries,
     unmatched,
     prefs: raw.prefs && typeof raw.prefs === "object" ? raw.prefs : undefined,
-    profileName: typeof raw.profile?.name === "string" ? raw.profile.name : undefined,
+    profileName:
+      typeof raw.profile?.name === "string" ? raw.profile.name : undefined,
   };
 }
 
@@ -293,7 +359,8 @@ async function parseBackup(text: string): Promise<ParsedImport> {
 function malStatus(raw: string, rewatching: boolean): MediaListStatus | null {
   const s = raw.trim().toLowerCase();
   if (s === "watching" || s === "1") return "CURRENT";
-  if (s === "completed" || s === "2") return rewatching ? "REPEATING" : "COMPLETED";
+  if (s === "completed" || s === "2")
+    return rewatching ? "REPEATING" : "COMPLETED";
   if (s === "on-hold" || s === "on hold" || s === "3") return "PAUSED";
   if (s === "dropped" || s === "4") return "DROPPED";
   if (s === "plan to watch" || s === "6") return "PLANNING";
@@ -303,13 +370,19 @@ function malStatus(raw: string, rewatching: boolean): MediaListStatus | null {
 function parseMalDate(s: string): FuzzyDate | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s.trim());
   if (!m || m[1] === "0000") return null;
-  return { year: Number(m[1]), month: Number(m[2]) || null, day: Number(m[3]) || null };
+  return {
+    year: Number(m[1]),
+    month: Number(m[2]) || null,
+    day: Number(m[3]) || null,
+  };
 }
 
 async function parseMalXml(text: string): Promise<ParsedImport> {
   const doc = new DOMParser().parseFromString(text, "application/xml");
-  if (doc.querySelector("parsererror")) throw new Error("That MyAnimeList export is damaged (not valid XML).");
-  const field = (el: Element, name: string) => el.getElementsByTagName(name)[0]?.textContent?.trim() ?? "";
+  if (doc.querySelector("parsererror"))
+    throw new Error("That MyAnimeList export is damaged (not valid XML).");
+  const field = (el: Element, name: string) =>
+    el.getElementsByTagName(name)[0]?.textContent?.trim() ?? "";
   const rows = [...doc.getElementsByTagName("anime")].map((el) => {
     const rewatching = field(el, "my_rewatching") === "1";
     const status = malStatus(field(el, "my_status"), rewatching);
@@ -318,7 +391,9 @@ async function parseMalXml(text: string): Promise<ParsedImport> {
       malId: Number(field(el, "series_animedb_id")),
       status,
       score: Math.min(10, Math.max(0, Number(field(el, "my_score")) || 0)),
-      progress: rewatching ? Number(field(el, "my_rewatching_ep")) || 0 : watched,
+      progress: rewatching
+        ? Number(field(el, "my_rewatching_ep")) || 0
+        : watched,
       repeat: Number(field(el, "my_times_watched")) || 0,
       notes: field(el, "my_comments") || null,
       startedAt: parseMalDate(field(el, "my_start_date")),
@@ -332,9 +407,15 @@ async function parseMalXml(text: string): Promise<ParsedImport> {
         : "That MyAnimeList export has no anime in it.",
     );
   }
-  const valid = rows.filter((r) => Number.isInteger(r.malId) && r.malId > 0 && r.status);
+  const valid = rows.filter(
+    (r) => Number.isInteger(r.malId) && r.malId > 0 && r.status,
+  );
   const byMal = new Map<number, Media>();
-  for (const m of await fetchMediaSummaries(valid.map((r) => r.malId), "mal")) if (m.idMal) byMal.set(m.idMal, m);
+  for (const m of await fetchMediaSummaries(
+    valid.map((r) => r.malId),
+    "mal",
+  ))
+    if (m.idMal) byMal.set(m.idMal, m);
   const now = Math.floor(Date.now() / 1000);
   const entries: MediaListEntry[] = [];
   for (const r of valid) {
@@ -376,7 +457,15 @@ export type UploadState = {
   error?: string;
 };
 
-const IDLE: UploadState = { status: "idle", total: 0, done: 0, added: 0, updated: 0, skipped: 0, failed: [] };
+const IDLE: UploadState = {
+  status: "idle",
+  total: 0,
+  done: 0,
+  added: 0,
+  updated: 0,
+  skipped: 0,
+  failed: [],
+};
 let upload: UploadState = IDLE;
 let cancelRequested = false;
 const uploadListeners = new Set<() => void>();
@@ -415,14 +504,20 @@ export async function startUpload(input: {
   /** Overwrite shows that are already on the AniList list. */
   replace: boolean;
 }): Promise<UploadState> {
-  if (upload.status === "running") throw new Error("An import is already running.");
+  if (upload.status === "running")
+    throw new Error("An import is already running.");
   cancelRequested = false;
-  let state: UploadState = { ...IDLE, status: "running", total: input.entries.length };
+  let state: UploadState = {
+    ...IDLE,
+    status: "running",
+    total: input.entries.length,
+  };
   setUpload(state);
   try {
     const existing = new Set<number>();
     const current = await fetchAnimeListCollection(input.token, input.userId);
-    for (const g of current.lists) for (const e of g.entries) existing.add(e.mediaId);
+    for (const g of current.lists)
+      for (const e of g.entries) existing.add(e.mediaId);
 
     for (const e of input.entries) {
       if (cancelRequested) {
@@ -438,17 +533,33 @@ export async function startUpload(input: {
       }
       try {
         await uploadOne(input.token, e);
-        state = { ...state, done: state.done + 1, added: state.added + (had ? 0 : 1), updated: state.updated + (had ? 1 : 0) };
+        state = {
+          ...state,
+          done: state.done + 1,
+          added: state.added + (had ? 0 : 1),
+          updated: state.updated + (had ? 1 : 0),
+        };
       } catch (err) {
         const title = mediaDisplayTitle(e.media);
         state = {
           ...state,
           done: state.done + 1,
-          failed: [...state.failed, { title, error: err instanceof Error ? err.message : String(err) }],
+          failed: [
+            ...state.failed,
+            { title, error: err instanceof Error ? err.message : String(err) },
+          ],
         };
         // A revoked token fails every row the same way — stop instead of hammering.
-        if (err instanceof AniListError && (err.status === 401 || err.status === 403)) {
-          state = { ...state, status: "error", error: "AniList stopped accepting this sign-in. Sign in again and retry." };
+        if (
+          err instanceof AniListError &&
+          (err.status === 401 || err.status === 403)
+        ) {
+          state = {
+            ...state,
+            status: "error",
+            error:
+              "AniList stopped accepting this sign-in. Sign in again and retry.",
+          };
           setUpload(state);
           return state;
         }
@@ -458,7 +569,11 @@ export async function startUpload(input: {
     }
     state = { ...state, status: "done" };
   } catch (err) {
-    state = { ...state, status: "error", error: err instanceof Error ? err.message : String(err) };
+    state = {
+      ...state,
+      status: "error",
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
   setUpload(state);
   return state;

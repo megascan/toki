@@ -4,11 +4,16 @@
  * Cloudflare/cloud egress IPs).
  */
 import { anilistRequest } from "@/lib/anilist/client";
-import type { CoverImage, FuzzyDate, MediaTitle, NextAiringEpisode } from "@/lib/anilist/types";
+import type {
+  CoverImage,
+  FuzzyDate,
+  MediaTitle,
+  NextAiringEpisode,
+} from "@/lib/anilist/types";
 import {
   CANDIDATES_PER_PAGE,
-  MAX_PAGES_PER_STATUS,
   isWithinLookback,
+  MAX_PAGES_PER_STATUS,
   type MediaTag,
   type ProfileEntry,
 } from "./engine";
@@ -35,7 +40,12 @@ export type CandidateMedia = {
   /** Synopsis, for the taste model (embedder.ts). Not kept with picks. */
   description: string | null;
   /** Deep dive only: lets Keep digging recommend a series' entry point, not season 3. */
-  lineage?: { edges: Array<{ relationType: string | null; node: { type: string | null } | null }> } | null;
+  lineage?: {
+    edges: Array<{
+      relationType: string | null;
+      node: { type: string | null } | null;
+    }>;
+  } | null;
 };
 
 const TASTE_QUERY = `
@@ -73,12 +83,17 @@ export type TasteNode = Omit<ProfileEntry, "media"> & {
 };
 
 /** Taste sources: finished + watching + rewatching (fetched in parallel). */
-export async function fetchTasteList(token: string, userId: number): Promise<TasteNode[]> {
+export async function fetchTasteList(
+  token: string,
+  userId: number,
+): Promise<TasteNode[]> {
   const statuses = ["COMPLETED", "CURRENT", "REPEATING"] as const;
   const results = await Promise.all(
     statuses.map((status) =>
       anilistRequest<{
-        MediaListCollection: { lists: Array<{ entries: TasteNode[] | null }> | null };
+        MediaListCollection: {
+          lists: Array<{ entries: TasteNode[] | null }> | null;
+        };
       }>(TASTE_QUERY, { userId, status }, token),
     ),
   );
@@ -114,15 +129,18 @@ query DiscoverTasteMedia($ids: [Int]) {
 export async function localTasteList(
   entries: Array<Pick<TasteNode, "mediaId" | "status" | "progress" | "score">>,
 ): Promise<TasteNode[]> {
-  const sources = entries.filter((e) => e.status === "COMPLETED" || e.status === "CURRENT" || e.status === "REPEATING");
+  const sources = entries.filter(
+    (e) =>
+      e.status === "COMPLETED" ||
+      e.status === "CURRENT" ||
+      e.status === "REPEATING",
+  );
   const media = new Map<number, NonNullable<TasteNode["media"]>>();
   const ids = [...new Set(sources.map((e) => e.mediaId))];
   for (let i = 0; i < ids.length; i += 50) {
-    const data = await anilistRequest<{ Page: { media: Array<NonNullable<TasteNode["media"]> & { id: number }> } }>(
-      TASTE_MEDIA_QUERY,
-      { ids: ids.slice(i, i + 50) },
-      null,
-    );
+    const data = await anilistRequest<{
+      Page: { media: Array<NonNullable<TasteNode["media"]> & { id: number }> };
+    }>(TASTE_MEDIA_QUERY, { ids: ids.slice(i, i + 50) }, null);
     for (const { id, ...m } of data.Page.media ?? []) media.set(id, m);
   }
   return sources.map((e) => ({
@@ -189,7 +207,11 @@ async function collectStatus(
       token,
     );
     for (const item of data.Page.media ?? []) {
-      if (status === "RELEASING" && !isWithinLookback(item.startDate, opts.lookbackDays)) continue;
+      if (
+        status === "RELEASING" &&
+        !isWithinLookback(item.startDate, opts.lookbackDays)
+      )
+        continue;
       out.push(item);
     }
     if (!data.Page.pageInfo.hasNextPage) break;
@@ -245,7 +267,11 @@ export async function fetchGenreStandouts(
     genres.map((genre) =>
       anilistRequest<{ Page: { media: CandidateMedia[] } }>(
         GENRE_STANDOUTS_QUERY,
-        { genre, perPage: opts.perPage ?? 12, isAdult: opts.includeAdult ? undefined : false },
+        {
+          genre,
+          perPage: opts.perPage ?? 12,
+          isAdult: opts.includeAdult ? undefined : false,
+        },
         token,
       )
         .then((d) => d.Page.media ?? [])
@@ -334,5 +360,8 @@ export async function fetchDeepCandidates(
     },
     token,
   );
-  return { media: data.Page.media ?? [], hasNextPage: data.Page.pageInfo.hasNextPage };
+  return {
+    media: data.Page.media ?? [],
+    hasNextPage: data.Page.pageInfo.hasNextPage,
+  };
 }

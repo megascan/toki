@@ -36,7 +36,10 @@ type ApiResult = {
   }[];
 };
 
-async function fetchSkipTimes(malId: number, episode: number): Promise<SkipTime[]> {
+async function fetchSkipTimes(
+  malId: number,
+  episode: number,
+): Promise<SkipTime[]> {
   const qs = TYPES.map((t) => `types[]=${t}`).join("&");
   // episodeLength=0 returns every submission; we pick by real duration once the video loads.
   const res = await fetch(`${API}/${malId}/${episode}?${qs}&episodeLength=0`);
@@ -53,7 +56,10 @@ async function fetchSkipTimes(malId: number, episode: number): Promise<SkipTime[
   }));
 }
 
-export function useSkipTimes(malId: number | null | undefined, episode: number | null) {
+export function useSkipTimes(
+  malId: number | null | undefined,
+  episode: number | null,
+) {
   return useQuery({
     queryKey: ["aniskip", malId, episode],
     queryFn: () => fetchSkipTimes(malId!, episode!),
@@ -78,16 +84,23 @@ const MAX_LENGTH_DRIFT = 20;
  * One segment per kind, from the submission whose encode length best matches
  * the video we're actually playing. Plain op/ed beat mixed-* on ties.
  */
-export function pickSegments(times: SkipTime[], duration: number): SkipSegment[] {
+export function pickSegments(
+  times: SkipTime[],
+  duration: number,
+): SkipSegment[] {
   if (!Number.isFinite(duration) || duration <= 0) return [];
   const best = new Map<SkipKind, { t: SkipTime; drift: number }>();
   for (const t of times) {
-    const drift = t.episodeLength > 0 ? Math.abs(t.episodeLength - duration) : MAX_LENGTH_DRIFT;
+    const drift =
+      t.episodeLength > 0
+        ? Math.abs(t.episodeLength - duration)
+        : MAX_LENGTH_DRIFT;
     if (drift > MAX_LENGTH_DRIFT) continue;
     const kind = KIND[t.type];
     const cur = best.get(kind);
     const mixed = t.type.startsWith("mixed");
-    if (!cur || drift < cur.drift || (drift === cur.drift && !mixed)) best.set(kind, { t, drift });
+    if (!cur || drift < cur.drift || (drift === cur.drift && !mixed))
+      best.set(kind, { t, drift });
   }
   return [...best.entries()]
     .map(([kind, { t }]) => ({
