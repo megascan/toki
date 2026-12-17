@@ -348,6 +348,28 @@ export async function fetchMediaSummaries(ids: number[], by: "anilist" | "mal" =
   return out;
 }
 
+/** Only allow canonical https://anilist.co URLs (no credentials, non-default ports, or foreign origins). */
+export function sanitizeAniListUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.hostname !== "anilist.co" ||
+      parsed.port !== "" ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 /** Keep only the list-entry fields of a (possibly detail) Media, so stored snapshots stay small. */
 export function mediaSummary(m: Media): Media {
   return {
@@ -364,7 +386,7 @@ export function mediaSummary(m: Media): Media {
     meanScore: m.meanScore ?? null,
     season: m.season ?? null,
     seasonYear: m.seasonYear ?? null,
-    siteUrl: m.siteUrl ?? null,
+    siteUrl: sanitizeAniListUrl(m.siteUrl),
     bannerImage: m.bannerImage ?? null,
     title: m.title,
     synonyms: m.synonyms ?? null,

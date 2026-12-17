@@ -30,7 +30,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Cover } from "@/components/anime";
-import { mediaDisplayTitle } from "@/lib/anilist/api";
+import { mediaDisplayTitle, sanitizeAniListUrl } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
 import { useBumpProgress, useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
 import type { Media, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
@@ -370,7 +370,7 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
           sheet={sheet}
           onSelect={() => {
             onClose();
-            void openExternal(media.siteUrl ?? `https://anilist.co/anime/${media.id}`);
+            void openExternal(sanitizeAniListUrl(media.siteUrl) ?? `https://anilist.co/anime/${media.id}`);
           }}
         />
         <Item
