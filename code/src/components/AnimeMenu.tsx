@@ -14,22 +14,16 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
-  Bookmark,
   Check,
-  CheckCircle2,
   Copy,
   ExternalLink,
   Info,
   Minus,
-  Pause,
-  Play,
   Plus,
-  RotateCcw,
   Trash2,
-  XCircle,
   type LucideIcon,
 } from "lucide-react";
-import { Cover } from "@/components/anime";
+import { Cover, LIST_STATUSES } from "@/components/anime";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
 import { useBumpProgress, useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
@@ -170,15 +164,6 @@ export function AnimeMenuHost({ phone }: { phone: boolean }) {
 }
 
 // ─── Menu ───────────────────────────────────────────────────────────────────
-
-const STATUSES: { status: MediaListStatus; icon: LucideIcon }[] = [
-  { status: "CURRENT", icon: Play },
-  { status: "PLANNING", icon: Bookmark },
-  { status: "COMPLETED", icon: CheckCircle2 },
-  { status: "PAUSED", icon: Pause },
-  { status: "DROPPED", icon: XCircle },
-  { status: "REPEATING", icon: RotateCcw },
-];
 
 function errorText(e: unknown): string {
   return e instanceof Error && e.message ? `Couldn't update your list: ${e.message}` : "Couldn't update your list.";
@@ -342,7 +327,7 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
       ) : null}
 
       <Group label={entry ? "Move to" : "Add to your list"} sheet={sheet}>
-        {(entry ? STATUSES : STATUSES.filter((s) => ["CURRENT", "PLANNING", "COMPLETED"].includes(s.status))).map(({ status, icon }) => (
+        {(entry ? LIST_STATUSES : LIST_STATUSES.filter((s) => ["CURRENT", "PLANNING", "COMPLETED"].includes(s.status))).map(({ status, icon }) => (
           <Item
             key={status}
             icon={icon}

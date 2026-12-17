@@ -1,3 +1,5 @@
+import { sleep } from "@/lib/utils";
+
 const GRAPHQL = "https://graphql.anilist.co";
 
 export class AniListError extends Error {
@@ -29,10 +31,6 @@ function parseRetryAfter(res: Response): number | null {
     return asNumber;
   }
   return null;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function anilistRequestOnce<T>(
