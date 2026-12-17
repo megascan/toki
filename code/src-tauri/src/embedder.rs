@@ -583,8 +583,10 @@ mod tests {
         let bytes = embed(&dir, &texts, &mut |_| {}).unwrap();
         eprintln!("embedded {} texts in {:?}", texts.len(), start.elapsed());
         let v: Vec<Vec<f32>> = bytes
-            .chunks_exact(DIM * 4)
-            .map(|c| c.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+            .as_chunks::<{ DIM * 4 }>()
+            .0
+            .iter()
+            .map(|c| c.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
             .collect();
         let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
         let (sg, erased, kon) = (dot(&v[3], &v[0]), dot(&v[3], &v[1]), dot(&v[3], &v[2]));
