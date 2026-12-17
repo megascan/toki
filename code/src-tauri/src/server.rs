@@ -27,17 +27,20 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_store::StoreExt;
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use tiny_http::{Header, Method, Request, Response, Server, SslConfig, StatusCode};
 
 use crate::{player, secrets, stream_proxy};
 
 pub const DEFAULT_PORT: u16 = 7330;
 const CONFIG_FILE: &str = "server.json";
+const CERT_FILE: &str = "server-cert.pem";
+const KEY_FILE: &str = "server-key.pem";
+const CERT_IP_FILE: &str = "server-cert-ip.txt";
 const MAX_BODY: u64 = 1024 * 1024;
 /// Shared with the frontend (lib/player/api.ts).
 const PLAYER_STORE: &str = "toki-player-maps.json";
@@ -94,6 +97,9 @@ pub struct HostProfile {
 
 struct Running {
     port: u16,
+    lan_ip: Option<IpAddr>,
+    #[cfg(test)]
+    cert_pem: Vec<u8>,
     server: Arc<Server>,
 }
 
@@ -116,7 +122,7 @@ pub struct ServerStatus {
     enabled: bool,
     running: bool,
     port: u16,
-    /// `http://<lan-ip>:<port>` while running (None when no network is up).
+    /// `https://<lan-ip>:<port>` while running (None when no network is up).
     address: Option<String>,
     error: Option<String>,
 }
@@ -145,21 +151,70 @@ fn save_config(app: &AppHandle, cfg: &Config) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn write_private(path: &PathBuf, body: &[u8]) -> std::io::Result<()> {
+fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(body)
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &PathBuf, body: &[u8]) -> std::io::Result<()> {
+fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, body)
+}
+
+fn generate_self_signed(current_lan_ip: Option<IpAddr>) -> Result<SslConfig, String> {
+    let mut sans = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    if let Some(ip) = current_lan_ip {
+        let ip_str = ip.to_string();
+        if !sans.contains(&ip_str) {
+            sans.push(ip_str);
+        }
+    }
+    let certified = rcgen::generate_simple_self_signed(sans)
+        .map_err(|e| format!("generate TLS certificate: {e}"))?;
+    Ok(SslConfig {
+        certificate: certified.cert.pem().into_bytes(),
+        private_key: certified.key_pair.serialize_pem().into_bytes(),
+    })
+}
+
+fn load_or_create_tls_in_dir(dir: &Path, current_lan_ip: Option<IpAddr>) -> Result<SslConfig, String> {
+    let cert_path = dir.join(CERT_FILE);
+    let key_path = dir.join(KEY_FILE);
+    let ip_path = dir.join(CERT_IP_FILE);
+    let ip_marker = current_lan_ip.map(|ip| ip.to_string()).unwrap_or_default();
+
+    if let (Ok(certificate), Ok(private_key), Ok(saved_ip)) = (
+        std::fs::read(&cert_path),
+        std::fs::read(&key_path),
+        std::fs::read_to_string(&ip_path),
+    ) {
+        if !certificate.is_empty() && !private_key.is_empty() && saved_ip.trim() == ip_marker {
+            return Ok(SslConfig { certificate, private_key });
+        }
+    }
+
+    let ssl = generate_self_signed(current_lan_ip)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("TLS config dir: {e}"))?;
+    write_private(&key_path, &ssl.private_key).map_err(|e| format!("save {KEY_FILE}: {e}"))?;
+    std::fs::write(&cert_path, &ssl.certificate).map_err(|e| format!("save {CERT_FILE}: {e}"))?;
+    std::fs::write(&ip_path, ip_marker.as_bytes()).map_err(|e| format!("save {CERT_IP_FILE}: {e}"))?;
+    Ok(ssl)
+}
+
+fn load_or_create_tls(current_lan_ip: Option<IpAddr>) -> Result<SslConfig, String> {
+    if let Some(dir) = APP.get().and_then(|app| app.path().app_config_dir().ok()) {
+        load_or_create_tls_in_dir(&dir, current_lan_ip)
+    } else {
+        generate_self_signed(current_lan_ip)
+    }
 }
 
 fn with_config<T>(f: impl FnOnce(&mut Config) -> T) -> T {
@@ -199,10 +254,14 @@ fn lan_ip() -> Option<IpAddr> {
 
 fn start(port: u16) -> Result<(), String> {
     let mut slot = RUNNING.lock().map_err(|_| "server lock poisoned")?;
-    if slot.as_ref().is_some_and(|r| r.port == port) {
+    let current_lan_ip = lan_ip();
+    if slot.as_ref().is_some_and(|r| r.port == port && r.lan_ip == current_lan_ip) {
         return Ok(());
     }
     *slot = None;
+    let ssl = load_or_create_tls(current_lan_ip)?;
+    #[cfg(test)]
+    let cert_pem = ssl.certificate.clone();
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
             format!("Port {port} is already in use — pick another.")
@@ -210,7 +269,7 @@ fn start(port: u16) -> Result<(), String> {
             format!("Couldn't open port {port}: {e}")
         }
     })?;
-    let server = Arc::new(Server::from_listener(listener, None).map_err(|e| format!("server: {e}"))?);
+    let server = Arc::new(Server::from_listener(listener, Some(ssl)).map_err(|e| format!("server TLS: {e}"))?);
     let accept = Arc::clone(&server);
     thread::Builder::new()
         .name("toki-lan-server".into())
@@ -222,8 +281,14 @@ fn start(port: u16) -> Result<(), String> {
             }
         })
         .map_err(|e| format!("spawn server thread: {e}"))?;
-    *slot = Some(Running { port, server });
-    println!("toki: server mode on port {port}");
+    *slot = Some(Running {
+        port,
+        lan_ip: current_lan_ip,
+        #[cfg(test)]
+        cert_pem,
+        server,
+    });
+    println!("toki: server mode (HTTPS) on port {port}");
     Ok(())
 }
 
@@ -263,7 +328,7 @@ fn status() -> ServerStatus {
         enabled,
         running,
         port,
-        address: running.then(lan_ip).flatten().map(|ip| format!("http://{ip}:{port}")),
+        address: running.then(lan_ip).flatten().map(|ip| format!("https://{ip}:{port}")),
         error: LAST_ERROR.lock().ok().and_then(|e| e.clone()),
     }
 }
@@ -320,7 +385,7 @@ pub fn server_pair(
     });
     save_config(&app, &cfg)?;
     let key = cfg.pairings.iter().find(|p| p.profile.id == profile.id).map(|p| p.key.clone()).unwrap_or_default();
-    Ok(PairLink { url: format!("{address}/?key={key}") })
+    Ok(PairLink { url: format!("{address}/#key={key}") })
 }
 
 /// The window's profile list (and each one's prefs seed), for unpaired devices to pick from.
@@ -384,12 +449,6 @@ fn header(req: &Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().to_string())
 }
 
-fn query_param(query: &str, name: &str) -> Option<String> {
-    url::form_urlencoded::parse(query.as_bytes())
-        .find(|(k, _)| k == name)
-        .map(|(_, v)| v.into_owned())
-}
-
 fn handle(mut req: Request) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
@@ -399,7 +458,7 @@ fn handle(mut req: Request) {
     let host = header(&req, "Host").unwrap_or_else(|| "localhost".into());
 
     let reply = if let Some(rest) = path.strip_prefix("/p/") {
-        let r = stream_proxy::lan_reply(&format!("/{rest}?{query}"), &format!("http://{host}/p"));
+        let r = stream_proxy::lan_reply(&format!("/{rest}?{query}"), &format!("https://{host}/p"));
         Reply {
             status: r.status,
             content_type: r.content_type.unwrap_or_else(|| "text/plain".into()),
@@ -416,7 +475,7 @@ fn handle(mut req: Request) {
             Some(pairing) => api(&mut req, &path, &host, &pairing),
         }
     } else if path == "/manifest.webmanifest" {
-        manifest(query_param(&query, "key").as_deref())
+        manifest()
     } else if req.method() == &Method::Get || req.method() == &Method::Head {
         asset(&path)
     } else {
@@ -559,7 +618,7 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
                 if let Some(Value::String(u)) = v.get_mut(field) {
                     if let Some(rest) = u.strip_prefix("http://127.0.0.1:") {
                         let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
-                        *u = format!("http://{host}/p/{path}");
+                        *u = format!("https://{host}/p/{path}");
                     }
                 }
             }
@@ -631,18 +690,14 @@ fn profile_token(id: u64) -> Option<String> {
     APP.get()?.store(AUTH_STORE).ok()?.get(&key).and_then(|v| v.as_str().map(String::from))
 }
 
-/// Install metadata. A valid key goes into `start_url`, so the home-screen
-/// app opens already paired (iOS gives it storage separate from Safari's).
-fn manifest(key: Option<&str>) -> Reply {
-    let start = match key.filter(|k| pairing_for(k).is_some()) {
-        Some(k) => format!("/?key={k}"),
-        None => "/".into(),
-    };
+/// Install metadata. `start_url` stays static `"/"` so pairing keys are never
+/// embedded in query strings or manifest files.
+fn manifest() -> Reply {
     let m = json!({
         "name": "Toki",
         "short_name": "Toki",
         "description": "Track and watch anime with your AniList.",
-        "start_url": start,
+        "start_url": "/",
         "scope": "/",
         "display": "standalone",
         "orientation": "any",
@@ -718,8 +773,44 @@ mod tests {
         assert!(new_key().unwrap().len() >= 22);
     }
 
-    /// Real HTTP against a running server: pairing, the bridge, and a stream
-    /// played through `/p` with playlist URIs rewritten to the LAN address.
+    fn pem_to_der(pem: &[u8]) -> Vec<u8> {
+        let b64: String = std::str::from_utf8(pem)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
+    }
+
+    fn https_agent_for_running_server() -> ureq::Agent {
+        let cert_pem = RUNNING.lock().unwrap().as_ref().unwrap().cert_pem.clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls_pki_types::CertificateDer::from(pem_to_der(&cert_pem)))
+            .unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        ureq::AgentBuilder::new().tls_config(Arc::new(tls)).build()
+    }
+
+    fn raw_plaintext_http(port: u16, req: &str) -> String {
+        use std::io::Write;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let _ = stream.write_all(req.as_bytes());
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Real HTTPS against a running server: TLS enforcement, pairing, the
+    /// bridge, static manifest start_url, and a stream played through `/p`
+    /// with playlist URIs rewritten to the HTTPS LAN address.
     #[test]
     fn serves_paired_devices() {
         let _serial = stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
@@ -734,23 +825,47 @@ mod tests {
         });
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         start(port).expect("start");
-        let base = format!("http://127.0.0.1:{port}");
+        let base = format!("https://127.0.0.1:{port}");
         let key = "k".repeat(22);
+        let agent = https_agent_for_running_server();
         let status = |r: Result<ureq::Response, ureq::Error>| match r {
             Ok(r) => r.status(),
             Err(ureq::Error::Status(c, _)) => c,
             Err(e) => panic!("{e}"),
         };
 
-        assert_eq!(status(ureq::get(&format!("{base}/api/session")).call()), 401);
-        assert_eq!(status(ureq::get(&format!("{base}/api/session")).set("X-Toki-Key", "nope").call()), 401);
+        // Plaintext HTTP must be rejected by the TLS listener.
+        let plain_session = raw_plaintext_http(
+            port,
+            &format!(
+                "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Toki-Key: {key}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(
+            !plain_session.starts_with("HTTP/1.1 200") && !plain_session.starts_with("HTTP/1.1 409"),
+            "plaintext HTTP /api/session should not receive an HTTP response: {plain_session:?}"
+        );
+        let plain_manifest = raw_plaintext_http(
+            port,
+            &format!(
+                "GET /manifest.webmanifest?key={key} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(
+            !plain_manifest.starts_with("HTTP/1.1 200"),
+            "plaintext HTTP /manifest.webmanifest should not succeed: {plain_manifest:?}"
+        );
+
+        assert_eq!(status(agent.get(&format!("{base}/api/session")).call()), 401);
+        assert_eq!(status(agent.get(&format!("{base}/api/session")).set("X-Toki-Key", "nope").call()), 401);
         // Paired, but no token stored for this profile on "the computer".
-        assert_eq!(status(ureq::get(&format!("{base}/api/session")).set("X-Toki-Key", &key).call()), 409);
+        assert_eq!(status(agent.get(&format!("{base}/api/session")).set("X-Toki-Key", &key).call()), 409);
         let get_json = |url: &str| -> Value {
-            serde_json::from_str(&ureq::get(url).call().unwrap().into_string().unwrap()).unwrap()
+            serde_json::from_str(&agent.get(url).call().unwrap().into_string().unwrap()).unwrap()
         };
         let active: Value = serde_json::from_str(
-            &ureq::post(&format!("{base}/api/invoke/player_session_active"))
+            &agent
+                .post(&format!("{base}/api/invoke/player_session_active"))
                 .set("X-Toki-Key", &key)
                 .call()
                 .unwrap()
@@ -760,7 +875,7 @@ mod tests {
         .unwrap();
         assert_eq!(active, Value::Bool(false));
         assert_eq!(
-            status(ureq::post(&format!("{base}/api/invoke/secret_get")).set("X-Toki-Key", &key).send_string("{}")),
+            status(agent.post(&format!("{base}/api/invoke/secret_get")).set("X-Toki-Key", &key).send_string("{}")),
             500,
             "only allowlisted commands"
         );
@@ -773,15 +888,16 @@ mod tests {
         let listed = get_json(&format!("{base}/api/profiles"));
         assert_eq!(listed.as_array().map(Vec::len), Some(2));
         assert!(listed[0].get("seed").is_none(), "seeds stay on the computer");
-        let claim = |body: Value| status(ureq::post(&format!("{base}/api/claim")).send_string(&body.to_string()));
+        let claim = |body: Value| status(agent.post(&format!("{base}/api/claim")).send_string(&body.to_string()));
         assert_eq!(claim(json!({ "profileId": -5, "token": "t" })), 403);
         assert_eq!(claim(json!({ "profileId": 42, "token": "t" })), 404);
         assert_eq!(claim(json!({})), 400);
         server_set_profiles(Vec::new());
 
+        // Manifest start_url is always static "/" and never echoes query keys.
         let m = get_json(&format!("{base}/manifest.webmanifest?key={key}"));
-        assert_eq!(m["start_url"], format!("/?key={key}"));
-        let m = get_json(&format!("{base}/manifest.webmanifest?key=guess"));
+        assert_eq!(m["start_url"], "/");
+        let m = get_json(&format!("{base}/manifest.webmanifest"));
         assert_eq!(m["start_url"], "/");
 
         // A fake CDN serving a one-segment playlist.
@@ -794,7 +910,8 @@ mod tests {
             }
         });
         let embedded: Value = serde_json::from_str(
-            &ureq::post(&format!("{base}/api/invoke/player_play_embedded"))
+            &agent
+                .post(&format!("{base}/api/invoke/player_play_embedded"))
                 .set("X-Toki-Key", &key)
                 .send_string(&json!({ "args": { "url": format!("http://127.0.0.1:{cdn_port}/x/index.m3u8") } }).to_string())
                 .unwrap()
@@ -804,20 +921,42 @@ mod tests {
         .unwrap();
         let playlist = embedded["playlistUrl"].as_str().unwrap();
         assert!(playlist.starts_with(&format!("{base}/p/")), "{playlist}");
-        let body = ureq::get(playlist).call().unwrap().into_string().unwrap();
-        let seg = body.lines().find(|l| l.starts_with("http")).expect("segment line");
+        let body = agent.get(playlist).call().unwrap().into_string().unwrap();
+        let seg = body.lines().find(|l| l.starts_with("https://")).expect("segment line");
         assert!(seg.starts_with(&format!("{base}/p/")), "{body}");
-        assert_eq!(ureq::get(seg).call().unwrap().into_string().unwrap(), "SEGMENT");
+        assert_eq!(agent.get(seg).call().unwrap().into_string().unwrap(), "SEGMENT");
         // Without the stream token the proxy is not an open relay.
-        assert_eq!(status(ureq::get(&format!("{base}/p/x/v/aHR0cDovL2V4YW1wbGUuY29t")).call()), 404);
+        assert_eq!(status(agent.get(&format!("{base}/p/x/v/aHR0cDovL2V4YW1wbGUuY29t")).call()), 404);
 
         stream_proxy::stop_proxy();
         stop();
     }
 
     #[test]
-    fn query_params() {
-        assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
-        assert_eq!(query_param("", "key"), None);
+    fn tls_cert_persists_and_regenerates_on_lan_ip_change() {
+        let dir = std::env::temp_dir().join(format!("toki-tls-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ip1: IpAddr = "192.168.1.10".parse().unwrap();
+        let ip2: IpAddr = "192.168.1.20".parse().unwrap();
+
+        let first = load_or_create_tls_in_dir(&dir, Some(ip1)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(KEY_FILE)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Same LAN IP reuses the persisted certificate and key.
+        let second = load_or_create_tls_in_dir(&dir, Some(ip1)).unwrap();
+        assert_eq!(first.certificate, second.certificate);
+        assert_eq!(first.private_key, second.private_key);
+
+        // Changed LAN IP regenerates the certificate with the new SAN.
+        let third = load_or_create_tls_in_dir(&dir, Some(ip2)).unwrap();
+        assert_ne!(first.certificate, third.certificate);
+        assert_eq!(std::fs::read_to_string(dir.join(CERT_IP_FILE)).unwrap().trim(), "192.168.1.20");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

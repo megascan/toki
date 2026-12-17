@@ -1,7 +1,7 @@
 /**
  * Server mode, phone side: this build was opened in a browser from Toki's LAN
  * server (src-tauri/src/server.rs), not inside the desktop window. Commands
- * the browser can't run itself go over HTTP to the computer running Toki;
+ * the browser can't run itself go over HTTPS to the computer running Toki;
  * the device is authorised by the pairing key from the QR code in
  * Settings → Devices, and acts as the profile that link was made for.
  */
@@ -32,24 +32,26 @@ export function remoteKey(): string | null {
 const UNPAIRED_LS = "toki:remote:unpaired";
 
 /**
- * Take the pairing key from the link (`/?key=…`), keep it, and drop it from
- * the address bar. Also points the install manifest at a key-carrying
- * start_url, so a home-screen copy opens already paired.
+ * Take the pairing key from the URL fragment (`/#key=…`), keep it, and drop it
+ * from the address bar.
  *
- * The home-screen copy launches with its start_url key forever, so after an
- * unpair that key is ignored there: getting back in takes a sign-in or a
- * fresh link. Returns true when it was. (A scanned QR code opens in a browser
- * tab, not standalone — that's someone pairing on purpose.)
+ * After an unpair in standalone mode, re-opening with that unpaired key is
+ * declined so getting back in takes a sign-in or a fresh link. Returns true
+ * when it was. (A scanned QR code opens in a browser tab, not standalone —
+ * that's someone pairing on purpose.)
  */
 export function captureRemoteKey(): boolean {
   if (!inRemote()) return false;
   const url = new URL(window.location.href);
-  const fromLink = url.searchParams.get("key");
+  const hashParams = new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
+  const fromLink = hashParams.get("key");
   let declined = false;
   if (fromLink) {
     if (isStandalone() && fromLink === readLs(UNPAIRED_LS)) declined = true;
     else setRemoteKey(fromLink);
-    url.searchParams.delete("key");
+    hashParams.delete("key");
+    const nextHash = hashParams.toString();
+    url.hash = nextHash ? `#${nextHash}` : "";
     window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
   }
   linkManifest();
@@ -95,7 +97,9 @@ export function keyFromPairingInput(raw: string): string | null {
   const t = raw.trim();
   if (!t) return null;
   try {
-    const k = new URL(t).searchParams.get("key");
+    const u = new URL(t);
+    const hash = u.hash.startsWith("#") ? u.hash.slice(1) : u.hash;
+    const k = new URLSearchParams(hash).get("key");
     if (k) return k;
   } catch {
     // Not a URL — a bare key.
@@ -110,8 +114,13 @@ function linkManifest() {
     link.rel = "manifest";
     document.head.appendChild(link);
   }
-  const key = remoteKey();
-  link.href = key ? `/manifest.webmanifest?key=${encodeURIComponent(key)}` : "/manifest.webmanifest";
+  link.href = "/manifest.webmanifest";
+}
+
+function requireHttps() {
+  if (typeof window === "undefined" || window.location.protocol !== "https:") {
+    throw new Error("Toki server mode requires an HTTPS connection.");
+  }
 }
 
 export class RemoteUnpairedError extends Error {
@@ -122,6 +131,7 @@ export class RemoteUnpairedError extends Error {
 }
 
 async function request<T>(path: string, body?: unknown): Promise<T> {
+  requireHttps();
   const key = remoteKey();
   if (!key) throw new RemoteUnpairedError();
   let res: Response;
@@ -162,6 +172,7 @@ export type HostProfile = { id: number; name: string; avatar: string | null; loc
 
 /** No key needed: the server answers these for unpaired devices. */
 async function publicRequest<T>(path: string, body?: unknown): Promise<T> {
+  requireHttps();
   let res: Response;
   try {
     res = await fetch(path, {

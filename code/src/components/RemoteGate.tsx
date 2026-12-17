@@ -178,7 +178,7 @@ function PairScreen({
       <input
         value={link}
         onChange={(e) => setLink(e.target.value)}
-        placeholder="http://192.168.…/?key=…"
+        placeholder="https://192.168.…/#key=…"
         aria-label="Pairing link"
         autoCapitalize="off"
         autoCorrect="off"
