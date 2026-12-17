@@ -101,10 +101,12 @@ export function titleQueryCandidates(
   const seen = new Set<string>();
   const out: string[] = [];
   for (const q of raw) {
-    const key = q.toLowerCase().replace(/\s+/g, " ").trim();
+    const cleaned = q.replace(/^[\s-]+/, "").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase().replace(/\s+/g, " ");
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(q.trim());
+    out.push(cleaned);
   }
   return out.slice(0, MAX_QUERIES);
 }
