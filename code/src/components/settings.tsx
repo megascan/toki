@@ -86,7 +86,7 @@ export function Switch({
       onClick={() => onChange(!checked)}
       className={cn(
         "toki-hit toki-hit-lg relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150",
-        checked ? "bg-accent" : "bg-surface-active ring-1 ring-inset ring-border",
+        checked ? "bg-accent" : "bg-surface-active ring-1 ring-inset ring-border-control",
       )}
     >
       <span
