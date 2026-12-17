@@ -10,6 +10,8 @@ function tryResolveTs(basePath) {
     basePath,
     `${basePath}.ts`,
     `${basePath}.tsx`,
+    `${basePath}.js`,
+    `${basePath}.mjs`,
     path.join(basePath, "index.ts"),
     path.join(basePath, "index.tsx"),
   ];
