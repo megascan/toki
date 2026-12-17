@@ -155,12 +155,20 @@ export function buildAuthorizeUrl(clientId = ANILIST_CLIENT_ID): string {
 
 /** Open in the system browser (Tauri) or a new tab (browser-only Vite). */
 export async function openExternal(url: string): Promise<void> {
-  if (inTauri()) {
-    const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(url);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
     return;
   }
-  window.open(url, "_blank", "noopener,noreferrer");
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
+  const safeUrl = parsed.toString();
+  if (inTauri()) {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(safeUrl);
+    return;
+  }
+  window.open(safeUrl, "_blank", "noopener,noreferrer");
 }
 
 export async function beginOAuthLogin(): Promise<void> {

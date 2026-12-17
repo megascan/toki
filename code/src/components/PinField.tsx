@@ -29,7 +29,7 @@ export function PinField({
   }, [autoFocus, disabled]);
 
   return (
-    <label className="relative block w-fit cursor-text">
+    <label className="group relative block w-fit cursor-text">
       <span className="sr-only">{label}</span>
       <input
         ref={ref}
@@ -39,6 +39,7 @@ export function PinField({
         maxLength={PIN_LENGTH}
         value={value}
         disabled={disabled}
+        aria-invalid={invalid || undefined}
         onChange={(e) => {
           const next = e.target.value.replace(/\D/g, "").slice(0, PIN_LENGTH);
           onChange(next);
@@ -46,7 +47,10 @@ export function PinField({
         }}
         className="peer absolute inset-0 opacity-0"
       />
-      <span className="flex gap-2.5" aria-hidden>
+      <span
+        className="flex gap-2.5 rounded-md peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
+        aria-hidden
+      >
         {Array.from(
           { length: PIN_LENGTH },
           (_, slot) => `pin-slot-${slot}`,
@@ -58,7 +62,7 @@ export function PinField({
               invalid
                 ? "border-error"
                 : i === value.length
-                  ? "border-accent peer-focus:border-accent"
+                  ? "border-border group-focus-within:border-accent group-focus-within:ring-2 group-focus-within:ring-accent/40"
                   : "border-border",
               disabled && "opacity-50",
             )}

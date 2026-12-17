@@ -12,7 +12,7 @@ import { Cover, StatusLabel } from "@/components/anime";
 import { Img } from "@/components/Img";
 import { Shelf } from "@/components/Shelf";
 import { MEDIA_STATUS, sourceLabel } from "@/components/show/ShowHero";
-import { mediaDisplayTitle } from "@/lib/anilist/api";
+import { mediaDisplayTitle, sanitizeAniListUrl } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
 import type {
   CharacterEdge,
@@ -275,6 +275,11 @@ export function DetailsCard({ media: m }: { media: Media }) {
   const tags = (m.tags ?? [])
     .filter((t) => !t.isMediaSpoiler && (t.rank ?? 0) >= 60)
     .slice(0, 10);
+  const siteUrl =
+    sanitizeAniListUrl(m.siteUrl) ??
+    (Number.isInteger(m.id) && m.id > 0
+      ? `https://anilist.co/anime/${m.id}`
+      : null);
 
   return (
     <section
@@ -306,11 +311,11 @@ export function DetailsCard({ media: m }: { media: Media }) {
           ))}
         </div>
       ) : null}
-      {m.siteUrl ? (
+      {siteUrl ? (
         <a
-          href={m.siteUrl}
+          href={siteUrl}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           className="toki-hit mt-4 inline-flex items-center gap-1.5 text-[13px] font-medium text-accent hover:underline"
         >
           Open on AniList

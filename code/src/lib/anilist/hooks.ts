@@ -300,11 +300,14 @@ export function useHotAiring() {
 
 export function useMedia(mediaId: number) {
   const { token } = useAuth();
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: ["anilist", "media", mediaId],
     queryFn: () => fetchMediaById(token, mediaId),
     enabled: Number.isFinite(mediaId) && mediaId > 0,
     staleTime: 60_000,
+    placeholderData: () =>
+      queryClient.getQueryData<Media>(["anilist", "media-preview", mediaId]),
   });
 }
 

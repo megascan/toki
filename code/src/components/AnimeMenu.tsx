@@ -32,7 +32,7 @@ import {
   useState,
 } from "react";
 import { Cover, LIST_STATUSES } from "@/components/anime";
-import { mediaDisplayTitle } from "@/lib/anilist/api";
+import { mediaDisplayTitle, sanitizeAniListUrl } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
 import {
   useBumpProgress,
@@ -503,7 +503,8 @@ function AnimeMenu({
           onSelect={() => {
             onClose();
             void openExternal(
-              media.siteUrl ?? `https://anilist.co/anime/${media.id}`,
+              sanitizeAniListUrl(media.siteUrl) ??
+                `https://anilist.co/anime/${media.id}`,
             );
           }}
         />
@@ -636,7 +637,7 @@ function Item({
   sheet: boolean;
 }) {
   const className = cn(
-    "flex w-full items-center gap-2.5 rounded-md text-left outline-none transition-colors duration-100",
+    "flex w-full items-center gap-2.5 rounded-md text-left transition-colors duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
     sheet ? "h-11 px-2 text-[15px]" : "h-8 px-2.5 text-[13px]",
     danger
       ? "text-error hover:bg-error/10 focus-visible:bg-error/10"
@@ -711,7 +712,7 @@ function StepButton({
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        "flex items-center justify-center rounded-md border border-border text-text-secondary outline-none transition-colors hover:border-accent/50 hover:text-accent focus-visible:border-accent/50 focus-visible:text-accent disabled:pointer-events-none disabled:opacity-35",
+        "flex items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:border-accent/50 hover:text-accent focus-visible:border-accent/50 focus-visible:text-accent disabled:pointer-events-none disabled:opacity-35",
         big ? "size-10" : "size-7",
       )}
     >

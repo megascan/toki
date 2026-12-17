@@ -443,7 +443,10 @@ export async function playerStop(): Promise<void> {
   }
 }
 
-export async function playerIpc(command: unknown[]): Promise<unknown> {
+export type MpvIpcCommand =
+  ["cycle", "pause"] | ["get_property", "time-pos" | "duration" | "pause"];
+
+export async function playerIpc(command: MpvIpcCommand): Promise<unknown> {
   const raw = await invoke<{ raw: unknown }>("player_ipc", {
     args: { command },
   });
