@@ -9,10 +9,10 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cover, StatusLabel, episodeText } from "@/components/anime";
 import { Img } from "@/components/Img";
-import { fetchMediaById, mediaDisplayTitle } from "@/lib/anilist/api";
+import { fetchMediaPreviewById, mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
 import { formatScore, userScore10 } from "@/lib/anilist/derive";
 import type { Media } from "@/lib/anilist/types";
@@ -103,17 +103,31 @@ export function placeBeside(el: HTMLElement, anchor: DOMRect, width: number) {
   el.style.visibility = "visible";
 }
 
+/** True when `media` already carries every extra field the hover panel renders. */
+export function hasCompletePreview(media: HoverMedia): boolean {
+  return (
+    media.description !== undefined &&
+    media.studios !== undefined &&
+    media.bannerImage !== undefined &&
+    media.genres !== undefined
+  );
+}
+
 function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: DOMRect }) {
   const ref = useRef<HTMLDivElement>(null);
   const { token } = useAuth();
-  // Same key as the show page, so hovering warms it (and vice versa).
-  const detail = useQuery({
-    queryKey: ["anilist", "media", base.id],
-    queryFn: () => fetchMediaById(token, base.id),
+  const queryClient = useQueryClient();
+  const cachedDetail = queryClient.getQueryData<Media>(["anilist", "media", base.id]);
+  const needsPreview = !cachedDetail && !hasCompletePreview(base);
+  const preview = useQuery({
+    queryKey: ["anilist", "media-preview", base.id],
+    queryFn: () => fetchMediaPreviewById(token, base.id),
+    enabled: needsPreview,
     staleTime: 10 * 60_000,
+    gcTime: 15 * 60_000,
     retry: false,
   });
-  const m: HoverMedia = detail.data ?? base;
+  const m: HoverMedia = cachedDetail ?? preview.data ?? base;
   const entry = useListedMap().get(base.id);
 
   useLayoutEffect(() => {
@@ -188,7 +202,7 @@ function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: D
 
         {synopsis ? (
           <p className="line-clamp-4 text-xs leading-relaxed text-text-secondary">{synopsis}</p>
-        ) : detail.isPending ? (
+        ) : preview.isLoading ? (
           <div className="space-y-1.5" aria-hidden>
             <div className="h-2.5 w-full animate-pulse rounded bg-surface-active" />
             <div className="h-2.5 w-11/12 animate-pulse rounded bg-surface-active" />
