@@ -5,12 +5,14 @@
  * Settings right now. Local profiles can't be paired: a phone reads the list
  * from AniList, and a local list never leaves this computer.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import qrcode from "qrcode-generator";
+import { FormError, joinIds } from "@/components/FormField";
 import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
 import { useAuth } from "@/lib/auth-context";
 import { isLocalProfile, profileSeed, useProfiles } from "@/lib/profiles";
+import { cn } from "@/lib/utils";
 
 type ServerStatus = {
   enabled: boolean;
@@ -50,6 +52,9 @@ export function DevicesSettings() {
   const [portDraft, setPortDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const portHintId = useId();
+  const portErrorId = useId();
+  const serverErrorId = useId();
 
   const apply = useCallback(async (enabled: boolean, port?: number) => {
     setBusy(true);
@@ -102,32 +107,42 @@ export function DevicesSettings() {
         </SettingsRow>
         <SettingsRow
           htmlFor="server-port"
+          hintId={portHintId}
           label="Port"
-          hint="If your phone can't connect, allow this TCP port in your firewall (e.g. sudo ufw allow 7330/tcp)."
+          hint="Valid ports: 1024–65535. If your phone can't connect, allow this TCP port in your firewall (e.g. sudo ufw allow 7330/tcp)."
         >
-          <form
-            className="flex gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (portValid) void apply(status.enabled, port);
-            }}
-          >
-            <input
-              id="server-port"
-              inputMode="numeric"
-              value={portDraft}
-              onChange={(e) => setPortDraft(e.target.value.replace(/\D/g, "").slice(0, 5))}
-              className="toki-field h-8 w-24 font-mono text-xs tabular-nums"
-            />
-            <button type="submit" disabled={busy || !portValid || port === status.port} className="toki-btn h-8 text-xs">
-              Save
-            </button>
-          </form>
+          <div className="space-y-1.5">
+            <form
+              className="flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (portValid) void apply(status.enabled, port);
+              }}
+            >
+              <input
+                id="server-port"
+                inputMode="numeric"
+                value={portDraft}
+                onChange={(e) => setPortDraft(e.target.value.replace(/\D/g, "").slice(0, 5))}
+                aria-invalid={!portValid || Boolean(error || status.error)}
+                aria-describedby={joinIds(
+                  portHintId,
+                  !portValid && portErrorId,
+                  (error || status.error) && serverErrorId,
+                )}
+                className={cn("toki-field h-8 w-24 font-mono text-xs tabular-nums", !portValid && "border-error")}
+              />
+              <button type="submit" disabled={busy || !portValid || port === status.port} className="toki-btn h-8 text-xs">
+                Save
+              </button>
+            </form>
+            {!portValid ? <FormError id={portErrorId}>Enter a port between 1024 and 65535.</FormError> : null}
+          </div>
         </SettingsRow>
         {status.error || error ? (
-          <p className="px-4 py-3 text-sm text-error" role="alert">
+          <FormError id={serverErrorId} className="px-4 py-3 text-sm">
             {error ?? status.error}
-          </p>
+          </FormError>
         ) : null}
       </SettingsGroup>
 

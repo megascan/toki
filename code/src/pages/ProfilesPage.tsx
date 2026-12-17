@@ -3,7 +3,7 @@
  * when more than one person uses this Toki, and from the sidebar's switch
  * button. A profile is an AniList account, or a local one (lib/profiles.ts).
  */
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { Check, HardDrive, Lock, Pencil, Plus, X } from "lucide-react";
 import tokiMark from "@/assets/toki.svg";
@@ -254,6 +254,7 @@ function PinPrompt({
   const [pin, setPin] = useState("");
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const pinErrorId = useId();
 
   async function check(value: string) {
     setChecking(true);
@@ -290,10 +291,11 @@ function PinPrompt({
           }}
           onComplete={(v) => void check(v)}
           invalid={Boolean(error)}
+          describedBy={error ? pinErrorId : undefined}
           disabled={checking}
           autoFocus
         />
-        <p className="min-h-5 text-sm text-error" role="alert">
+        <p id={pinErrorId} className="min-h-5 text-sm text-error" role="alert">
           {error}
         </p>
         <div className="flex flex-col items-center gap-2">

@@ -5,7 +5,7 @@
  * working pairing, lists the computer's profiles to sign in as (or takes a
  * pairing link). Passes through on desktop.
  */
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { ExternalLink } from "lucide-react";
 import {
   ANILIST_PIN_CLIENT_ID,
@@ -114,6 +114,8 @@ function PairScreen({
   const [profiles, setProfiles] = useState<HostProfile[] | null>(null);
   const [signingIn, setSigningIn] = useState<HostProfile | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const linkInputId = useId();
+  const linkErrorId = useId();
 
   useEffect(() => {
     if (state.kind !== "unpaired") return;
@@ -167,7 +169,7 @@ function PairScreen({
   // The main action when there's no profile to pick; a fallback under the picker.
   const linkForm = (primary: boolean) => (
     <form
-      className="flex flex-col gap-3 sm:flex-row"
+      className="space-y-2"
       onSubmit={(e) => {
         e.preventDefault();
         if (!key) return;
@@ -175,25 +177,32 @@ function PairScreen({
         onRetry();
       }}
     >
-      <input
-        value={link}
-        onChange={(e) => setLink(e.target.value)}
-        placeholder="http://192.168.…/?key=…"
-        aria-label="Pairing link"
-        autoCapitalize="off"
-        autoCorrect="off"
-        spellCheck={false}
-        className="toki-field h-10 min-w-0 flex-1 font-mono text-xs"
-      />
-      {primary ? (
-        <PrimaryButton type="submit" disabled={!key}>
-          Pair
-        </PrimaryButton>
-      ) : (
-        <SecondaryButton type="submit" disabled={!key}>
-          Pair
-        </SecondaryButton>
-      )}
+      <label htmlFor={linkInputId} className="block text-sm font-medium text-text">
+        Pairing link
+      </label>
+      <div className="flex flex-col gap-3 sm:flex-row">
+        <input
+          id={linkInputId}
+          value={link}
+          onChange={(e) => setLink(e.target.value)}
+          placeholder="http://192.168.…/?key=…"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          aria-invalid={Boolean(state.message)}
+          aria-describedby={state.message ? linkErrorId : undefined}
+          className="toki-field h-10 min-w-0 flex-1 font-mono text-xs"
+        />
+        {primary ? (
+          <PrimaryButton type="submit" disabled={!key}>
+            Pair
+          </PrimaryButton>
+        ) : (
+          <SecondaryButton type="submit" disabled={!key}>
+            Pair
+          </SecondaryButton>
+        )}
+      </div>
     </form>
   );
 
@@ -209,7 +218,7 @@ function PairScreen({
       <OnboardingLayout stepKey="remote-pair" footer="Toki runs on your computer; this is a window into it.">
         <StepFrame eyebrow="Toki on this device" title="Pair with your computer" lead={qrHint}>
           {unpairedNote}
-          {state.message ? <InlineError>{state.message}</InlineError> : null}
+          {state.message ? <InlineError id={linkErrorId}>{state.message}</InlineError> : null}
           {linkForm(true)}
         </StepFrame>
       </OnboardingLayout>
@@ -224,7 +233,7 @@ function PairScreen({
         lead="Pick your profile, then sign in with its AniList account."
       >
         {unpairedNote}
-        {state.message ? <InlineError>{state.message}</InlineError> : null}
+        {state.message ? <InlineError id={linkErrorId}>{state.message}</InlineError> : null}
         <ul className="flex flex-wrap gap-5">
           {pickable.map((p) => (
             <li key={p.id}>
@@ -271,6 +280,8 @@ function ClaimStep({
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const claimInputId = useId();
+  const claimErrorId = useId();
   const back = <GhostButton onClick={onBack}>Back to profiles</GhostButton>;
 
   if (!ANILIST_PIN_CLIENT_ID) {
@@ -326,18 +337,26 @@ function ClaimStep({
           void submit();
         }}
       >
+        <label htmlFor={claimInputId} className="block text-sm font-medium text-text">
+          Code from AniList
+        </label>
         <textarea
+          id={claimInputId}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setError(null);
+          }}
           rows={3}
           spellCheck={false}
           autoCapitalize="off"
           autoCorrect="off"
           placeholder="Paste the code from AniList"
-          aria-label="Code from AniList"
+          aria-invalid={Boolean(error)}
+          aria-describedby={error ? claimErrorId : undefined}
           className="toki-field resize-none py-2 font-mono text-xs"
         />
-        {error ? <InlineError>{error}</InlineError> : null}
+        {error ? <InlineError id={claimErrorId}>{error}</InlineError> : null}
         <SecondaryButton type="submit" disabled={busy || !draft.trim()} className="h-9">
           {busy ? "Checking…" : "Sign in"}
         </SecondaryButton>
