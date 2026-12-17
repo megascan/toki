@@ -16,6 +16,9 @@ pub trait HostPaths: Send + Sync {
 /// Persistent JSON key-value stores (e.g. `toki-player-maps.json`, `toki-auth.json`).
 pub trait KeyValueStore: Send + Sync {
     fn store_get(&self, store_name: &str, key: &str) -> Result<Option<Value>, String>;
+    fn store_get_many(&self, store_name: &str, keys: &[String]) -> Result<Vec<Option<Value>>, String> {
+        keys.iter().map(|k| self.store_get(store_name, k)).collect()
+    }
     fn store_set(&self, store_name: &str, key: String, value: Value) -> Result<(), String>;
     fn store_delete(&self, store_name: &str, key: &str) -> Result<(), String>;
 }

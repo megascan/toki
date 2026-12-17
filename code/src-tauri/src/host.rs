@@ -80,6 +80,11 @@ impl KeyValueStore for TauriHost {
         Ok(store.get(key))
     }
 
+    fn store_get_many(&self, store_name: &str, keys: &[String]) -> Result<Vec<Option<Value>>, String> {
+        let store = self.app.store(store_name).map_err(|e| e.to_string())?;
+        Ok(keys.iter().map(|key| store.get(key)).collect())
+    }
+
     fn store_set(&self, store_name: &str, key: String, value: Value) -> Result<(), String> {
         let store = self.app.store(store_name).map_err(|e| e.to_string())?;
         store.set(key, value);
