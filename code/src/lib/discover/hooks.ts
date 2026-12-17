@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { anilistRequest } from "@/lib/anilist/client";
-import { useAllEntries } from "@/lib/anilist/hooks";
+import { useAllEntries, useAnimeLists } from "@/lib/anilist/hooks";
+import { deriveListIndex } from "@/lib/anilist/list-index";
 import type { MediaListEntry } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { formatAllowed, usePrefs } from "@/lib/prefs";
@@ -83,18 +84,19 @@ export function useRunScan() {
  */
 export function useAutoScan() {
   const { data } = useDiscover();
-  const lists = useAllEntries();
+  const lists = useAnimeLists();
+  const fromCache = Boolean(lists.data?.fromCache) || lists.isPlaceholderData;
   const run = useRunScan();
   const attempted = useRef(false);
 
   useEffect(() => {
-    if (attempted.current || !data || !lists.data || lists.fromCache) return;
+    if (attempted.current || !data || !lists.data || fromCache) return;
     if (!data.settings.dailyScan) return;
     const last = data.lastScan?.finishedAt ?? 0;
     if (Date.now() / 1000 - last < DAY_S) return;
     attempted.current = true;
     void run();
-  }, [data, lists.data, lists.fromCache, run]);
+  }, [data, lists.data, fromCache, run]);
 }
 
 export function useUpdateDiscover() {
@@ -170,8 +172,8 @@ export function useBackfillPickTitles() {
 
 /** Your current list entry per media, so picks show "On Plan to Watch" live. */
 export function useListedMap(): Map<number, MediaListEntry> {
-  const { all } = useAllEntries();
-  return useMemo(() => new Map(all.map((e) => [e.mediaId, e])), [all]);
+  const query = useAnimeLists();
+  return deriveListIndex(query.data).byMediaId;
 }
 
 // ─── The For you feed ───────────────────────────────────────────────────────

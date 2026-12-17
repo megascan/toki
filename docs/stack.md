@@ -33,7 +33,7 @@ MIT for the Toki core (provisional — final call tracked in `progress.md`). GPL
 
 **Hand-rolled Tailwind CSS 4 components** (mandatory `shadcn/ui + Radix` rule relaxed — see `docs/progress.md`).
 
-- Built with `tailwindcss` (v4 via `@tailwindcss/vite`), `lucide-react`, `clsx`, `tailwind-merge`, and `class-variance-authority` (`code/package.json`), with no `@radix-ui/*` packages.
+- Built with `tailwindcss` (v4 via `@tailwindcss/vite`), `lucide-react`, `clsx`, and `tailwind-merge` (`code/package.json`), with no `@radix-ui/*` packages.
 - Owned component source lives under `code/src/components/` and `code/src/components/show/`.
 - Pure / presentational components: props in, events out. No data fetching inside cards.
 - Screens compose primitives; data lives in Query hooks or a thin store.
