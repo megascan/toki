@@ -92,3 +92,8 @@ export async function queryCacheBytes(): Promise<number> {
 export async function clearQueryCache(): Promise<void> {
   await storage.removeItem(KEY);
 }
+
+/** @internal Reset cached plugin-store handle between tests. */
+export function _resetQueryCacheStoreForTest(): void {
+  store = null;
+}

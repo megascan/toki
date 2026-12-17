@@ -47,6 +47,11 @@ onActiveProfileChange(() => {
   for (const l of listeners) l();
 });
 
+/** @internal Reset in-memory prefs cache between tests. */
+export function _resetPrefsForTest(): void {
+  cache = null;
+}
+
 function read(): WatchPrefs {
   if (cache) return cache;
   try {
