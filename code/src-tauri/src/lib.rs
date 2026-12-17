@@ -8,6 +8,7 @@ mod player;
 mod secrets;
 mod server;
 mod stream_proxy;
+mod temp_dir;
 
 /// WebKitGTK on Wayland with NVIDIA dies at startup with:
 /// `Gdk-Message: Error 71 (Protocol error) dispatching to Wayland display.`
@@ -130,10 +131,13 @@ fn apply_gstreamer_embed_workarounds() {
     };
 
     // Private registry so a stale user cache cannot hide/block our factory.
-    let reg = std::env::temp_dir().join(format!(
-        "toki-gst-registry-{}-.bin",
-        std::process::id()
-    ));
+    let reg = match create_gstreamer_registry_path() {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("toki: WARNING — failed to create private GStreamer registry dir: {err}");
+            return;
+        }
+    };
 
     unsafe {
         std::env::set_var("GST_PLUGIN_PATH", &merged);
@@ -145,6 +149,12 @@ fn apply_gstreamer_embed_workarounds() {
         std::env::set_var("TOKI_GST_FALLBACK", original.unwrap_or_default());
     }
     eprintln!("toki: GStreamer fallback autoaudiosink from {dir_str}");
+}
+
+#[cfg(target_os = "linux")]
+fn create_gstreamer_registry_path() -> std::io::Result<std::path::PathBuf> {
+    let dir = temp_dir::create_private_temp_dir("toki-gst-registry")?;
+    Ok(dir.join("registry.bin"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -218,4 +228,29 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn gstreamer_registry_uses_randomized_private_dir() {
+        let p1 = create_gstreamer_registry_path().expect("create registry path 1");
+        let p2 = create_gstreamer_registry_path().expect("create registry path 2");
+        assert_ne!(p1, p2);
+        assert_eq!(p1.file_name().and_then(|n| n.to_str()), Some("registry.bin"));
+
+        let parent = p1.parent().expect("parent dir");
+        let parent_name = parent.file_name().unwrap().to_string_lossy();
+        assert!(parent_name.starts_with("toki-gst-registry-"), "unexpected dir: {parent_name}");
+        let mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "expected 0o700, got {mode:o}");
+
+        let _ = std::fs::remove_dir_all(parent);
+        if let Some(parent2) = p2.parent() {
+            let _ = std::fs::remove_dir_all(parent2);
+        }
+    }
 }

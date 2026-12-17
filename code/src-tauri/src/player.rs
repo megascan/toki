@@ -428,17 +428,8 @@ for a in "$@"; do
 done
 exit 0
 "#;
-    std::fs::write(&script, body).map_err(|e| format!("write capture player: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&script)
-            .map_err(|e| format!("stat capture player: {e}"))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms)
-            .map_err(|e| format!("chmod capture player: {e}"))?;
-    }
+    crate::temp_dir::write_private_executable(&script, body.as_bytes())
+        .map_err(|e| format!("write capture player: {e}"))?;
     Ok(script)
 }
 
@@ -473,19 +464,18 @@ impl AniTarget<'_> {
 
 fn run_ani_cli_capture(t: AniTarget, episode: u32, skip: bool) -> (String, CapturedPlayArgs) {
     // The frontend races several title/match variants at once, often for the
-    // same episode — each run needs its own capture dir.
-    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "toki-ani-capture-{}-{}-{}",
-        std::process::id(),
-        episode,
-        RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let _ = std::fs::create_dir_all(&tmp);
+    // same episode — each run needs its own randomized private capture dir.
+    let tmp = match crate::temp_dir::create_private_temp_dir("toki-ani-capture") {
+        Ok(d) => d,
+        Err(e) => return (format!("create capture dir: {e}"), CapturedPlayArgs::default()),
+    };
     let capture_file = tmp.join("args.txt");
     let player = match write_capture_player(&tmp) {
         Ok(p) => p,
-        Err(e) => return (e, CapturedPlayArgs::default()),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return (e, CapturedPlayArgs::default());
+        }
     };
 
     let mut cmd = Command::new(t.ani);
@@ -1324,15 +1314,74 @@ pub struct PlaySession {
 
 struct LiveSession {
     child: Child,
+    ipc_dir: PathBuf,
     ipc_path: PathBuf,
 }
 
 static SESSION: Mutex<Option<LiveSession>> = Mutex::new(None);
 
-fn default_ipc_path() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!("toki-mpv-{}.sock", std::process::id()));
-    p
+/// Maximum safe Unix domain socket path length (macOS `sun_path` is 104 bytes,
+/// Linux is 108 bytes; leave room for the trailing NUL terminator).
+#[cfg(unix)]
+const MAX_UNIX_SOCK_PATH: usize = 103;
+
+#[cfg(unix)]
+fn unix_ipc_path_fits(base: &Path, prefix: &str, random_bytes: usize) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let base_len = base.as_os_str().as_bytes().len();
+    // "/<prefix>-<2*random_bytes>/mpv.sock"
+    let suffix_len = 1 + prefix.len() + 1 + (random_bytes * 2) + 1 + "mpv.sock".len();
+    base_len + suffix_len <= MAX_UNIX_SOCK_PATH
+}
+
+fn create_ipc_session_dir() -> Result<(PathBuf, PathBuf), String> {
+    const RAND_BYTES: usize = 8; // 16 hex chars to stay under Unix sun_path limit.
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+            if !xdg.is_empty() {
+                let base = PathBuf::from(xdg);
+                if base.is_absolute() && base.is_dir() {
+                    let prefix = if unix_ipc_path_fits(&base, "toki-mpv", RAND_BYTES) {
+                        Some("toki-mpv")
+                    } else if unix_ipc_path_fits(&base, "tm", RAND_BYTES) {
+                        Some("tm")
+                    } else {
+                        None
+                    };
+                    if let Some(prefix) = prefix {
+                        if let Ok(dir) =
+                            crate::temp_dir::create_private_temp_dir_in(&base, prefix, RAND_BYTES)
+                        {
+                            let ipc = dir.join("mpv.sock");
+                            return Ok((dir, ipc));
+                        }
+                    }
+                }
+            }
+        }
+        let tmp = std::env::temp_dir();
+        let prefix = if unix_ipc_path_fits(&tmp, "toki-mpv", RAND_BYTES) {
+            "toki-mpv"
+        } else {
+            "tm"
+        };
+        let dir = crate::temp_dir::create_private_temp_dir_in(&tmp, prefix, RAND_BYTES)
+            .map_err(|e| format!("create mpv IPC dir: {e}"))?;
+        let ipc = dir.join("mpv.sock");
+        Ok((dir, ipc))
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = crate::temp_dir::create_private_temp_dir_in(
+            &std::env::temp_dir(),
+            "toki-mpv",
+            RAND_BYTES,
+        )
+        .map_err(|e| format!("create mpv IPC dir: {e}"))?;
+        let ipc = dir.join("mpv.sock");
+        Ok((dir, ipc))
+    }
 }
 
 fn kill_session_locked(slot: &mut Option<LiveSession>) {
@@ -1340,6 +1389,7 @@ fn kill_session_locked(slot: &mut Option<LiveSession>) {
         let _ = s.child.kill();
         let _ = s.child.wait();
         let _ = std::fs::remove_file(&s.ipc_path);
+        let _ = std::fs::remove_dir_all(&s.ipc_dir);
     }
 }
 
@@ -1359,11 +1409,10 @@ pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
     }
 
     let mpv = find_on_path("mpv").ok_or_else(|| "mpv not found on PATH".to_string())?;
-    let ipc = default_ipc_path();
-    let _ = std::fs::remove_file(&ipc);
-
     let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
     kill_session_locked(&mut slot);
+
+    let (ipc_dir, ipc) = create_ipc_session_dir()?;
 
     let mut cmd = Command::new(&mpv);
     cmd.arg(format!("--input-ipc-server={}", ipc.display()))
@@ -1409,7 +1458,13 @@ pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let child = cmd.spawn().map_err(|e| format!("failed to spawn mpv: {e}"))?;
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&ipc_dir);
+            return Err(format!("failed to spawn mpv: {e}"));
+        }
+    };
     let pid = child.id();
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1423,11 +1478,13 @@ pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
         let mut c = child;
         let _ = c.kill();
         let _ = c.wait();
+        let _ = std::fs::remove_dir_all(&ipc_dir);
         return Err("mpv started but IPC socket never appeared".into());
     }
 
     *slot = Some(LiveSession {
         child,
+        ipc_dir,
         ipc_path: ipc.clone(),
     });
 
@@ -1542,7 +1599,9 @@ pub fn player_session_active() -> bool {
                 match s.child.try_wait() {
                     Ok(Some(_)) => {
                         let path = s.ipc_path.clone();
+                        let dir = s.ipc_dir.clone();
                         let _ = std::fs::remove_file(path);
+                        let _ = std::fs::remove_dir_all(dir);
                         *g = None;
                         Some(false)
                     }
@@ -1938,5 +1997,147 @@ https://ic.example/a/sub.jpeg
         assert!(json.get("aniCli").is_some());
         assert!(json.get("aniSkip").is_some());
         assert!(json.get("ready").is_some());
+    }
+
+    #[test]
+    fn capture_player_uses_0o700_and_rejects_existing_or_symlink() {
+        let dir = crate::temp_dir::create_private_temp_dir("toki-test-cap").expect("create dir");
+        let script = write_capture_player(&dir).expect("write capture player");
+        assert_eq!(script, dir.join("toki-capture-mpv"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "expected 0o700 capture dir, got {dir_mode:o}");
+            let script_mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(script_mode, 0o700, "expected 0o700 capture script, got {script_mode:o}");
+        }
+
+        // Second call in the same directory must fail closed (AlreadyExists).
+        assert!(write_capture_player(&dir).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let dir2 = crate::temp_dir::create_private_temp_dir("toki-test-cap-sym").expect("dir2");
+            let canary = dir2.join("canary.txt");
+            std::fs::write(&canary, "untouched").unwrap();
+            std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            symlink(&canary, dir2.join("toki-capture-mpv")).unwrap();
+            assert!(write_capture_player(&dir2).is_err());
+            assert_eq!(std::fs::read_to_string(&canary).unwrap(), "untouched");
+            assert_eq!(
+                std::fs::metadata(&canary).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let _ = std::fs::remove_dir_all(&dir2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ani_cli_capture_ignores_preplanted_predictable_dir_and_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let work = crate::temp_dir::create_private_temp_dir("toki-test-harness").expect("work dir");
+        let canary = work.join("canary.txt");
+        std::fs::write(&canary, "untouched").unwrap();
+        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let expected_capture_dir = std::env::temp_dir().join(format!(
+            "toki-ani-capture-{}-1-0",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&expected_capture_dir);
+        std::fs::create_dir_all(&expected_capture_dir).expect("pre-create capture dir");
+        symlink(&canary, expected_capture_dir.join("toki-capture-mpv")).expect("create symlink");
+
+        // Dummy ani-cli that invokes $ANI_CLI_PLAYER with a stream URL.
+        let fake_ani = work.join("fake-ani-cli");
+        crate::temp_dir::write_private_executable(
+            &fake_ani,
+            b"#!/bin/sh\nexec \"$ANI_CLI_PLAYER\" --referrer=https://ref.example/ https://hls.example/test.m3u8\n",
+        )
+        .expect("write fake ani-cli");
+
+        let target = AniTarget {
+            ani: &fake_ani,
+            query: "test-anime",
+            quality: "best",
+            select_nth: None,
+            dub: false,
+        };
+        let (_combined, captured) = run_ani_cli_capture(target, 1, false);
+
+        assert_eq!(captured.url.as_deref(), Some("https://hls.example/test.m3u8"));
+        assert_eq!(captured.referrer.as_deref(), Some("https://ref.example/"));
+        assert_eq!(std::fs::read_to_string(&canary).unwrap(), "untouched");
+        assert_eq!(
+            std::fs::metadata(&canary).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "canary permissions must not be modified"
+        );
+
+        let _ = std::fs::remove_dir_all(&expected_capture_dir);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn ipc_session_dir_is_randomized_private_and_cleaned_up() {
+        let (dir1, ipc1) = create_ipc_session_dir().expect("create ipc session 1");
+        let (dir2, ipc2) = create_ipc_session_dir().expect("create ipc session 2");
+
+        assert_ne!(dir1, dir2);
+        assert_ne!(ipc1, ipc2);
+        assert_eq!(ipc1.file_name().and_then(|n| n.to_str()), Some("mpv.sock"));
+
+        let legacy_path = std::env::temp_dir().join(format!("toki-mpv-{}.sock", std::process::id()));
+        assert_ne!(ipc1, legacy_path);
+        assert_ne!(ipc2, legacy_path);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0o700 ipc dir, got {mode:o}");
+            assert!(
+                ipc1.as_os_str().as_bytes().len() < 108,
+                "IPC path too long for sun_path: {}",
+                ipc1.display()
+            );
+        }
+
+        // Verify kill_session_locked removes the per-session IPC directory.
+        #[cfg(unix)]
+        {
+            std::fs::write(&ipc1, b"").unwrap();
+            let child = Command::new("sh")
+                .arg("-c")
+                .arg("sleep 10")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dummy child");
+            let mut slot = Some(LiveSession {
+                child,
+                ipc_dir: dir1.clone(),
+                ipc_path: ipc1.clone(),
+            });
+            kill_session_locked(&mut slot);
+            assert!(slot.is_none());
+            assert!(!ipc1.exists());
+            assert!(!dir1.exists());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_dir_all(&dir1);
+        }
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
