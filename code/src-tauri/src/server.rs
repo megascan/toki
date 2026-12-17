@@ -944,13 +944,14 @@ mod tests {
             "only allowlisted commands"
         );
         assert_eq!(
-            status(ureq::post(&format!("{base}/api/invoke/resume_get_many")).send_string(r#"{"mediaIds":[1,2]}"#)),
+            status(agent.post(&format!("{base}/api/invoke/resume_get_many")).send_string(r#"{"mediaIds":[1,2]}"#)),
             401,
             "resume_get_many requires pairing key"
         );
         assert_eq!(
             status(
-                ureq::post(&format!("{base}/api/invoke/resume_get_many"))
+                agent
+                    .post(&format!("{base}/api/invoke/resume_get_many"))
                     .set("X-Toki-Key", "nope")
                     .send_string(r#"{"mediaIds":[1,2]}"#)
             ),
@@ -958,7 +959,8 @@ mod tests {
             "resume_get_many rejects invalid pairing key"
         );
         let empty_resumes: Value = serde_json::from_str(
-            &ureq::post(&format!("{base}/api/invoke/resume_get_many"))
+            &agent
+                .post(&format!("{base}/api/invoke/resume_get_many"))
                 .set("X-Toki-Key", &key)
                 .send_string(r#"{"mediaIds":[]}"#)
                 .unwrap()
