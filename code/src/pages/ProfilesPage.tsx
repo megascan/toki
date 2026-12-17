@@ -111,7 +111,7 @@ export function ProfilesPage() {
               <button
                 type="button"
                 onClick={() => void navigate({ to: "/profiles/add" })}
-                className="group flex w-28 flex-col items-center gap-3 outline-none"
+                className="group flex w-28 flex-col items-center gap-3 rounded-lg"
               >
                 <span className="flex size-28 items-center justify-center rounded-lg border border-dashed border-border text-text-muted transition-colors group-hover:border-accent/60 group-hover:text-accent group-focus-visible:ring-2 group-focus-visible:ring-accent">
                   <Plus className="size-8" aria-hidden />
@@ -189,12 +189,13 @@ export function ProfileTile({
       type="button"
       onClick={onClick}
       disabled={disabled}
+      aria-current={active ? "true" : undefined}
       aria-label={managing ? `Remove ${profile.name}` : profile.signedOut ? `Sign in as ${profile.name}` : profile.name}
-      className="group flex w-28 flex-col items-center gap-3 outline-none disabled:opacity-60"
+      className="group flex w-28 flex-col items-center gap-3 focus-visible:outline-transparent disabled:opacity-60"
     >
       <span
         className={cn(
-          "relative block size-28 overflow-hidden rounded-lg ring-1 ring-border transition-[box-shadow,transform] duration-150 group-hover:ring-2 group-hover:ring-text group-focus-visible:ring-2 group-focus-visible:ring-accent",
+          "relative block size-28 overflow-hidden rounded-lg ring-1 ring-border transition-[box-shadow,transform] duration-150 group-hover:ring-2 group-hover:ring-text group-focus-visible:outline-2 group-focus-visible:outline-offset-4 group-focus-visible:outline-text",
           active && "ring-2 ring-accent",
         )}
       >
@@ -230,6 +231,12 @@ export function ProfileTile({
         <span className="-mt-2 flex items-center gap-1 text-[11px] text-text-muted" title="Saved on this computer only">
           <HardDrive className="size-3" aria-hidden />
           Local
+        </span>
+      ) : null}
+      {active && !managing ? (
+        <span className="-mt-2 flex items-center gap-1 text-[11px] font-medium text-accent">
+          <Check className="size-3" aria-hidden />
+          Active
         </span>
       ) : null}
       {profile.signedOut && !managing ? <span className="-mt-2 text-[11px] text-warning">Sign in again</span> : null}
