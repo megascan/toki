@@ -5,23 +5,17 @@
  */
 
 import {
-  Bookmark,
-  CheckCircle2,
   Frown,
   type LucideIcon,
   Meh,
   Minus,
-  Pause,
-  Play,
   Plus,
-  RotateCcw,
   Smile,
   Star,
   Trash2,
-  XCircle,
 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
-import { ProgressBar } from "@/components/anime";
+import { LIST_STATUSES, ProgressBar } from "@/components/anime";
 import type {
   MediaListEntry,
   MediaListStatus,
@@ -29,15 +23,6 @@ import type {
 } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { cn, statusLabel } from "@/lib/utils";
-
-const STATUSES: { status: MediaListStatus; icon: LucideIcon }[] = [
-  { status: "CURRENT", icon: Play },
-  { status: "PLANNING", icon: Bookmark },
-  { status: "COMPLETED", icon: CheckCircle2 },
-  { status: "PAUSED", icon: Pause },
-  { status: "DROPPED", icon: XCircle },
-  { status: "REPEATING", icon: RotateCcw },
-];
 
 export function ListCard({
   entry,
@@ -74,7 +59,7 @@ export function ListCard({
       </div>
 
       <div className="grid grid-cols-2 gap-1.5 px-3">
-        {STATUSES.map(({ status, icon: Icon }) => {
+        {LIST_STATUSES.map(({ status, icon: Icon }) => {
           const active = entry?.status === status;
           return (
             <button

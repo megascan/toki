@@ -10,6 +10,7 @@
 
 import type { MediaListEntry } from "@/lib/anilist/types";
 import { formatAllowed } from "@/lib/prefs";
+import { formatTimeAgo } from "@/lib/time";
 import { sendDiscordPicks } from "./discord";
 import {
   docTitle,
@@ -51,6 +52,37 @@ import {
 
 export type ScanPhase =
   "taste" | "candidates" | "learning" | "ranking" | "delivering";
+
+export const PHASE_TEXT: Record<ScanPhase, string> = {
+  taste: "Reading your taste…",
+  candidates: "Scanning airing & upcoming…",
+  learning: "Reading synopses…",
+  ranking: "Ranking matches…",
+  delivering: "Sending to Discord…",
+};
+
+export function formatScanStatus({
+  running,
+  phase,
+  progress,
+  lastFinishedAt,
+  idleSuffix,
+}: {
+  running: boolean;
+  phase: ScanPhase | null;
+  progress?: Progress;
+  lastFinishedAt?: number | null;
+  idleSuffix?: string;
+}): string {
+  if (running && phase) {
+    return phase === "learning" && progress?.total
+      ? `Reading synopses ${progress.done}/${progress.total}…`
+      : PHASE_TEXT[phase];
+  }
+  return lastFinishedAt != null
+    ? `Scanned ${formatTimeAgo(lastFinishedAt)}${idleSuffix ?? ""}`
+    : "Never scanned";
+}
 
 /** Taste-model ranking, or null to fall back to tags (not installed, or it failed). */
 async function rankByTasteModel(

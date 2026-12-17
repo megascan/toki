@@ -18,6 +18,7 @@ import {
   titleQueryCandidates,
 } from "@/lib/player/matching";
 import { inRemote, remoteInvoke } from "@/lib/remote";
+import { inTauri } from "@/lib/secrets";
 
 export {
   defaultQueryFromTitles,
@@ -99,13 +100,9 @@ const LS_PREFIX = "toki:player:map:";
 
 const NOT_FOUND: BinStatus = { found: false };
 
-function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
 /** The desktop app, or a phone paired with it (server mode runs the same commands). */
 function hasPlayer(): boolean {
-  return isTauri() || inRemote();
+  return inTauri() || inRemote();
 }
 
 async function invoke<T>(
@@ -113,7 +110,7 @@ async function invoke<T>(
   args?: Record<string, unknown>,
 ): Promise<T> {
   if (inRemote()) return remoteInvoke<T>(cmd, args);
-  if (!isTauri()) {
+  if (!inTauri()) {
     throw new Error("Player commands require the desktop app (Tauri).");
   }
   const { invoke: inv } = await import("@tauri-apps/api/core");
@@ -463,10 +460,6 @@ export async function playerSessionActive(): Promise<boolean> {
 }
 
 /** Convenience helpers over IPC. */
-export async function playerTogglePause(): Promise<void> {
-  await playerIpc(["cycle", "pause"]);
-}
-
 export async function playerGetTimePos(): Promise<number | null> {
   try {
     const res = (await playerIpc(["get_property", "time-pos"])) as {
@@ -491,17 +484,6 @@ export async function playerGetDuration(): Promise<number | null> {
   }
 }
 
-export async function playerGetPaused(): Promise<boolean | null> {
-  try {
-    const res = (await playerIpc(["get_property", "pause"])) as {
-      data?: boolean;
-    };
-    return typeof res?.data === "boolean" ? res.data : null;
-  } catch {
-    return null;
-  }
-}
-
 // ─── Title map (no stream URLs) ─────────────────────────────────────────────
 
 type MapStore = Pick<Store, "get" | "set" | "save">;
@@ -516,7 +498,7 @@ const remoteMapStore: MapStore = {
 
 async function mapStore(): Promise<MapStore | null> {
   if (inRemote()) return remoteMapStore;
-  if (!isTauri()) return null;
+  if (!inTauri()) return null;
   return Store.load(MAP_STORE);
 }
 

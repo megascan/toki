@@ -9,6 +9,7 @@ import { MoveToAniListPanel } from "@/components/ListTransfer";
 import { beginOAuthLogin } from "@/lib/anilist/auth";
 import { useAuth } from "@/lib/auth-context";
 import { setProfilePin } from "@/lib/profiles";
+import { inTauri } from "@/lib/secrets";
 import { missingSteps, SETUP_STEPS, type SetupStepId } from "@/lib/setup";
 import { OnboardingLayout } from "./layout";
 import { SetupStepView } from "./setupSteps";
@@ -64,13 +65,9 @@ function hasOnboarded(): boolean {
   }
 }
 
-function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
 /** Desktop builds register toki:// so AniList can hand the token straight back. */
 function useDeepLinkReady(): { inDesktop: boolean; schemeReady: boolean } {
-  const [inDesktop] = useState(isTauri);
+  const [inDesktop] = useState(inTauri);
   const [schemeReady, setSchemeReady] = useState(false);
 
   useEffect(() => {

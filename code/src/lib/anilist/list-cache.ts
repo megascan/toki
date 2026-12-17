@@ -1,4 +1,5 @@
 import { Store } from "@tauri-apps/plugin-store";
+import { inTauri } from "@/lib/secrets";
 import type { MediaListCollection } from "./types";
 
 const STORE_FILE = "toki-lists.json";
@@ -11,12 +12,8 @@ export type ListCacheSnapshot = {
   collection: MediaListCollection;
 };
 
-async function inTauri(): Promise<boolean> {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
 async function getStore(): Promise<Store | null> {
-  if (!(await inTauri())) return null;
+  if (!inTauri()) return null;
   return Store.load(STORE_FILE);
 }
 
@@ -97,31 +94,6 @@ export async function clearListCache(userId: number): Promise<void> {
       return;
     }
     await store.delete(storeKey(userId));
-    await store.save();
-  } catch {
-    // ignore
-  }
-}
-
-/** Clear every stored list snapshot (e.g. on logout). */
-export async function clearAllListCache(): Promise<void> {
-  try {
-    const store = await getStore();
-    if (!store) {
-      const toRemove: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k?.startsWith(LS_PREFIX)) toRemove.push(k);
-      }
-      for (const k of toRemove) localStorage.removeItem(k);
-      return;
-    }
-    const keys = await store.keys();
-    for (const k of keys) {
-      if (typeof k === "string" && k.startsWith(KEY_PREFIX)) {
-        await store.delete(k);
-      }
-    }
     await store.save();
   } catch {
     // ignore

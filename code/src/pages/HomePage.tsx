@@ -10,7 +10,7 @@ import {
   Search,
   Trophy,
 } from "lucide-react";
-import { type CSSProperties, type ReactNode, useMemo } from "react";
+import { useMemo } from "react";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
 import { animeTarget } from "@/components/AnimeMenu";
 import {
@@ -26,6 +26,7 @@ import { Img } from "@/components/Img";
 import { InstallHint } from "@/components/InstallHint";
 import { canMarkNext, MarkWatchedButton } from "@/components/MarkWatched";
 import { OfflineNotice } from "@/components/OfflineNotice";
+import { Rise } from "@/components/Rise";
 import { SetupBanner } from "@/components/SetupBanner";
 import { SectionHeading, Shelf } from "@/components/Shelf";
 import { mediaDisplayTitle, type TrendingCover } from "@/lib/anilist/api";
@@ -210,26 +211,6 @@ export function HomePage() {
           )}
         </div>
       )}
-    </div>
-  );
-}
-
-/** Staggered entrance slot — sections settle in top to bottom on first paint. */
-function Rise({
-  i,
-  className,
-  children,
-}: {
-  i: number;
-  className?: string;
-  children: ReactNode;
-}) {
-  return (
-    <div
-      className={cn("toki-rise", className)}
-      style={{ "--i": i } as CSSProperties}
-    >
-      {children}
     </div>
   );
 }

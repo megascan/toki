@@ -14,20 +14,14 @@
 
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
-  Bookmark,
   Check,
-  CheckCircle2,
   Copy,
   ExternalLink,
   Info,
   type LucideIcon,
   Minus,
-  Pause,
-  Play,
   Plus,
-  RotateCcw,
   Trash2,
-  XCircle,
 } from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -37,7 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Cover } from "@/components/anime";
+import { Cover, LIST_STATUSES } from "@/components/anime";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
 import {
@@ -211,15 +205,6 @@ export function AnimeMenuHost({ phone }: { phone: boolean }) {
 }
 
 // ─── Menu ───────────────────────────────────────────────────────────────────
-
-const STATUSES: { status: MediaListStatus; icon: LucideIcon }[] = [
-  { status: "CURRENT", icon: Play },
-  { status: "PLANNING", icon: Bookmark },
-  { status: "COMPLETED", icon: CheckCircle2 },
-  { status: "PAUSED", icon: Pause },
-  { status: "DROPPED", icon: XCircle },
-  { status: "REPEATING", icon: RotateCcw },
-];
 
 function errorText(e: unknown): string {
   return e instanceof Error && e.message
@@ -476,8 +461,8 @@ function AnimeMenu({
 
       <Group label={entry ? "Move to" : "Add to your list"} sheet={sheet}>
         {(entry
-          ? STATUSES
-          : STATUSES.filter((s) =>
+          ? LIST_STATUSES
+          : LIST_STATUSES.filter((s) =>
               ["CURRENT", "PLANNING", "COMPLETED"].includes(s.status),
             )
         ).map(({ status, icon }) => (
