@@ -8,9 +8,9 @@
 
 ## Status
 
-Early but usable on Linux. Working: AniList sign-in (token kept in the OS keyring), library/search/title pages with instant optimistic writeback, offline read of cached lists, and playback — ani-cli resolves the stream, Toki plays it in-app (or in mpv on request).
+Early but usable on Linux. Working: AniList sign-in (built-in client, token kept in the OS keyring), local profiles (no account required, with backup/MAL export-import), library/search/title pages with instant optimistic writeback, offline read of cached lists, Discovery (For you taste scans, Keep digging, optional on-device EmbeddingGemma 2), LAN server mode for phones and tablets, and playback — ani-cli ranked search resolves the stream, Toki plays it in-app with AniSkip (or in mpv on request).
 
-Not yet: auto mark-watched on episode end, SQLite watch history, Discovery, Pace, Watch together. Details in [`docs/progress.md`](./docs/progress.md).
+Not yet: auto mark-watched on episode end, SQLite watch history, Pace, Watch together. Details in [`docs/progress.md`](./docs/progress.md).
 
 ## Connect AniList (first run)
 
@@ -31,15 +31,16 @@ npm run tauri dev    # needs system WebView (webkit2gtk on Linux)
 ## Layout
 
 ```text
-design.md            Design language (normative for all UI work)
+design.md                Design language (normative for all UI work)
 docs/
-  stack.md           Locked stack choices (Tauri 2 + Vite/React, Tailwind/shadcn)
-  features.md        Feature inventory, scope, and rules
-  progress.md        Living status file — read first, update after every session
-  player-ani-cli.md  Player ↔ ani-cli engineering contract
-interface-sample/    Arena.ai visual reference only — NOT app code. Do not grow it.
-assets/              Brand marks
-code/                Tauri 2 + Vite/React app (AniList tracker in progress)
+  stack.md               Locked stack choices (Tauri 2 + Vite/React, Tailwind/shadcn)
+  features.md            Feature inventory, scope, and rules
+  progress.md            Living status file — read first, update after every session
+  session-log-archive.md Archived session log entries (2026-09-01 through 2026-10-12)
+  player-ani-cli.md      Player ↔ ani-cli engineering contract
+interface-sample/        Arena.ai visual reference only — NOT app code. Do not grow it.
+assets/                  Brand marks
+code/                    Tauri 2 + Vite/React app (AniList tracker in progress)
 ```
 
 ## License
