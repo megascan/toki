@@ -8,17 +8,17 @@ Update this when scope changes. Pair with `stack.md` (tech) and `progress.md` (s
 Toki is a **FOSS desktop client** for watching and tracking anime.
 
 - **AniList** is the cloud source of truth for lists, progress, scores, and status.
-- **Local SQLite** caches that data for fast UI, holds Toki-owned session history, and supports offline read of already-synced lists.
-- **ani-cli** (optional Player module) resolves streams and launches playback. It is not the tracker.
-- **Self-hostable** means: you own the binary and data; no Toki cloud required. It does **not** mean a Jellyfin-style media library server in v1.
+- **Local JSON stores & artwork cache** (`tauri-plugin-store`: `toki-lists.json` for AniList list snapshots and `toki-query-cache.json` for public AniList queries, both falling back to `localStorage` outside Tauri; `toki-local.json` for local-only profiles; plus a 512 MB LRU `tokiimg://` disk cache for AniList artwork) keep the UI fast and support offline reads of already-synced data. Local SQLite is planned for future Toki-owned session history and Pace plans.
+- **Player** uses **ani-cli** (optional Player module) to resolve streams and plays them **in-app** with `hls.js` through a token-gated loopback HLS proxy (`127.0.0.1`) with direct AniSkip support, or optionally launches external `mpv`. It is not the tracker.
+- **Self-hostable / LAN companion** means: you own the binary and data with no Toki cloud required, plus an opt-in LAN HTTP server (default port `7330`) so phones and tablets on the same network can use Toki as a mobile PWA. It does **not** mean a Jellyfin-style media library server.
 
 Preferred architecture label: **local-first desktop + AniList sync + separable player**.
 
 ## Build priority
 
-1. **AniList tracker (the meat)** — OAuth, load lists, search, add/remove entries, change status/score/progress/notes. Every edit **writes to AniList immediately** (optimistic UI → confirm/rollback). Local SQLite is cache, not a second list.
+1. **AniList tracker (the meat)** — OAuth, load lists, search, add/remove entries, change status/score/progress/notes. Every edit **writes to AniList immediately** (optimistic UI → confirm/rollback). Local JSON caches (`toki-lists.json`, `toki-query-cache.json`) are cache, not a second list.
 2. **Shell UI** — design.md layouts on top of that live data (library, show page, currently watching).
-3. **Player (ani-cli)** — play + quality + skip + progress bump after watch. See `player-ani-cli.md`.
+3. **Player (in-app `hls.js` + ani-cli)** — resolve streams via `ani-cli`, play in-app through the loopback HLS proxy (or external `mpv`), quality + direct AniSkip + progress bump after watch. See `player-ani-cli.md`.
 4. **Discovery / Pace / notifications / onboarding polish** — after the tracker loop feels solid.
 5. **Watch together** — **low priority**. Spec stays in this doc for later; do not block tracker, player, or Discovery on it.
 
@@ -27,7 +27,7 @@ Preferred architecture label: **local-first desktop + AniList sync + separable p
 1. Sign in with AniList (desktop OAuth; prefer implicit grant + custom URI scheme; token in OS keyring).
 2. Load and browse your lists (watching, planning, completed, …) with the design language in `/design.md`.
 3. Search / open a title; **add to list**, change status, score, progress, notes. Every mutation hits AniList promptly (optimistic UI, then confirm).
-4. Play an episode through the Player path (ani-cli shell-out): quality choice, then mpv (or configured player).
+4. Play an episode through the Player path (`ani-cli` stream resolve): quality choice, then in-app `hls.js` playback via the loopback HLS proxy with direct AniSkip (or optional external `mpv` / configured player).
 5. On episode complete (or explicit mark), bump AniList progress and append local watch history.
 
 ## Feature inventory
@@ -45,21 +45,23 @@ Preferred architecture label: **local-first desktop + AniList sync + separable p
 | Search / discovery | Against AniList, not a local catalog empire |
 | Optimistic UI | Feel instant; coalesce rapid +1 spam; budget for ~90 req/min (often ~30 when degraded); last-write-wins |
 | Auth lifetime | Implicit JWT ~1 year, no refresh token; re-login on expiry. Token is (almost) full-account scope — no granular scopes, revoke is site-wide. Store in OS keyring |
-| Offline | Read cached list; queue writes for later if we add that; no fake second SoT |
+| Local caches & artwork (**shipped**) | `tauri-plugin-store` JSON files: `toki-lists.json` (`lib/anilist/list-cache.ts`) caches per-profile AniList list snapshots and `toki-query-cache.json` (`lib/query-cache.ts`) caches public AniList queries (both fall back to `localStorage` outside Tauri). AniList artwork (covers, banners, avatars) is cached on disk via the `tokiimg://` protocol (`src-tauri/src/image_cache.rs`) with a 512 MB LRU budget |
+| Offline | Read cached lists, public query data, and `tokiimg://` artwork; queue writes for later if we add that; no fake second SoT |
 
-### Player (ani-cli integration)
+### Player (in-app `hls.js` + ani-cli)
 
 | Feature | Intent |
 |---------|--------|
+| In-app playback (**shipped**) | `hls.js` player (`components/EmbeddedPlayer.tsx`) fed by a token-gated `127.0.0.1` loopback HLS proxy (`src-tauri/src/stream_proxy.rs`) that injects CDN `Referer` / `User-Agent` headers and never persists stream URLs. External `mpv` launch remains available as an option |
 | Quality dropdown | Drive `-q` / `ANI_CLI_QUALITY` (`best\|worst\|360\|480\|720\|1080`) |
-| Play / continue | Non-interactive args (`-e`, `-S`, custom/`debug` player) where possible; avoid fzf inside the GUI |
-| Built-in ani-skip | `--skip` / `ANI_CLI_SKIP_INTRO` → ani-skip → mpv only; needs MAL id from provider page; coverage incomplete |
+| Play / continue | Resolve streams via `ani-cli` non-interactive args (`-e`, `-S`, custom/`debug` player) where possible; avoid fzf inside the GUI |
+| Direct AniSkip (**shipped**) | Fetches OP/ED/recap skip times directly from `https://api.aniskip.com/v2/skip-times` by MAL id (`lib/player/aniskip.ts`, using AniList `idMal`) with manual skip buttons and automatic segment skipping in `EmbeddedPlayer`. External `mpv` launches can still use `--skip` / `ANI_CLI_SKIP_INTRO` → `ani-skip` |
 | Download | Optional path via ani-cli `-d` (yt-dlp/ffmpeg) |
 | Watch together (low prio) | Spec only for later; Syncplay-style shared pause/seek — see Watch together below. **Not** on the critical path |
 | Syncplay fallback | Can still shell to ani-cli Syncplay (`-s`) when Toki session isn’t used |
 | Chromecast | Only if `catt` is available; not a v1 promise |
 
-Hard facts from ani-cli today: GPL-3 shell script, provider scrapers churn, no AniList sync, no JSON IPC, heavy host deps (mpv, curl often with impersonation, often yt-dlp, **fzf required even for non-interactive runs**). Windows is ani-cli Tier-2: the player there is documented best-effort (see `stack.md`); the tracker is unaffected. Toki owns tracking; ani-cli is a launcher.
+Hard facts from ani-cli today: GPL-3 shell script, provider scrapers churn, no AniList sync, no JSON IPC, heavy host deps (mpv, curl often with impersonation, often yt-dlp, **fzf required even for non-interactive runs**). Windows is ani-cli Tier-2: the player there is documented best-effort (see `stack.md`); the tracker is unaffected. Toki owns tracking and in-app playback; ani-cli is the stream resolver (and optional external launcher).
 
 Integration contract (argv, mapping, lifecycle, failures): [`player-ani-cli.md`](./player-ani-cli.md).
 
@@ -110,7 +112,7 @@ Deferred co-watch sessions — Syncplay *feel* (shared pause/seek/play), not a h
 
 #### Pace / binge stretch
 
-Toki-owned plans in SQLite. AniList still owns list progress; Pace only decides **when you’re “due” another episode** and how the UI nudges you.
+Toki-owned plans in SQLite (planned). AniList still owns list progress; Pace only decides **when you’re “due” another episode** and how the UI nudges you.
 
 **Modes**
 
@@ -145,7 +147,7 @@ Toki-owned plans in SQLite. AniList still owns list progress; Pace only decides 
 
 **Episode taste → priority (local)**
 
-- After (or while) watching, you can rate episodes in Toki. Ratings, “fire” marks, and skips live in **local SQLite only** — not sent to AniList, Toki cloud, or analytics.
+- After (or while) watching, you can rate episodes in Toki. Ratings, “fire” marks, and skips live in **local SQLite only (planned)** — not sent to AniList, Toki cloud, or analytics.
 - New airing episodes enter a **priority queue** inside the slate/timeline:
   - High local affinity / fire → pull forward (watch first within the budget).
   - Mid → normal slot.
@@ -261,6 +263,16 @@ Goal: help you **find the next watch** and **never miss what you already care ab
 - Dropped titles are negative signal, not recommendation seeds.
 - Client-side ranking is fine; cache user lists + sparse edges only — do not mirror the global catalog to disk.
 
+### LAN companion server (opt-in, **shipped**)
+
+| Feature | Intent |
+|---------|--------|
+| Embedded LAN HTTP server | Off by default (`src-tauri/src/server.rs`, default port `7330`); lets phones and tablets on the same network open Toki in a browser and add it to their home screen as a mobile PWA |
+| `/api/*` bridge | Allowlisted HTTP bridge for actions a phone browser cannot perform alone (`ani-cli` stream resolve, starting the HLS proxy, shared title maps) |
+| `/p/*` stream proxy | Relays the active `stream_proxy` session over the LAN port so paired devices never need direct access to the desktop loopback port |
+| QR pairing & `/api/claim` | Settings displays a per-profile QR code carrying a 128-bit pairing key stored in `server.json` (revocable via "Unlink devices"). Unpaired devices can also browse host profiles (`/api/profiles`) and claim one via `/api/claim` by proving AniList account ownership with a matching AniList token |
+| Profile constraint | **Local profiles cannot pair or be claimed** over LAN (they have no AniList account to prove) |
+
 ### FOSS / distribution
 
 | Feature | Intent |
@@ -276,7 +288,6 @@ Goal: help you **find the next watch** and **never miss what you already care ab
 - Optional headless sync of Toki-owned prefs/history across machines
 - Watch-together privacy relay for hard NATs (still not a stream host / library server)
 - Provider failover UI, Discord RPC
-- Direct AniSkip integration without ani-cli
 - MAL as a second tracker (conflict rules are expensive)
 - Deeper recommendation ranking (beyond AniList edges + tag/score heuristics)
 - Cross-device daily digest delivery
@@ -328,15 +339,17 @@ Rules: skippable steps, back allowed, AniList optional at first run, no dark-pat
 ```text
 Tracker   ←OAuth/GraphQL→  AniList (list SoT; optional at onboarding)
    │ play(media, episode, quality)
-Player    ←shell/flags→   ani-cli → mpv (+ ani-skip)
+Player    ←resolve/proxy→ ani-cli → loopback HLS proxy → in-app hls.js (+ direct AniSkip) | external mpv
    │ watch-together session (P2P sync; UPnP host opt-in)
 WatchTogether ←timeline sync only→  peers (each resolves own stream)
    │ signals from lists / relations / airing / local taste ticks
 Discovery ←rules + AniList edges→  schedule, alerts, digest, sequel prompts, “for you”
    │ local due windows / budgets
-Pace      ←SQLite plans→  cadence, stretch-to-date, pace-to-airing, daily budget
+Pace      ←SQLite plans (planned)→  cadence, stretch-to-date, pace-to-airing, daily budget
+   │ opt-in LAN server (port 7330, shipped)
+LAN server ←HTTP/QR pairing→ phones/tablets (PWA + /api/* bridge + /p/* stream proxy; AniList profiles only)
    │ optional later
-Self-host (Toki state sync / LAN) — never replaces AniList or becomes a NAS
+Self-host (headless multi-machine state sync) — never replaces AniList or becomes a NAS
 ```
 
 Contracts:

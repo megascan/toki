@@ -206,7 +206,7 @@ describe("list-cache memoization and deduplication", () => {
     expect(storeMockState.loadCalls).toBe(2);
   });
 
-  it("keeps in-memory snapshots synchronized across setListCache, clearListCache, and clearAllListCache", async () => {
+  it("keeps in-memory snapshots synchronized across setListCache and clearListCache", async () => {
     const userA = 10;
     const userB = 20;
     const mod = await import("../list-cache");
@@ -236,8 +236,8 @@ describe("list-cache memoization and deduplication", () => {
     expect(await mod.getListCache(userA)).toBeNull();
     expect((await mod.getListCache(userB))?.collection).toEqual(colB1);
 
-    // Clear all
-    await mod.clearAllListCache();
+    // Clear userB as well
+    await mod.clearListCache(userB);
     expect(localStorage.getItem(`toki:anilist:list:${userB}`)).toBeNull();
     expect(await mod.getListCache(userB)).toBeNull();
   });
