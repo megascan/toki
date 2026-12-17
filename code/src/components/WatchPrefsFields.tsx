@@ -31,14 +31,14 @@ const TITLES: { key: TitleLanguage; label: string; example: string }[] = [
 const option =
   "relative flex items-start gap-3 rounded-lg border bg-surface p-3 text-left transition-colors duration-150 hover:bg-surface-hover focus-visible:outline-2";
 const on = "border-accent/60 bg-accent/5 hover:bg-accent/10";
-const off = "border-border";
+const off = "border-border-control";
 
 function Tick({ shown }: { shown: boolean }) {
   return (
     <span
       className={cn(
         "ml-auto flex size-4 shrink-0 items-center justify-center rounded-full transition-colors",
-        shown ? "bg-accent text-accent-fg" : "border border-border",
+        shown ? "bg-accent text-accent-fg" : "border border-border-control",
       )}
       aria-hidden
     >
