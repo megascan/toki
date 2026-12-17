@@ -696,7 +696,7 @@ function StatusPill({ tone, title, children }: { tone: "ok" | "error" | "idle"; 
 function InAppPlaybackGroup() {
   // WebKitGTK reads its codecs once at launch, so this is fixed for the session.
   const [canPlay] = useState(webviewCanPlayStreams);
-  const { pauseOnBlur } = usePrefs();
+  const { pauseOnBlur, playerShortcuts } = usePrefs();
   return (
     <SettingsGroup title="In-app playback">
       <SettingsRow
@@ -707,6 +707,16 @@ function InAppPlaybackGroup() {
           checked={pauseOnBlur}
           onChange={(on) => setPrefs({ pauseOnBlur: on })}
           label="Pause when unfocused"
+        />
+      </SettingsRow>
+      <SettingsRow
+        label="Player keyboard shortcuts"
+        hint="Single-key shortcuts (k, j, l, m, f, c, s, n) while focus is inside the video player. Turn off to avoid collisions with voice dictation or assistive tools."
+      >
+        <Switch
+          checked={playerShortcuts}
+          onChange={(on) => setPrefs({ playerShortcuts: on })}
+          label="Player keyboard shortcuts"
         />
       </SettingsRow>
       <SettingsRow
