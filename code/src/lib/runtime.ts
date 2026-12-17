@@ -11,6 +11,7 @@ export type RuntimeStore = {
   has(key: string): Promise<boolean>;
   delete(key: string): Promise<boolean>;
   keys(): Promise<string[]>;
+  entries<T = unknown>(): Promise<Array<[key: string, value: T]>>;
   save(): Promise<void>;
 };
 

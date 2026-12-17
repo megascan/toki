@@ -78,9 +78,10 @@ export async function getResumes(mediaIds: readonly number[]): Promise<Record<nu
     const profile = getActiveProfileId();
     if (profile == null) return {};
     if (!inTauri()) {
+      const storage = runtimeLocalStorage();
       const out: Record<number, ResumePoint> = {};
       for (const id of ids) {
-        const raw = localStorage.getItem(`${LS_PREFIX}resume:${profile}:${id}`);
+        const raw = storage?.getItem(`${LS_PREFIX}resume:${profile}:${id}`);
         if (!raw) continue;
         try {
           const point = valid(JSON.parse(raw));
@@ -91,7 +92,7 @@ export async function getResumes(mediaIds: readonly number[]): Promise<Record<nu
       }
       return out;
     }
-    const store = await Store.load(STORE);
+    const store = await runtimeLoadStore(STORE);
     const entries = await store.entries();
     const prefix = `resume:${profile}:`;
     const wanted = new Set(ids);
