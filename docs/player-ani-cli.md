@@ -89,11 +89,10 @@ ani-cli \
   --exit-after-play \
   -q "$QUALITY" \
   -e "$EPISODE" \
-  -S "$SELECT_NTH" \          # omitted if unset / 0
-  --dub \                     # if dub requested
-  --skip \                    # only if skip requested AND ani-skip is on PATH
   "$QUERY"
 ```
+
+Add optional flags before `"$QUERY"`. Use `-S "$SELECT_NTH"` for a nonzero match index, `--dub` for dubbed audio, and `--skip` if intro skipping is enabled and `ani-skip` is on `PATH`.
 
 2. **Debug fallback (`run_ani_cli_debug`):**
    - If `toki-capture-mpv` captures no stream URL, `player_resolve` falls back to `ANI_CLI_PLAYER=debug` (`code/src-tauri/src/player.rs`).
