@@ -1,17 +1,11 @@
+import type { AnimeListsData } from "@/lib/anilist/list-index";
 import type {
-  MediaListCollection,
   MediaListEntry,
   MediaListGroup,
   MediaListStatus,
 } from "@/lib/anilist/types";
 
-/** Query payload: live collection plus cache provenance for offline UI. */
-export type AnimeListsData = {
-  collection: MediaListCollection;
-  /** True when this payload came from durable local cache after a network failure (or as placeholder). */
-  fromCache: boolean;
-  cachedAt: number | null;
-};
+export type { AnimeListsData };
 
 /** Standard AniList group labels for synthesized non-custom status groups. */
 export const STATUS_GROUP_LABELS: Record<MediaListStatus, string> = {
