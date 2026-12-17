@@ -876,7 +876,7 @@ export function EmbeddedPlayer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+      if (menuOpen || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
       const v = videoRef.current;
       if (!v) return;
       let handled = true;
@@ -946,6 +946,7 @@ export function EmbeddedPlayer({
     onNext,
     nextLabel,
     poke,
+    menuOpen,
   ]);
 
   // ── Seek bar ──────────────────────────────────────────────────────────────

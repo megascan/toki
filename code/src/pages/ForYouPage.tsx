@@ -14,6 +14,7 @@ import { PlanWatchButtons } from "@/components/PlanWatchButtons";
 import { TasteProfile } from "@/components/picks";
 import { SectionHeading } from "@/components/Shelf";
 import { SynopsisProgress } from "@/components/TasteModel";
+import { Tabs, TabsList, TabsPanel, TabsTrigger } from "@/components/ui/Tabs";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
 import { useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
@@ -178,42 +179,43 @@ export function ForYouPage() {
                     </label>
                   }
                 />
-                <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter picks">
-                  {(
-                    [
-                      ["all", "All", picks.length],
-                      ["new", "New", newCount],
-                      ["airing", "Airing", picks.filter((p) => p.media.status === "RELEASING").length],
-                      ["upcoming", "Upcoming", picks.filter((p) => p.media.status === "NOT_YET_RELEASED").length],
-                    ] as const
-                  ).map(([key, label, count]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      role="tab"
-                      aria-selected={filter === key}
-                      onClick={() => setFilter(key)}
-                      className={cn(
-                        "flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors pointer-coarse:h-10",
-                        filter === key ? "bg-accent/10 text-accent" : "text-text-secondary hover:bg-surface-hover hover:text-text",
-                      )}
-                    >
-                      {label}
-                      <span className={cn("text-xs tabular-nums", filter === key ? "text-accent/80" : "text-text-muted")}>{count}</span>
-                    </button>
-                  ))}
-                </div>
-                {shown.length ? (
-                  <div className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-x-4 gap-y-7">
-                    {shown.map((p) => (
-                      <PickTile key={p.media.id} pick={p} isNew={isNew(p)} match={p.score / maxScore} />
+                <Tabs value={filter} onValueChange={setFilter}>
+                  <TabsList className="flex flex-wrap gap-1.5" aria-label="Filter picks">
+                    {(
+                      [
+                        ["all", "All", picks.length],
+                        ["new", "New", newCount],
+                        ["airing", "Airing", picks.filter((p) => p.media.status === "RELEASING").length],
+                        ["upcoming", "Upcoming", picks.filter((p) => p.media.status === "NOT_YET_RELEASED").length],
+                      ] as const
+                    ).map(([key, label, count]) => (
+                      <TabsTrigger
+                        key={key}
+                        value={key}
+                        className={cn(
+                          "flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors pointer-coarse:h-10",
+                          filter === key ? "bg-accent/10 text-accent" : "text-text-secondary hover:bg-surface-hover hover:text-text",
+                        )}
+                      >
+                        {label}
+                        <span className={cn("text-xs tabular-nums", filter === key ? "text-accent/80" : "text-text-muted")}>{count}</span>
+                      </TabsTrigger>
                     ))}
-                  </div>
-                ) : (
-                  <p className="rounded-lg border border-border bg-surface px-4 py-6 text-center text-sm text-text-muted">
-                    Nothing here with this filter.
-                  </p>
-                )}
+                  </TabsList>
+                  <TabsPanel>
+                    {shown.length ? (
+                      <div className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-x-4 gap-y-7">
+                        {shown.map((p) => (
+                          <PickTile key={p.media.id} pick={p} isNew={isNew(p)} match={p.score / maxScore} />
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="rounded-lg border border-border bg-surface px-4 py-6 text-center text-sm text-text-muted">
+                        Nothing here with this filter.
+                      </p>
+                    )}
+                  </TabsPanel>
+                </Tabs>
               </section>
             </Rise>
           </>

@@ -23,6 +23,8 @@ import {
 import { MarkWatchedButton, canMarkNext } from "@/components/MarkWatched";
 import { OfflineNotice } from "@/components/OfflineNotice";
 import { SectionHeading, Shelf } from "@/components/Shelf";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/RadioGroup";
+import { Tabs, TabsList, TabsPanel, TabsTrigger } from "@/components/ui/Tabs";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
 import {
@@ -208,57 +210,61 @@ export function LibraryPage() {
         ) : null}
       </div>
 
-      <Toolbar
-        status={status}
-        counts={counts}
-        total={all.length}
-        onStatus={setStatus}
-        filter={filter}
-        onFilter={setFilter}
-        sort={sort}
-        onSort={setSort}
-        view={view}
-        onView={setView}
-      />
+      <Tabs
+        value={status ?? "ALL"}
+        onValueChange={(next) => setStatus(next === "ALL" ? undefined : (next as MediaListStatus))}
+      >
+        <Toolbar
+          status={status}
+          counts={counts}
+          total={all.length}
+          filter={filter}
+          onFilter={setFilter}
+          sort={sort}
+          onSort={setSort}
+          view={view}
+          onView={setView}
+        />
 
-      <div className={cn(PAGE, "pb-12 pt-6")}>
-        {loading ? (
-          <PosterSkeletonGrid count={18} />
-        ) : shown === 0 ? (
-          <EmptyLibrary query={filter.trim()} status={status} libraryEmpty={!all.length} onClear={() => setFilter("")} />
-        ) : view === "list" ? (
-          <div className="space-y-8">
-            {sections.map((sec, i) => (
-              <Rise key={sec.status} i={i}>
-                <section className="space-y-3" aria-label={statusLabel(sec.status)}>
-                  {!status ? <SectionHeading title={statusLabel(sec.status)} count={sec.entries.length} /> : null}
-                  <ListView
-                    entries={sec.entries}
-                    hideStatus={Boolean(status)}
-                    sort={sort}
-                    onSort={setSort}
-                  />
-                </section>
-              </Rise>
-            ))}
-          </div>
-        ) : !status && !q ? (
-          <Overview sections={sections} onSeeAll={setStatus} />
-        ) : (
-          <div className="space-y-10">
-            {gridGroups.map((g, i) => (
-              <Rise key={g.key} i={i}>
-                <section className="space-y-4" aria-label={g.title}>
-                  {gridGroups.length > 1 || !status ? (
-                    <SectionHeading title={g.title} count={g.entries.length} subtitle={g.subtitle} />
-                  ) : null}
-                  <PosterGrid entries={g.entries} hideStatus={Boolean(status)} />
-                </section>
-              </Rise>
-            ))}
-          </div>
-        )}
-      </div>
+        <TabsPanel className={cn(PAGE, "pb-12 pt-6")}>
+          {loading ? (
+            <PosterSkeletonGrid count={18} />
+          ) : shown === 0 ? (
+            <EmptyLibrary query={filter.trim()} status={status} libraryEmpty={!all.length} onClear={() => setFilter("")} />
+          ) : view === "list" ? (
+            <div className="space-y-8">
+              {sections.map((sec, i) => (
+                <Rise key={sec.status} i={i}>
+                  <section className="space-y-3" aria-label={statusLabel(sec.status)}>
+                    {!status ? <SectionHeading title={statusLabel(sec.status)} count={sec.entries.length} /> : null}
+                    <ListView
+                      entries={sec.entries}
+                      hideStatus={Boolean(status)}
+                      sort={sort}
+                      onSort={setSort}
+                    />
+                  </section>
+                </Rise>
+              ))}
+            </div>
+          ) : !status && !q ? (
+            <Overview sections={sections} onSeeAll={setStatus} />
+          ) : (
+            <div className="space-y-10">
+              {gridGroups.map((g, i) => (
+                <Rise key={g.key} i={i}>
+                  <section className="space-y-4" aria-label={g.title}>
+                    {gridGroups.length > 1 || !status ? (
+                      <SectionHeading title={g.title} count={g.entries.length} subtitle={g.subtitle} />
+                    ) : null}
+                    <PosterGrid entries={g.entries} hideStatus={Boolean(status)} />
+                  </section>
+                </Rise>
+              ))}
+            </div>
+          )}
+        </TabsPanel>
+      </Tabs>
     </div>
   );
 }
@@ -340,7 +346,6 @@ function Toolbar({
   status,
   counts,
   total,
-  onStatus,
   filter,
   onFilter,
   sort,
@@ -351,7 +356,6 @@ function Toolbar({
   status?: MediaListStatus;
   counts: Map<MediaListStatus, number>;
   total: number;
-  onStatus: (s?: MediaListStatus) => void;
   filter: string;
   onFilter: (v: string) => void;
   sort: SortKey;
@@ -362,19 +366,19 @@ function Toolbar({
   return (
     <div className="sticky top-0 z-20 mt-4 border-b border-border bg-bg">
       <div className={cn(PAGE, "flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5")}>
-        <div className="-mx-1 flex min-w-0 gap-1 overflow-x-auto px-1" role="tablist" aria-label="List status">
-          <StatusTab active={!status} onClick={() => onStatus()} label="All" count={total} />
+        <TabsList className="-mx-1 flex min-w-0 gap-1 overflow-x-auto px-1" aria-label="List status">
+          <StatusTab value="ALL" active={!status} label="All" count={total} />
           {LIBRARY_STATUSES.map((s) => (
             <StatusTab
               key={s}
+              value={s}
               active={status === s}
-              onClick={() => onStatus(s)}
               label={statusLabel(s)}
               count={counts.get(s) ?? 0}
               hideWhenEmpty={s === "REPEATING"}
             />
           ))}
-        </div>
+        </TabsList>
 
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:flex-nowrap">
           <label className="relative min-w-0 basis-full sm:basis-auto">
@@ -415,30 +419,32 @@ function Toolbar({
             <ChevronDown className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-text-muted" aria-hidden />
           </label>
 
-          <div className="flex rounded-md border border-border bg-surface p-0.5" role="radiogroup" aria-label="View">
+          <RadioGroup
+            value={view}
+            onValueChange={onView}
+            aria-label="View"
+            className="flex rounded-md border border-border bg-surface p-0.5"
+          >
             {(
               [
                 ["grid", LayoutGrid, "Grid"],
                 ["list", List, "List"],
               ] as const
             ).map(([v, Icon, label]) => (
-              <button
+              <RadioGroupItem
                 key={v}
-                type="button"
-                role="radio"
-                aria-checked={view === v}
+                value={v}
                 aria-label={label}
                 title={label}
-                onClick={() => onView(v)}
                 className={cn(
                   "flex size-7 items-center justify-center rounded transition-colors pointer-coarse:size-10",
                   view === v ? "bg-surface-active text-text" : "text-text-muted hover:text-text",
                 )}
               >
                 <Icon className="size-3.5" aria-hidden />
-              </button>
+              </RadioGroupItem>
             ))}
-          </div>
+          </RadioGroup>
         </div>
       </div>
     </div>
@@ -446,25 +452,22 @@ function Toolbar({
 }
 
 function StatusTab({
+  value,
   active,
-  onClick,
   label,
   count,
   hideWhenEmpty,
 }: {
+  value: string;
   active: boolean;
-  onClick: () => void;
   label: string;
   count: number;
   hideWhenEmpty?: boolean;
 }) {
   if (hideWhenEmpty && count === 0 && !active) return null;
   return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      onClick={onClick}
+    <TabsTrigger
+      value={value}
       className={cn(
         "flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium transition-colors pointer-coarse:h-11",
         active ? "bg-accent/10 text-accent" : "text-text-secondary hover:bg-surface-hover hover:text-text",
@@ -472,7 +475,7 @@ function StatusTab({
     >
       {label}
       <span className={cn("text-xs tabular-nums", active ? "text-accent/80" : "text-text-muted")}>{count}</span>
-    </button>
+    </TabsTrigger>
   );
 }
 
