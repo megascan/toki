@@ -15,6 +15,6 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     globals: false,
-    exclude: [...configDefaults.exclude, "src/lib/anilist/list-index.test.ts"],
+    exclude: [...configDefaults.exclude, "src/lib/anilist/list-index.test.ts", "tests/**"],
   },
 });

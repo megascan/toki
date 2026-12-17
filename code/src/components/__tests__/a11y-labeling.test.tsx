@@ -244,6 +244,15 @@ describe("ProfileTile", () => {
     expect(computeAccessibleName(btn)).toBe("Alice, Sign in again");
   });
 
+  it("exposes Active badge and aria-current for the active profile", () => {
+    const activeProfile: Profile = { id: 42, name: "Alice", avatar: null, addedAt: 0 };
+    render(<ProfileTile profile={activeProfile} active={true} managing={false} disabled={false} onClick={() => undefined} />);
+    const btn = screen.getByRole("button");
+    expect(btn.hasAttribute("aria-label")).toBe(false);
+    expect(btn.getAttribute("aria-current")).toBe("true");
+    expect(computeAccessibleName(btn)).toBe("Alice, Active");
+  });
+
   it("exposes remove profile context in managing mode", () => {
     const normalProfile: Profile = { id: 42, name: "Alice", avatar: null, addedAt: 0 };
     render(<ProfileTile profile={normalProfile} active={false} managing={true} disabled={false} onClick={() => undefined} />);
