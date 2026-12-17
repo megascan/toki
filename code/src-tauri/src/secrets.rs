@@ -25,41 +25,146 @@ fn allowed(key: &str) -> bool {
         })
 }
 
-fn entry(key: &str) -> Result<Entry, String> {
+enum StoreError {
+    NoEntry,
+    Backend(String),
+}
+
+trait SecretStore {
+    fn get_password(&self, key: &str) -> Result<String, StoreError>;
+    fn set_password(&self, key: &str, value: &str) -> Result<(), StoreError>;
+    fn delete_credential(&self, key: &str) -> Result<(), StoreError>;
+}
+
+struct KeyringStore;
+
+impl SecretStore for KeyringStore {
+    fn get_password(&self, key: &str) -> Result<String, StoreError> {
+        let entry = Entry::new(SERVICE, key).map_err(|e| StoreError::Backend(e.to_string()))?;
+        entry.get_password().map_err(|e| match e {
+            keyring::Error::NoEntry => StoreError::NoEntry,
+            other => StoreError::Backend(other.to_string()),
+        })
+    }
+
+    fn set_password(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let entry = Entry::new(SERVICE, key).map_err(|e| StoreError::Backend(e.to_string()))?;
+        entry.set_password(value).map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    fn delete_credential(&self, key: &str) -> Result<(), StoreError> {
+        let entry = Entry::new(SERVICE, key).map_err(|e| StoreError::Backend(e.to_string()))?;
+        entry.delete_credential().map_err(|e| match e {
+            keyring::Error::NoEntry => StoreError::NoEntry,
+            other => StoreError::Backend(other.to_string()),
+        })
+    }
+}
+
+fn check_key(key: &str) -> Result<(), String> {
     if !allowed(key) {
         return Err(format!("secret key not allowed: {key}"));
     }
-    Entry::new(SERVICE, key).map_err(|e| format!("credential store: {e}"))
+    Ok(())
+}
+
+fn secret_get_with(store: &dyn SecretStore, key: &str) -> Result<Option<String>, String> {
+    check_key(key)?;
+    match store.get_password(key) {
+        Ok(v) => Ok(Some(v)),
+        Err(StoreError::NoEntry) => Ok(None),
+        Err(StoreError::Backend(e)) => Err(format!("credential store: {e}")),
+    }
+}
+
+fn secret_set_with(store: &dyn SecretStore, key: &str, value: &str) -> Result<(), String> {
+    check_key(key)?;
+    store
+        .set_password(key, value)
+        .map_err(|e| match e {
+            StoreError::NoEntry => "credential store: no entry".to_string(),
+            StoreError::Backend(msg) => format!("credential store: {msg}"),
+        })
+}
+
+fn secret_delete_with(store: &dyn SecretStore, key: &str) -> Result<(), String> {
+    check_key(key)?;
+    match store.delete_credential(key) {
+        Ok(()) | Err(StoreError::NoEntry) => Ok(()),
+        Err(StoreError::Backend(e)) => Err(format!("credential store: {e}")),
+    }
 }
 
 /// `Ok(None)` when nothing is stored; `Err` when the store itself is unusable.
 #[tauri::command(async)]
 pub fn secret_get(key: String) -> Result<Option<String>, String> {
-    match entry(&key)?.get_password() {
-        Ok(v) => Ok(Some(v)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("credential store: {e}")),
-    }
+    secret_get_with(&KeyringStore, &key)
 }
 
 #[tauri::command(async)]
 pub fn secret_set(key: String, value: String) -> Result<(), String> {
-    entry(&key)?
-        .set_password(&value)
-        .map_err(|e| format!("credential store: {e}"))
+    secret_set_with(&KeyringStore, &key, &value)
 }
 
 #[tauri::command(async)]
 pub fn secret_delete(key: String) -> Result<(), String> {
-    match entry(&key)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("credential store: {e}")),
-    }
+    secret_delete_with(&KeyringStore, &key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct MemStore {
+        entries: Mutex<HashMap<String, String>>,
+        fail_with: Option<String>,
+    }
+
+    impl MemStore {
+        fn new() -> Self {
+            Self { entries: Mutex::new(HashMap::new()), fail_with: None }
+        }
+
+        fn failing(msg: &str) -> Self {
+            Self { entries: Mutex::new(HashMap::new()), fail_with: Some(msg.to_string()) }
+        }
+    }
+
+    impl SecretStore for MemStore {
+        fn get_password(&self, key: &str) -> Result<String, StoreError> {
+            if let Some(msg) = &self.fail_with {
+                return Err(StoreError::Backend(msg.clone()));
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or(StoreError::NoEntry)
+        }
+
+        fn set_password(&self, key: &str, value: &str) -> Result<(), StoreError> {
+            if let Some(msg) = &self.fail_with {
+                return Err(StoreError::Backend(msg.clone()));
+            }
+            self.entries.lock().unwrap().insert(key.to_string(), value.to_string());
+            Ok(())
+        }
+
+        fn delete_credential(&self, key: &str) -> Result<(), StoreError> {
+            if let Some(msg) = &self.fail_with {
+                return Err(StoreError::Backend(msg.clone()));
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(key)
+                .map(|_| ())
+                .ok_or(StoreError::NoEntry)
+        }
+    }
 
     #[test]
     fn rejects_unlisted_keys() {
@@ -81,6 +186,39 @@ mod tests {
         assert!(!allowed("anilist_access_token:1:2"));
         assert!(!allowed("anilist_access_token:1234567890123"));
         assert!(!allowed("ssh_private_key:1"));
+    }
+
+    #[test]
+    fn in_memory_store_handles_no_entry_and_round_trip() {
+        let store = MemStore::new();
+        let key = "anilist_access_token:42";
+        assert_eq!(secret_get_with(&store, key).unwrap(), None);
+        assert!(secret_delete_with(&store, key).is_ok());
+
+        secret_set_with(&store, key, "tok_abc").unwrap();
+        assert_eq!(secret_get_with(&store, key).unwrap().as_deref(), Some("tok_abc"));
+
+        secret_delete_with(&store, key).unwrap();
+        assert_eq!(secret_get_with(&store, key).unwrap(), None);
+    }
+
+    #[test]
+    fn in_memory_store_surfaces_backend_errors() {
+        let store = MemStore::failing("daemon locked");
+        let key = "discord_webhook_url:7";
+
+        let get_err = secret_get_with(&store, key).unwrap_err();
+        assert!(get_err.contains("credential store: daemon locked"), "{get_err}");
+
+        let set_err = secret_set_with(&store, key, "https://discord.com/api/webhooks/1/a").unwrap_err();
+        assert!(set_err.contains("credential store: daemon locked"), "{set_err}");
+
+        let del_err = secret_delete_with(&store, key).unwrap_err();
+        assert!(del_err.contains("credential store: daemon locked"), "{del_err}");
+
+        // Allowlist check still runs before touching the store.
+        let unlisted = secret_get_with(&store, "ssh_key").unwrap_err();
+        assert!(unlisted.contains("not allowed"), "{unlisted}");
     }
 
     /// Hits the real OS store: `cargo test -- --ignored keyring_round_trip`.

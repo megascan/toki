@@ -123,6 +123,8 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 static EMBED_LOCK: Mutex<()> = Mutex::new(());
 /// ONNX Runtime can only be initialised once per process.
 static ORT_READY: OnceLock<()> = OnceLock::new();
+#[cfg(test)]
+static TEST_EMBEDDER: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Serialize)]
 pub struct Progress {
@@ -179,14 +181,18 @@ fn remaining(dir: &Path, rt: &Runtime) -> (u64, Vec<&'static Asset>) {
     (bytes, todo)
 }
 
-#[tauri::command]
-pub fn embedder_status(app: AppHandle) -> Result<EmbedderStatus, String> {
+fn status_in(dir: &Path) -> EmbedderStatus {
     let installing = INSTALLING.load(Ordering::SeqCst);
     let Ok(rt) = runtime() else {
-        return Ok(EmbedderStatus { supported: false, installed: false, download_bytes: 0, installing });
+        return EmbedderStatus { supported: false, installed: false, download_bytes: 0, installing };
     };
-    let (download_bytes, _) = remaining(&models_dir(&app)?, rt);
-    Ok(EmbedderStatus { supported: true, installed: download_bytes == 0, download_bytes, installing })
+    let (download_bytes, _) = remaining(dir, rt);
+    EmbedderStatus { supported: true, installed: download_bytes == 0, download_bytes, installing }
+}
+
+#[tauri::command]
+pub fn embedder_status(app: AppHandle) -> Result<EmbedderStatus, String> {
+    Ok(status_in(&models_dir(&app)?))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -195,17 +201,28 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Stream `a` to `dest`, checking size + SHA-256 before it lands.
 fn download(a: &Asset, dest: &Path, on_bytes: &mut dyn FnMut(u64)) -> Result<(), String> {
+    download_asset(a.url, a.name, a.size, a.sha256, dest, on_bytes)
+}
+
+fn download_asset(
+    url: &str,
+    name: &str,
+    size: u64,
+    sha256: &str,
+    dest: &Path,
+    on_bytes: &mut dyn FnMut(u64),
+) -> Result<(), String> {
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(60))
         .build();
     let resp = agent
-        .get(a.url)
+        .get(url)
         .call()
-        .map_err(|e| format!("Couldn't download {}: {e}", a.name))?;
+        .map_err(|e| format!("Couldn't download {name}: {e}"))?;
     let mut reader = resp.into_reader();
-    let mut file = fs::File::create(&part).map_err(|e| format!("Couldn't save {}: {e}", a.name))?;
+    let mut file = fs::File::create(&part).map_err(|e| format!("Couldn't save {name}: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut written = 0u64;
@@ -216,10 +233,10 @@ fn download(a: &Asset, dest: &Path, on_bytes: &mut dyn FnMut(u64)) -> Result<(),
         let n = match reader.read(&mut buf) {
             Ok(0) => break Ok(()),
             Ok(n) => n,
-            Err(e) => break Err(format!("Download of {} was interrupted: {e}", a.name)),
+            Err(e) => break Err(format!("Download of {name} was interrupted: {e}")),
         };
         if let Err(e) = file.write_all(&buf[..n]) {
-            break Err(format!("Couldn't save {}: {e}", a.name));
+            break Err(format!("Couldn't save {name}: {e}"));
         }
         hasher.update(&buf[..n]);
         written += n as u64;
@@ -227,10 +244,10 @@ fn download(a: &Asset, dest: &Path, on_bytes: &mut dyn FnMut(u64)) -> Result<(),
     };
     drop(file);
     let result = result.and_then(|()| {
-        if written != a.size || hex(&hasher.finalize()) != a.sha256 {
-            Err(format!("{} didn't match the expected file — try again", a.name))
+        if written != size || hex(&hasher.finalize()) != sha256 {
+            Err(format!("{name} didn't match the expected file — try again"))
         } else {
-            fs::rename(&part, dest).map_err(|e| format!("Couldn't save {}: {e}", a.name))
+            fs::rename(&part, dest).map_err(|e| format!("Couldn't save {name}: {e}"))
         }
     });
     if result.is_err() {
@@ -320,19 +337,22 @@ pub fn embedder_cancel() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
-/// Delete the model, runtime and cached vectors (Settings → Discovery).
-#[tauri::command(async)]
-pub fn embedder_remove(app: AppHandle) -> Result<(), String> {
+fn remove_in(dir: &Path) -> Result<(), String> {
     CANCEL.store(true, Ordering::SeqCst);
     let _guard = EMBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = models_dir(&app)?;
     if dir.join(MODEL_DIR).exists() {
         fs::remove_dir_all(dir.join(MODEL_DIR)).map_err(|e| format!("Couldn't remove the model: {e}"))?;
     }
-    let _ = fs::remove_file(cache_path(&dir));
+    let _ = fs::remove_file(cache_path(dir));
     // Windows can't delete a DLL that's loaded; it's tiny, leave it until next launch.
     let _ = fs::remove_dir_all(dir.join(RUNTIME_DIR));
     Ok(())
+}
+
+/// Delete the model, runtime and cached vectors (Settings → Discovery).
+#[tauri::command(async)]
+pub fn embedder_remove(app: AppHandle) -> Result<(), String> {
+    remove_in(&models_dir(&app)?)
 }
 
 // ─── Vector cache ───────────────────────────────────────────────────────────
@@ -603,5 +623,196 @@ mod tests {
             assert!(a.url.contains("/resolve/daa72c5"), "{} must be pinned to a revision", a.name);
             assert_eq!(a.sha256.len(), 64);
         }
+    }
+
+    fn temp_embedder_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "toki-embedder-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn serve_once(payload: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::from_data(payload));
+            }
+        });
+        (format!("http://127.0.0.1:{port}/asset"), handle)
+    }
+
+    #[test]
+    fn download_verifies_size_sha256_cancellation_and_cleans_part() {
+        let _serial = TEST_EMBEDDER.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_embedder_dir("download");
+        let data = b"hello onnx runtime payload".to_vec();
+        let digest = hex(&Sha256::digest(&data));
+
+        // 1. Valid download succeeds, reports bytes, and leaves no .part file.
+        CANCEL.store(false, Ordering::SeqCst);
+        let (url, handle) = serve_once(data.clone());
+        let dest = dir.join("ok.bin");
+        let part = PathBuf::from(format!("{}.part", dest.display()));
+        let mut seen = 0u64;
+        download_asset(&url, "ok.bin", data.len() as u64, &digest, &dest, &mut |n| seen += n).unwrap();
+        handle.join().unwrap();
+        assert_eq!(seen, data.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert!(!part.exists());
+
+        // 2. Size mismatch fails and removes .part.
+        CANCEL.store(false, Ordering::SeqCst);
+        let (url, handle) = serve_once(data.clone());
+        let bad_size_dest = dir.join("bad-size.bin");
+        let bad_size_part = PathBuf::from(format!("{}.part", bad_size_dest.display()));
+        let err = download_asset(&url, "bad-size.bin", data.len() as u64 + 1, &digest, &bad_size_dest, &mut |_| {})
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("didn't match"), "{err}");
+        assert!(!bad_size_dest.exists());
+        assert!(!bad_size_part.exists());
+
+        // 3. SHA-256 mismatch (same size) fails and removes .part.
+        CANCEL.store(false, Ordering::SeqCst);
+        let (url, handle) = serve_once(data.clone());
+        let bad_hash_dest = dir.join("bad-hash.bin");
+        let bad_hash_part = PathBuf::from(format!("{}.part", bad_hash_dest.display()));
+        let wrong_hash = "0".repeat(64);
+        let err = download_asset(&url, "bad-hash.bin", data.len() as u64, &wrong_hash, &bad_hash_dest, &mut |_| {})
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("didn't match"), "{err}");
+        assert!(!bad_hash_dest.exists());
+        assert!(!bad_hash_part.exists());
+
+        // 4. Cancellation aborts and removes .part.
+        CANCEL.store(false, Ordering::SeqCst);
+        embedder_cancel();
+        let (url, handle) = serve_once(data.clone());
+        let cancel_dest = dir.join("cancelled.bin");
+        let cancel_part = PathBuf::from(format!("{}.part", cancel_dest.display()));
+        let err = download_asset(&url, "cancelled.bin", data.len() as u64, &digest, &cancel_dest, &mut |_| {})
+            .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err, "Download cancelled");
+        assert!(!cancel_dest.exists());
+        assert!(!cancel_part.exists());
+        CANCEL.store(false, Ordering::SeqCst);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_lib_unpacks_tgz_and_zip_and_reports_missing_entries() {
+        let dir = temp_embedder_dir("extract");
+        let lib_bytes = b"fake-onnxruntime-binary";
+
+        // Build a .tar.gz archive.
+        let tgz_path = dir.join("ort.tgz");
+        {
+            let f = fs::File::create(&tgz_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(lib_bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, "ort/lib/libonnxruntime.so", &lib_bytes[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let out_tgz = dir.join("libonnxruntime.so");
+        extract_lib(&tgz_path, "ort/lib/libonnxruntime.so", &out_tgz).unwrap();
+        assert_eq!(fs::read(&out_tgz).unwrap(), lib_bytes);
+
+        let missing_tgz = dir.join("missing-tgz.so");
+        let err = extract_lib(&tgz_path, "ort/lib/nope.so", &missing_tgz).unwrap_err();
+        assert!(err.contains("missing from archive"), "{err}");
+        assert!(!missing_tgz.exists());
+
+        // Build a .zip archive.
+        let zip_path = dir.join("ort.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(f);
+            writer
+                .start_file("ort/lib/onnxruntime.dll", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(lib_bytes).unwrap();
+            writer.finish().unwrap();
+        }
+        let out_zip = dir.join("onnxruntime.dll");
+        extract_lib(&zip_path, "ort/lib/onnxruntime.dll", &out_zip).unwrap();
+        assert_eq!(fs::read(&out_zip).unwrap(), lib_bytes);
+
+        let missing_zip = dir.join("missing-zip.dll");
+        let err = extract_lib(&zip_path, "ort/lib/nope.dll", &missing_zip).unwrap_err();
+        assert!(err.contains("Couldn't unpack ONNX Runtime"), "{err}");
+        assert!(!missing_zip.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_remove_cancel_and_embed_cache_hit() {
+        let _serial = TEST_EMBEDDER.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_embedder_dir("commands");
+        CANCEL.store(false, Ordering::SeqCst);
+
+        // Empty directory: not installed.
+        let initial = status_in(&dir);
+        if let Ok(rt) = runtime() {
+            assert!(initial.supported);
+            assert!(!initial.installed);
+            assert!(initial.download_bytes > 0);
+
+            // Populate expected model files (sparse with matching lengths) and runtime lib.
+            fs::create_dir_all(dir.join(MODEL_DIR)).unwrap();
+            for a in MODEL_FILES {
+                let f = fs::File::create(dir.join(MODEL_DIR).join(a.name)).unwrap();
+                f.set_len(a.size).unwrap();
+            }
+            fs::create_dir_all(dir.join(RUNTIME_DIR)).unwrap();
+            fs::write(dir.join(RUNTIME_DIR).join(rt.lib), b"rt").unwrap();
+
+            let ready = status_in(&dir);
+            assert!(ready.installed);
+            assert_eq!(ready.download_bytes, 0);
+        }
+
+        // Pre-seed vector cache and verify embed() returns cached vectors with 0 progress calls.
+        let texts = vec!["title: Frieren | text: elf mage".to_string(), "title: K-On! | text: tea".to_string()];
+        let mut cache = Cache::default();
+        cache.insert(text_key(&texts[0]), vec![1.5; DIM]);
+        cache.insert(text_key(&texts[1]), vec![-2.25; DIM]);
+        cache.save(&cache_path(&dir)).unwrap();
+
+        let mut progress_calls = 0usize;
+        let bytes = embed(&dir, &texts, &mut |_| progress_calls += 1).unwrap();
+        assert_eq!(progress_calls, 0);
+        assert_eq!(bytes.len(), texts.len() * DIM * 4);
+        let first_val = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let second_val = f32::from_le_bytes(bytes[DIM * 4..DIM * 4 + 4].try_into().unwrap());
+        assert_eq!(first_val, 1.5);
+        assert_eq!(second_val, -2.25);
+
+        // Cancel sets CANCEL, and remove_in deletes model, runtime, and cache file.
+        embedder_cancel();
+        assert!(CANCEL.load(Ordering::SeqCst));
+        remove_in(&dir).unwrap();
+        assert!(!dir.join(MODEL_DIR).exists());
+        assert!(!dir.join(RUNTIME_DIR).exists());
+        assert!(!cache_path(&dir).exists());
+        CANCEL.store(false, Ordering::SeqCst);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
