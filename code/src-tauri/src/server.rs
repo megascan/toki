@@ -24,7 +24,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
@@ -594,6 +594,15 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
             let _guard = RESUME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             Ok(read_resume_value(player_store()?.get(&key)))
         }
+        "resume_get_many" => {
+            let media_ids: Vec<u64> = arg(&args, "mediaIds")?;
+            if media_ids.is_empty() {
+                return Ok(Value::Object(serde_json::Map::new()));
+            }
+            let _guard = RESUME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let store = player_store()?;
+            Ok(resume_many_from(profile_id, &media_ids, |key| store.get(key)))
+        }
         "resume_set" => {
             let key = resume_key(profile_id, arg(&args, "mediaId")?);
             let _guard = RESUME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -706,6 +715,26 @@ fn apply_resume_write(
     }
 }
 
+fn resume_many_from<F>(profile_id: u64, media_ids: &[u64], mut get: F) -> Value
+where
+    F: FnMut(&str) -> Option<Value>,
+{
+    let mut seen = HashSet::with_capacity(media_ids.len());
+    let mut out = serde_json::Map::new();
+    for &id in media_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let key = resume_key(profile_id, id);
+        if let Some(val) = get(&key) {
+            if normalize_resume_point(&val).is_some() {
+                out.insert(id.to_string(), val);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 fn player_store() -> Result<Arc<tauri_plugin_store::Store<tauri::Wry>>, String> {
     APP.get().ok_or("app not ready")?.store(PLAYER_STORE).map_err(|e| e.to_string())
 }
@@ -799,6 +828,42 @@ mod tests {
     }
 
     #[test]
+    fn resume_many_empty_skips_lookups() {
+        let mut calls = 0;
+        let out = resume_many_from(7, &[], |_| {
+            calls += 1;
+            Some(json!({ "episode": 1, "at": 100 }))
+        });
+        assert_eq!(out, json!({}));
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn resume_many_deduplicates_isolates_profile_and_skips_missing() {
+        let store: HashMap<String, Value> = HashMap::from([
+            (resume_key(7, 10), json!({ "episode": 2, "at": 420, "duration": 1440, "updatedAt": 1 })),
+            (resume_key(7, 20), Value::Null),
+            (resume_key(8, 10), json!({ "episode": 9, "at": 900, "duration": 1440, "updatedAt": 2 })),
+            (resume_key(8, 30), json!({ "episode": 4, "at": 300, "duration": 1440, "updatedAt": 3 })),
+        ]);
+        let mut requested_keys = Vec::new();
+        let out = resume_many_from(7, &[10, 20, 10, 30, 40, 20], |k| {
+            requested_keys.push(k.to_string());
+            store.get(k).cloned()
+        });
+        assert_eq!(
+            out,
+            json!({
+                "10": { "episode": 2, "at": 420, "duration": 1440, "updatedAt": 1 }
+            })
+        );
+        assert_eq!(
+            requested_keys,
+            vec!["resume:7:10", "resume:7:20", "resume:7:30", "resume:7:40"]
+        );
+    }
+
+    #[test]
     fn keys_compare() {
         assert!(same_key("abc", "abc"));
         assert!(!same_key("abc", "abd"));
@@ -852,6 +917,30 @@ mod tests {
             500,
             "only allowlisted commands"
         );
+        assert_eq!(
+            status(ureq::post(&format!("{base}/api/invoke/resume_get_many")).send_string(r#"{"mediaIds":[1,2]}"#)),
+            401,
+            "resume_get_many requires pairing key"
+        );
+        assert_eq!(
+            status(
+                ureq::post(&format!("{base}/api/invoke/resume_get_many"))
+                    .set("X-Toki-Key", "nope")
+                    .send_string(r#"{"mediaIds":[1,2]}"#)
+            ),
+            401,
+            "resume_get_many rejects invalid pairing key"
+        );
+        let empty_resumes: Value = serde_json::from_str(
+            &ureq::post(&format!("{base}/api/invoke/resume_get_many"))
+                .set("X-Toki-Key", &key)
+                .send_string(r#"{"mediaIds":[]}"#)
+                .unwrap()
+                .into_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty_resumes, json!({}));
 
         // Unpaired devices see the profile list, but can't claim a local profile or an unknown one.
         server_set_profiles(vec![
@@ -923,12 +1012,22 @@ mod tests {
         // Older delete does not overwrite newer write.
         assert!(apply_resume_write(Some(&stored), Some(&Value::Null), Some(&json!(1500))).unwrap().is_none());
 
-        // Newer delete writes a tombstone that is transparent to resume_get.
+        // Newer delete writes a tombstone that is transparent to resume_get and resume_get_many.
         let tomb = apply_resume_write(Some(&stored), Some(&Value::Null), Some(&json!(3000)))
             .unwrap()
             .expect("tombstone");
         assert_eq!(tomb["deleted"], json!(true));
         assert_eq!(read_resume_value(Some(tomb.clone())), Value::Null);
+        assert_eq!(
+            resume_many_from(7, &[10, 20], |k| {
+                if k == resume_key(7, 10) {
+                    Some(tomb.clone())
+                } else {
+                    Some(p1.clone())
+                }
+            }),
+            json!({ "20": p1 })
+        );
 
         // Older or same-timestamp write cannot resurrect a deleted entry.
         let stale_after_del = json!({ "episode": 2, "at": 200, "duration": 1440, "updatedAt": 2500 });
