@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Settings2 } from "lucide-react";
 import { TOUCH_QUERY, useMediaQuery } from "@/lib/media-query";
 import { cn } from "@/lib/utils";
@@ -51,7 +51,7 @@ const speedText = (r: number) => (r === 1 ? "Normal" : `${r}×`);
  * On touch devices it's a bottom sheet instead: a phone-sized player is too
  * short to hold the popover, and sheet rows are thumb-sized.
  */
-export function PlaybackMenu({
+export const PlaybackMenu = memo(function PlaybackMenu({
   quality,
   qualityLabel,
   onQuality,
@@ -227,7 +227,7 @@ export function PlaybackMenu({
       ) : null}
     </div>
   );
-}
+});
 
 function Row({ label, value, onClick }: { label: string; value: string; onClick: () => void }) {
   return (
