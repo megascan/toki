@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, Download, FolderOpen, Loader2, Upload } from "lucide-react";
+import { ScrollRegion } from "@/components/ScrollRegion";
 import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
 import { useAllEntries } from "@/lib/anilist/hooks";
 import type { MediaListEntry } from "@/lib/anilist/types";
@@ -389,13 +390,15 @@ export function UploadProgress({ state, onDismiss }: { state: UploadState; onDis
       {state.failed.length ? (
         <details className="rounded-md border border-border bg-bg px-3 py-2 text-xs">
           <summary className="cursor-pointer text-text-secondary">Couldn't upload {plural(state.failed.length, "show")}</summary>
-          <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
-            {state.failed.map((f, i) => (
-              <li key={i} className="text-text-muted">
-                <span className="text-text">{f.title}</span> — {f.error}
-              </li>
-            ))}
-          </ul>
+          <ScrollRegion aria-label="Failed uploads" className="mt-2 max-h-40 overflow-y-auto rounded">
+            <ul className="space-y-1">
+              {state.failed.map((f, i) => (
+                <li key={i} className="text-text-muted">
+                  <span className="text-text">{f.title}</span> — {f.error}
+                </li>
+              ))}
+            </ul>
+          </ScrollRegion>
         </details>
       ) : null}
       {running ? (
