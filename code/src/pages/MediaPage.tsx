@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { Link, useParams } from "@tanstack/react-router";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import {
@@ -44,6 +44,7 @@ import { ListCard } from "@/components/show/ListCard";
 import { CastShelf, DetailsCard, RecommendedShelf, RelatedShelf, SourceCard } from "@/components/show/ShowExtras";
 import { ShowHero } from "@/components/show/ShowHero";
 import { useAuth } from "@/lib/auth-context";
+import { useFocusRestore } from "@/lib/focus";
 import { toast } from "@/lib/toast";
 
 /** Episodes of the show's direct anime prequel, for matching a provider listing that merges both. */
@@ -100,6 +101,13 @@ export function MediaPage() {
   const saveResume = useSetResume();
   const resumeRef = useRef<ResumePoint | null>(resume);
   resumeRef.current = resume;
+  const playButtonRef = useRef<HTMLButtonElement>(null);
+  const nowPlayingCloseRef = useRef<HTMLButtonElement>(null);
+
+  useFocusRestore(Boolean(embed), {
+    initialFocusRef: nowPlayingCloseRef,
+    fallbackFocusRef: playButtonRef,
+  });
 
   const media = mediaQuery.data;
   const entry = entryQuery.data;
@@ -585,6 +593,7 @@ export function MediaPage() {
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2.5">
         <button
+          ref={playButtonRef}
           type="button"
           disabled={playBusy || notOut}
           onClick={() => void onPlay(episode)}
@@ -711,6 +720,7 @@ export function MediaPage() {
             busy={busy || playBusy}
             hasNext={embed.episode + 1 <= maxReleased}
             message={playMsg}
+            closeButtonRef={nowPlayingCloseRef}
             onMarkWatched={() => void markPlayedWatched(embed.episode)}
             onNext={() => void onPlayNext(embed.episode)}
             onClose={() => void onStop()}
@@ -795,6 +805,7 @@ function NowPlaying({
   busy,
   hasNext,
   message,
+  closeButtonRef,
   onMarkWatched,
   onNext,
   onClose,
@@ -806,6 +817,7 @@ function NowPlaying({
   busy: boolean;
   hasNext: boolean;
   message: string | null;
+  closeButtonRef?: Ref<HTMLButtonElement>;
   onMarkWatched: () => void;
   onNext: () => void;
   onClose: () => void;
@@ -851,6 +863,7 @@ function NowPlaying({
             </button>
           ) : null}
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             className="inline-flex h-10 items-center gap-1.5 rounded-md px-3 text-sm font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text"

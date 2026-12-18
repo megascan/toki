@@ -37,6 +37,7 @@ import { useAllEntries, useCatalogue } from "@/lib/anilist/hooks";
 import type { Media, MediaListEntry } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { useListedMap } from "@/lib/discover/hooks";
+import { isModalOpen } from "@/lib/focus";
 import { PAGES, pageRank } from "@/lib/search-pages";
 import { suggestFilters, type SuggestionKind } from "@/lib/search-suggest";
 import { cn } from "@/lib/utils";
@@ -132,6 +133,7 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
   // `/` and Ctrl/⌘+K focus the field from anywhere (not while typing elsewhere).
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (isModalOpen()) return;
       const k = (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k";
       const slash = e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey;
       if (!k && !slash) return;

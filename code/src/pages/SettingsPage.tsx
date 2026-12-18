@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Compass, Eye, HardDrive, Info, MonitorPlay, Smartphone, UserRound, type LucideIcon } from "lucide-react";
 import { ANILIST_CLIENT_ID, ANILIST_REDIRECT_URI } from "@/lib/anilist/auth";
@@ -12,6 +12,7 @@ import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
 import { PageHeader } from "@/components/PageHeader";
 import { PinField } from "@/components/PinField";
 import { webviewCanPlayStreams } from "@/lib/codecs";
+import { useInlineFlowFocus } from "@/lib/focus";
 import { setPrefs, usePrefs } from "@/lib/prefs";
 import { MAX_NAME_LENGTH, PIN_LENGTH, renameProfile, setProfilePin, verifyProfilePin } from "@/lib/profiles";
 import {
@@ -293,6 +294,15 @@ function LocalProfileGroup() {
   const { activeProfile } = useAuth();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const renameBtnRef = useRef<HTMLButtonElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+
+  useInlineFlowFocus(editing, {
+    onDismiss: () => setEditing(false),
+    initialFocusRef: nameInputRef,
+    fallbackFocusRef: renameBtnRef,
+  });
+
   if (!activeProfile) return null;
 
   return (
@@ -311,10 +321,10 @@ function LocalProfileGroup() {
             }}
           >
             <input
+              ref={nameInputRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               maxLength={MAX_NAME_LENGTH}
-              autoFocus
               aria-label="Profile name"
               className="toki-field h-9 min-w-0 flex-1"
             />
@@ -335,6 +345,7 @@ function LocalProfileGroup() {
               </div>
             </div>
             <button
+              ref={renameBtnRef}
               type="button"
               onClick={() => {
                 setDraft(activeProfile.name);
@@ -360,6 +371,16 @@ function LocalProfileGroup() {
 function DeleteLocalRow({ name, onDelete }: { name: string; onDelete: () => Promise<void> }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const deleteBtnRef = useRef<HTMLButtonElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+
+  useInlineFlowFocus(confirming, {
+    onDismiss: () => setConfirming(false),
+    initialFocusRef: cancelBtnRef,
+    fallbackFocusRef: deleteBtnRef,
+    disabled: busy,
+  });
+
   return (
     <SettingsRow
       label="Delete this profile"
@@ -382,12 +403,13 @@ function DeleteLocalRow({ name, onDelete }: { name: string; onDelete: () => Prom
           >
             Delete for good
           </button>
-          <button type="button" onClick={() => setConfirming(false)} disabled={busy} className="toki-btn h-8 text-xs">
+          <button ref={cancelBtnRef} type="button" onClick={() => setConfirming(false)} disabled={busy} className="toki-btn h-8 text-xs">
             Cancel
           </button>
         </div>
       ) : (
         <button
+          ref={deleteBtnRef}
           type="button"
           onClick={() => setConfirming(true)}
           className="toki-btn h-8 text-xs hover:border-error/40 hover:text-error"
@@ -413,9 +435,10 @@ function ProfileLockGroup() {
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  if (!activeProfile) return null;
-  const id = activeProfile.id;
-  const locked = Boolean(activeProfile.pin);
+  const pinInputRef = useRef<HTMLInputElement>(null);
+  const primaryPinBtnRef = useRef<HTMLButtonElement>(null);
+  const removePinBtnRef = useRef<HTMLButtonElement>(null);
+  const lastTriggerRef = useRef<"set" | "change" | "remove">("set");
 
   const go = (next: LockStep) => {
     setStep(next);
@@ -423,6 +446,18 @@ function ProfileLockGroup() {
     setError(null);
     setNotice(null);
   };
+
+  useInlineFlowFocus(step.kind !== "idle", {
+    onDismiss: () => go({ kind: "idle" }),
+    initialFocusRef: pinInputRef,
+    getFallbackFocus: () =>
+      (lastTriggerRef.current === "remove" ? removePinBtnRef.current : null) ?? primaryPinBtnRef.current,
+    fallbackFocusRef: primaryPinBtnRef,
+  });
+
+  if (!activeProfile) return null;
+  const id = activeProfile.id;
+  const locked = Boolean(activeProfile.pin);
 
   async function onComplete(value: string) {
     if (step.kind === "current") {
@@ -479,15 +514,39 @@ function ProfileLockGroup() {
       >
         {prompt ? null : locked ? (
           <div className="flex gap-2">
-            <button type="button" onClick={() => go({ kind: "current", then: "change" })} className="toki-btn h-8 text-xs">
+            <button
+              ref={primaryPinBtnRef}
+              type="button"
+              onClick={() => {
+                lastTriggerRef.current = "change";
+                go({ kind: "current", then: "change" });
+              }}
+              className="toki-btn h-8 text-xs"
+            >
               Change PIN
             </button>
-            <button type="button" onClick={() => go({ kind: "current", then: "remove" })} className="toki-btn h-8 text-xs">
+            <button
+              ref={removePinBtnRef}
+              type="button"
+              onClick={() => {
+                lastTriggerRef.current = "remove";
+                go({ kind: "current", then: "remove" });
+              }}
+              className="toki-btn h-8 text-xs"
+            >
               Remove PIN
             </button>
           </div>
         ) : (
-          <button type="button" onClick={() => go({ kind: "new" })} className="toki-btn h-8 text-xs">
+          <button
+            ref={primaryPinBtnRef}
+            type="button"
+            onClick={() => {
+              lastTriggerRef.current = "set";
+              go({ kind: "new" });
+            }}
+            className="toki-btn h-8 text-xs"
+          >
             Set a PIN
           </button>
         )}
@@ -497,6 +556,7 @@ function ProfileLockGroup() {
           <p className="text-sm text-text">{prompt}</p>
           <PinField
             key={step.kind}
+            inputRef={pinInputRef}
             label={prompt}
             value={pin}
             onChange={(v) => {

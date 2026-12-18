@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useRef, type ComponentPropsWithRef, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -100,7 +100,7 @@ export function PrimaryButton({
   children,
   className,
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement>) {
+}: ComponentPropsWithRef<"button">) {
   return (
     <button
       type="button"
@@ -119,7 +119,7 @@ export function SecondaryButton({
   children,
   className,
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement>) {
+}: ComponentPropsWithRef<"button">) {
   return (
     <button
       type="button"
@@ -135,7 +135,7 @@ export function SecondaryButton({
 }
 
 /** Low-emphasis text action ("Not now", "Cancel"). */
-export function GhostButton({ children, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement>) {
+export function GhostButton({ children, className, ...props }: ComponentPropsWithRef<"button">) {
   return (
     <button
       type="button"

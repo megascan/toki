@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type Ref } from "react";
 import { PIN_LENGTH } from "@/lib/profiles";
 import { cn } from "@/lib/utils";
 
@@ -14,6 +14,7 @@ export function PinField({
   autoFocus = false,
   invalid = false,
   disabled = false,
+  inputRef,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -22,17 +23,24 @@ export function PinField({
   autoFocus?: boolean;
   invalid?: boolean;
   disabled?: boolean;
+  inputRef?: Ref<HTMLInputElement>;
 }) {
-  const ref = useRef<HTMLInputElement | null>(null);
+  const localRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
-    if (autoFocus && !disabled) ref.current?.focus();
+    if (autoFocus && !disabled) localRef.current?.focus();
   }, [autoFocus, disabled]);
+
+  function setRefs(el: HTMLInputElement | null) {
+    localRef.current = el;
+    if (typeof inputRef === "function") inputRef(el);
+    else if (inputRef && "current" in inputRef) inputRef.current = el;
+  }
 
   return (
     <label className="group relative block w-fit cursor-text">
       <span className="sr-only">{label}</span>
       <input
-        ref={ref}
+        ref={setRefs}
         type="password"
         inputMode="numeric"
         autoComplete="off"

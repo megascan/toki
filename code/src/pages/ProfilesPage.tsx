@@ -3,12 +3,13 @@
  * when more than one person uses this Toki, and from the sidebar's switch
  * button. A profile is an AniList account, or a local one (lib/profiles.ts).
  */
-import { useState } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { Check, HardDrive, Lock, Pencil, Plus, X } from "lucide-react";
 import tokiMark from "@/assets/toki.svg";
 import { PinField } from "@/components/PinField";
 import { useAuth } from "@/lib/auth-context";
+import { isModalOpen, useFocusRestore, useInlineFlowFocus } from "@/lib/focus";
 import { isLocalProfile, verifyProfilePin, type Profile } from "@/lib/profiles";
 import { inRemote } from "@/lib/remote";
 import { cn } from "@/lib/utils";
@@ -24,9 +25,45 @@ export function ProfilesPage() {
   const [error, setError] = useState<string | null>(null);
   // A locked profile asks for its PIN first — to open it, or to remove it.
   const [unlocking, setUnlocking] = useState<{ profile: Profile; then: "open" | "remove" } | null>(null);
+  const tileRefs = useRef(new Map<number, HTMLButtonElement>());
+  const lastProfileIdRef = useRef<number | null>(null);
+  const lastProfileIndexRef = useRef(0);
+  const cancelRemoveRef = useRef<HTMLButtonElement>(null);
+  const manageBtnRef = useRef<HTMLButtonElement>(null);
+
+  function getTileFallback(): HTMLElement | null {
+    const id = lastProfileIdRef.current;
+    if (id != null) {
+      const exact = tileRefs.current.get(id);
+      if (exact?.isConnected) return exact;
+    }
+    if (profiles.length > 0) {
+      const idx = Math.min(lastProfileIndexRef.current, profiles.length - 1);
+      const next = tileRefs.current.get(profiles[idx].id);
+      if (next?.isConnected) return next;
+    }
+    return manageBtnRef.current;
+  }
+
+  useInlineFlowFocus(Boolean(confirming), {
+    onDismiss: () => setConfirming(null),
+    initialFocusRef: cancelRemoveRef,
+    getFallbackFocus: getTileFallback,
+    fallbackFocusRef: manageBtnRef,
+    disabled: busy,
+  });
+
+  useFocusRestore(Boolean(unlocking), {
+    getFallbackFocus: getTileFallback,
+    fallbackFocusRef: manageBtnRef,
+    // When unlocking succeeds into the removal confirmation, let the alertdialog take focus.
+    restoreOnClose: !confirming,
+  });
 
   function onTile(p: Profile) {
     setError(null);
+    lastProfileIdRef.current = p.id;
+    lastProfileIndexRef.current = Math.max(0, profiles.findIndex((item) => item.id === p.id));
     if (managing) {
       if (p.pin) setUnlocking({ profile: p, then: "remove" });
       else setConfirming(p);
@@ -101,6 +138,10 @@ export function ProfilesPage() {
                 active={p.id === activeProfile?.id}
                 managing={managing}
                 disabled={busy}
+                buttonRef={(el) => {
+                  if (el) tileRefs.current.set(p.id, el);
+                  else tileRefs.current.delete(p.id);
+                }}
                 onClick={() => onTile(p)}
               />
             </li>
@@ -123,11 +164,16 @@ export function ProfilesPage() {
         </ul>
 
         {confirming ? (
-          <div className="toki-step-in w-full max-w-md space-y-3 rounded-lg border border-border bg-surface p-4" role="alertdialog" aria-labelledby="remove-title">
+          <div
+            className="toki-step-in w-full max-w-md space-y-3 rounded-lg border border-border bg-surface p-4"
+            role="alertdialog"
+            aria-labelledby="remove-title"
+            aria-describedby="remove-desc"
+          >
             <p id="remove-title" className="text-sm font-semibold">
               Remove {confirming.name}?
             </p>
-            <p className="text-[13px] text-text-secondary">
+            <p id="remove-desc" className="text-[13px] text-text-secondary">
               {isLocalProfile(confirming)
                 ? `${confirming.name}'s list only exists on this computer, so this deletes it for good — along with their picks and preferences. To keep a copy, export it first from Settings → Account.`
                 : "Signs them out of Toki and clears their picks and preferences on this computer. Their AniList list isn't touched — they can add themselves back anytime."}
@@ -137,7 +183,7 @@ export function ProfilesPage() {
               <PrimaryButton onClick={() => void remove(confirming)} disabled={busy} className="h-9">
                 {isLocalProfile(confirming) ? "Delete profile and list" : "Remove"}
               </PrimaryButton>
-              <GhostButton onClick={() => setConfirming(null)} disabled={busy} className="h-9">
+              <GhostButton ref={cancelRemoveRef} onClick={() => setConfirming(null)} disabled={busy} className="h-9">
                 Cancel
               </GhostButton>
             </div>
@@ -148,6 +194,7 @@ export function ProfilesPage() {
 
         <div className="flex gap-2">
           <SecondaryButton
+            ref={manageBtnRef}
             onClick={() => {
               setManaging((m) => !m);
               setConfirming(null);
@@ -176,16 +223,19 @@ export function ProfileTile({
   active,
   managing,
   disabled,
+  buttonRef,
   onClick,
 }: {
   profile: Profile;
   active: boolean;
   managing: boolean;
   disabled: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
   onClick: () => void;
 }) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onClick}
       disabled={disabled}
@@ -261,6 +311,18 @@ function PinPrompt({
   const [pin, setPin] = useState("");
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (checking) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape" || isModalOpen()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCancel();
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [checking, onCancel]);
 
   async function check(value: string) {
     setChecking(true);
