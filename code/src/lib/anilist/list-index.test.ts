@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "vitest";
 import { STATUS_ORDER, deriveListIndex, type AnimeListsData, type DerivedListIndex } from "./list-index.ts";
 import type { Media, MediaListEntry, MediaListGroup, MediaListStatus } from "./types.ts";
 
