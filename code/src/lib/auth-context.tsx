@@ -12,9 +12,11 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   clearLegacyToken,
+  clearPendingOAuthLogin,
   clearStoredToken,
   getLegacyToken,
   getStoredToken,
+  parseDeepLinkOAuthCallback,
   parseOAuthCallback,
   setStoredToken,
   tokenUserId,
@@ -61,7 +63,7 @@ type AuthState = {
   /** Sign a profile out of Toki and forget its local data. */
   removeProfile: (id: number) => Promise<void>;
   /** Sign in from a toki:// callback (or pasted token): adds or refreshes that person's profile and switches to it. */
-  ingestOAuthCallback: (raw: string) => Promise<boolean>;
+  ingestOAuthCallback: (raw: string, options?: { source?: "deep-link" | "manual" }) => Promise<boolean>;
   /** Make a local (no-account) profile and switch to it. Returns its id. */
   createLocalProfile: (name: string) => Promise<number>;
 };
@@ -212,9 +214,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [session, viewerQuery.isError, viewerQuery.error, setSession]);
 
   const ingestOAuthCallback = useCallback(
-    async (raw: string) => {
-      const next = parseOAuthCallback(raw);
+    async (raw: string, options?: { source?: "deep-link" | "manual" }) => {
+      const source = options?.source ?? "deep-link";
+      const next = source === "manual" ? parseOAuthCallback(raw) : parseDeepLinkOAuthCallback(raw);
       if (!next) return false;
+      clearPendingOAuthLogin();
       setSignInError(null);
       let who: Viewer;
       try {

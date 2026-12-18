@@ -17,7 +17,7 @@ import { ServerProfilesSync } from "@/components/DevicesSettings";
 import { RemoteGate } from "@/components/RemoteGate";
 import { inTauri } from "@/lib/secrets";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
-import { parseOAuthCallback } from "@/lib/anilist/auth";
+import { parseDeepLinkOAuthCallback } from "@/lib/anilist/auth";
 import { usePrefs } from "@/lib/prefs";
 import { isLocalProfile } from "@/lib/profiles";
 import {
@@ -68,16 +68,18 @@ function DeepLinkBridge() {
         const { onOpenUrl, getCurrent } = await import("@tauri-apps/plugin-deep-link");
         const handle = async (urls: string[]) => {
           for (const url of urls) {
-            if (parseOAuthCallback(url)) {
-              await ingestOAuthCallback(url);
+            if (parseDeepLinkOAuthCallback(url)) {
+              await ingestOAuthCallback(url, { source: "deep-link" });
             }
           }
         };
         const current = await getCurrent();
         if (!cancelled && current?.length) await handle(current);
-        unlisten = await onOpenUrl((urls) => {
+        const stop = await onOpenUrl((urls) => {
           void handle(urls);
         });
+        if (cancelled) stop();
+        else unlisten = stop;
       } catch {
         // Browser-only Vite: deep links unavailable.
       }
