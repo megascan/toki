@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "test": "node --import ./tests/register-loader.mjs --test \"src/**/*.test.ts\" \"tests/**/*.test.ts\"",
     "tauri": "tauri",
     "release": "bash scripts/release.sh"
   },
