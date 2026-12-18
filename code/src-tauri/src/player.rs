@@ -8,10 +8,11 @@
 //! See docs/player-ani-cli.md.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // ─── Probe ──────────────────────────────────────────────────────────────────
@@ -761,7 +762,7 @@ enum ProviderKind {
     Miruro,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Provider {
     kind: ProviderKind,
     base: String,
@@ -996,19 +997,53 @@ fn parse_miruro_search(page: &str) -> Vec<SearchHit> {
     out
 }
 
-fn installed_provider(ani_cli_path: Option<&str>) -> Result<Provider, String> {
+const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type ProviderCacheMap = HashMap<Option<String>, (Instant, Provider)>;
+
+fn provider_cache() -> &'static Mutex<ProviderCacheMap> {
+    static CACHE: OnceLock<Mutex<ProviderCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn provider_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(10))
+            .max_idle_connections_per_host(10)
+            .build()
+    })
+}
+
+fn installed_provider_with_ttl(ani_cli_path: Option<&str>, ttl: Duration) -> Result<Provider, String> {
+    let key = ani_cli_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let cache = provider_cache();
+    let cached = cache.lock().ok().and_then(|c| c.get(&key).cloned());
+    if let Some((at, provider)) = cached {
+        if at.elapsed() < ttl {
+            return Ok(provider);
+        }
+    }
     let ani = resolve_ani_cli(ani_cli_path)?;
     let script = std::fs::read_to_string(&ani).map_err(|e| format!("Couldn't read ani-cli: {e}"))?;
-    provider_from_script(&script)
+    let provider = provider_from_script(&script)?;
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, (Instant::now(), provider.clone()));
+    }
+    Ok(provider)
+}
+
+fn installed_provider(ani_cli_path: Option<&str>) -> Result<Provider, String> {
+    installed_provider_with_ttl(ani_cli_path, PROVIDER_CACHE_TTL)
 }
 
 fn provider_fetch(provider: &Provider, path: &str, query: Option<(&str, &str)>) -> Result<String, String> {
     let url = format!("{}{}", provider.base, path);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .user_agent(&provider.agent)
-        .build();
-    let mut req = agent.get(&url);
+    let mut req = provider_agent().get(&url).set("User-Agent", &provider.agent);
     if let Some((k, v)) = query {
         req = req.query(k, v);
     }
@@ -1303,6 +1338,22 @@ fn miruro_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> 
     Ok(ListingInfo { aired: parse_miruro_aired(&page), seasons: parse_miruro_seasons(&page), episode_count, episodes })
 }
 
+fn hianime_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> {
+    let num = id.rsplit('-').next().unwrap_or("");
+    let page_path = format!("/{id}");
+    let eps_path = format!("/api/theme/episode/list/{num}");
+    let (page_res, eps_res) = std::thread::scope(|s| {
+        let eps = s.spawn(|| provider_fetch(provider, &eps_path, None));
+        let page = provider_fetch(provider, &page_path, None);
+        let eps = eps.join().unwrap_or_else(|_| Err("Episode list thread panicked".into()));
+        (page, eps)
+    });
+    let page = page_res?;
+    let episodes = eps_res.map(|list| parse_episode_list(&list, id)).unwrap_or_default();
+    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
+    Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+}
+
 #[tauri::command(async)]
 pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
     let id = args.id.trim();
@@ -1316,13 +1367,7 @@ pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
     if id.contains('_') {
         return Err("Bad listing id".into());
     }
-    let page = provider_fetch(&provider, &format!("/{id}"), None)?;
-    let num = id.rsplit('-').next().unwrap_or("");
-    let episodes = provider_fetch(&provider, &format!("/api/theme/episode/list/{num}"), None)
-        .map(|list| parse_episode_list(&list, id))
-        .unwrap_or_default();
-    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
-    Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+    hianime_listing(&provider, id)
 }
 
 // ─── Playback session (mpv + IPC) ───────────────────────────────────────────
@@ -2111,6 +2156,254 @@ exit 0
         assert!(json.get("aniCli").is_some());
         assert!(json.get("aniSkip").is_some());
         assert!(json.get("ready").is_some());
+    }
+
+    fn write_test_script(name: &str, body: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("toki-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, body).expect("write test script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("chmod");
+        }
+        path
+    }
+
+    #[test]
+    fn installed_provider_caches_hits_and_expires_after_ttl() {
+        let path = write_test_script(
+            "cache-hit-ttl",
+            "hianime_search() { :; }\nbase_api=\"https://one.example/\"\nagent=\"UA/one\"\n",
+        );
+        let path_str = path.to_string_lossy().into_owned();
+
+        let first = installed_provider(Some(&path_str)).expect("first lookup");
+        assert_eq!(first.base, "https://one.example");
+        assert_eq!(first.agent, "UA/one");
+
+        // Overwrite the script on disk; cached entry should still be returned (even with surrounding spaces).
+        std::fs::write(
+            &path,
+            "hianime_search() { :; }\nbase_api=\"https://two.example/\"\nagent=\"UA/two\"\n",
+        )
+        .expect("overwrite script");
+        let padded = format!("  {path_str}  ");
+        let second = installed_provider(Some(&padded)).expect("cached lookup");
+        assert_eq!(second, first);
+
+        // Once TTL expires, installed_provider refreshes from disk.
+        let refreshed = installed_provider_with_ttl(Some(&path_str), Duration::ZERO).expect("refreshed lookup");
+        assert_eq!(refreshed.base, "https://two.example");
+        assert_eq!(refreshed.agent, "UA/two");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn installed_provider_does_not_cache_errors() {
+        let path = std::env::temp_dir().join(format!("toki-test-{}-err-nocache", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_string_lossy().into_owned();
+
+        // Missing file returns an error and must not be cached.
+        assert!(installed_provider(Some(&path_str)).is_err());
+
+        // Unsupported provider script also returns an error and must not be cached.
+        let path = write_test_script("err-nocache", "allanime_search() { :; }\n");
+        assert!(installed_provider(Some(&path_str)).is_err());
+
+        // Replacing with a valid script immediately succeeds without waiting for TTL.
+        std::fs::write(
+            &path,
+            "hianime_search() { :; }\nbase_api=\"https://ok.example/\"\nagent=\"UA/ok\"\n",
+        )
+        .expect("write valid script");
+        let ok = installed_provider(Some(&path_str)).expect("should succeed immediately");
+        assert_eq!(ok.base, "https://ok.example");
+        assert_eq!(ok.agent, "UA/ok");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn provider_fetch_forwards_user_agent_and_reuses_connections() {
+        let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind mock server"));
+        let addr = server.server_addr().to_ip().expect("tcp addr");
+        let srv = std::sync::Arc::clone(&server);
+
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let req = srv.recv().expect("recv request");
+                let ua = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("User-Agent"))
+                    .map(|h| h.value.as_str().to_string());
+                let remote = req.remote_addr().copied();
+                seen.push((req.url().to_string(), ua, remote));
+                req.respond(tiny_http::Response::from_string("ok")).expect("respond");
+            }
+            seen
+        });
+
+        let provider_a = Provider {
+            kind: ProviderKind::Hianime,
+            base: format!("http://{addr}"),
+            agent: "TokiTestAgent/1.0".into(),
+        };
+        let provider_b = Provider {
+            kind: ProviderKind::Hianime,
+            base: format!("http://{addr}"),
+            agent: "TokiTestAgent/2.0".into(),
+        };
+
+        assert_eq!(provider_fetch(&provider_a, "/first", None).expect("first fetch"), "ok");
+        assert_eq!(provider_fetch(&provider_b, "/second", None).expect("second fetch"), "ok");
+
+        let seen = handle.join().expect("server thread");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "/first");
+        assert_eq!(seen[0].1.as_deref(), Some("TokiTestAgent/1.0"));
+        assert_eq!(seen[1].0, "/second");
+        assert_eq!(seen[1].1.as_deref(), Some("TokiTestAgent/2.0"));
+        assert!(seen[0].2.is_some());
+        assert_eq!(
+            seen[0].2, seen[1].2,
+            "sequential requests to the same host should reuse the pooled TCP connection"
+        );
+    }
+
+    #[test]
+    fn hianime_listing_fetches_page_and_episodes_in_parallel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind mock server"));
+        let addr = server.server_addr().to_ip().expect("tcp addr");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let page_html = r#"<span class="item-head">Aired:</span> <span class="name">Oct 5, 2026 to ?</span>
+<div class="os-list"><a href="https://x/show-42" title="Show S1"><div class="title">Season 1</div></a></div><div class="clearfix"></div>"#;
+        let eps_json = r#"{"html":"<a class=\"ep-item\" data-number=\"1\" href=\"/watch/show-42?ep=10\"><div class=\"ep-name\" title=\"Pilot\"></div></a>"}"#;
+
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let srv = Arc::clone(&server);
+            let cur = Arc::clone(&in_flight);
+            let max = Arc::clone(&max_in_flight);
+            workers.push(std::thread::spawn(move || {
+                let req = srv.recv().expect("recv request");
+                let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                max.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(150));
+                let body = match req.url() {
+                    "/show-42" => page_html,
+                    "/api/theme/episode/list/42" => eps_json,
+                    other => panic!("unexpected path: {other}"),
+                };
+                cur.fetch_sub(1, Ordering::SeqCst);
+                req.respond(tiny_http::Response::from_string(body)).expect("respond");
+            }));
+        }
+
+        let script = write_test_script(
+            "hianime-parallel",
+            &format!("hianime_search() {{ :; }}\nbase_api=\"http://{addr}\"\nagent=\"TokiParallel/1.0\"\n"),
+        );
+        let script_str = script.to_string_lossy().into_owned();
+
+        let started = Instant::now();
+        let info = player_listing(SeasonsArgs {
+            id: "show-42".into(),
+            ani_cli_path: Some(script_str),
+        })
+        .expect("hianime listing");
+        let elapsed = started.elapsed();
+
+        for w in workers {
+            w.join().expect("worker join");
+        }
+        let _ = std::fs::remove_file(&script);
+
+        assert_eq!(info.aired, Some(AiredDate { year: 2026, month: 10, day: Some(5) }));
+        assert_eq!(
+            info.seasons,
+            vec![SeasonLink { id: "show-42".into(), title: "Show S1".into(), label: "Season 1".into() }]
+        );
+        assert_eq!(info.episode_count, Some(1));
+        assert_eq!(info.episodes, vec![EpisodeName { number: "1".into(), title: "Pilot".into() }]);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected both HiAnime requests to run concurrently"
+        );
+        assert!(
+            elapsed < Duration::from_millis(280),
+            "parallel HiAnime fetch took {:?}, expected < 280ms",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn hianime_listing_preserves_page_error_and_episode_fallback() {
+        use std::sync::Arc;
+
+        // Case 1: episode list returns 500 -> falls back to empty episodes, page still succeeds.
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind mock server"));
+        let addr = server.server_addr().to_ip().expect("tcp addr");
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let srv = Arc::clone(&server);
+            workers.push(std::thread::spawn(move || {
+                let req = srv.recv().expect("recv");
+                if req.url() == "/fallback-7" {
+                    req.respond(tiny_http::Response::from_string("Aired: <b>Apr 2009</b>")).expect("respond");
+                } else {
+                    req.respond(tiny_http::Response::from_string("err").with_status_code(500)).expect("respond");
+                }
+            }));
+        }
+        let provider = Provider {
+            kind: ProviderKind::Hianime,
+            base: format!("http://{addr}"),
+            agent: "TokiTest/1.0".into(),
+        };
+        let info = hianime_listing(&provider, "fallback-7").expect("page succeeds despite episode error");
+        for w in workers {
+            w.join().expect("worker join");
+        }
+        assert_eq!(info.aired, Some(AiredDate { year: 2009, month: 4, day: None }));
+        assert!(info.episodes.is_empty());
+        assert_eq!(info.episode_count, None);
+
+        // Case 2: show page returns 500 -> returns Err while still joining episode-list thread cleanly.
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind mock server"));
+        let addr = server.server_addr().to_ip().expect("tcp addr");
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let srv = Arc::clone(&server);
+            workers.push(std::thread::spawn(move || {
+                let req = srv.recv().expect("recv");
+                if req.url() == "/broken-8" {
+                    req.respond(tiny_http::Response::from_string("boom").with_status_code(500)).expect("respond");
+                } else {
+                    req.respond(tiny_http::Response::from_string("{}")).expect("respond");
+                }
+            }));
+        }
+        let provider = Provider {
+            kind: ProviderKind::Hianime,
+            base: format!("http://{addr}"),
+            agent: "TokiTest/1.0".into(),
+        };
+        let err = hianime_listing(&provider, "broken-8").expect_err("page 500 should fail");
+        for w in workers {
+            w.join().expect("worker join");
+        }
+        assert!(err.contains("HTTP 500"), "unexpected error: {err}");
     }
 
     #[test]
