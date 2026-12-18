@@ -3,6 +3,7 @@
  * onboarding keeps a draft, Settings saves on change.
  */
 import { Check, Clapperboard, Disc3, Timer, Tv, type LucideIcon } from "lucide-react";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/RadioGroup";
 import { useAuth } from "@/lib/auth-context";
 import type { AudioPref, FormatPref, TitleLanguage, WatchPrefs } from "@/lib/prefs";
 import { cn } from "@/lib/utils";
@@ -94,16 +95,18 @@ export function WatchPrefsFields({
 
       <fieldset className="space-y-2">
         <legend className="toki-label mb-2">Audio</legend>
-        <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Audio">
+        <RadioGroup
+          value={value.audio}
+          onValueChange={(audio) => onChange({ ...value, audio })}
+          aria-label="Audio"
+          className="grid grid-cols-2 gap-2"
+        >
           {AUDIO.map(({ key, label, hint }) => {
             const selected = value.audio === key;
             return (
-              <button
+              <RadioGroupItem
                 key={key}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => onChange({ ...value, audio: key })}
+                value={key}
                 className={cn(option, selected ? on : off)}
               >
                 <span className="min-w-0">
@@ -111,27 +114,29 @@ export function WatchPrefsFields({
                   <span className="block text-xs text-text-muted">{hint}</span>
                 </span>
                 <Tick shown={selected} />
-              </button>
+              </RadioGroupItem>
             );
           })}
-        </div>
+        </RadioGroup>
       </fieldset>
 
       <fieldset className="space-y-2">
         <legend className="toki-label mb-2">Show titles in</legend>
-        <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Title language">
+        <RadioGroup
+          value={value.titleLanguage}
+          onValueChange={(titleLanguage) => onChange({ ...value, titleLanguage })}
+          aria-label="Title language"
+          className="grid gap-2 sm:grid-cols-2"
+        >
           {TITLES.map((t) => {
             // Without an AniList account, "your AniList setting" is AniList's default: romaji.
             const { key, label, example } =
               isLocal && t.key === "anilist" ? { ...t, label: "AniList default", example: "Romaji, as AniList lists it" } : t;
             const selected = value.titleLanguage === key;
             return (
-              <button
+              <RadioGroupItem
                 key={key}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => onChange({ ...value, titleLanguage: key })}
+                value={key}
                 className={cn(option, selected ? on : off)}
               >
                 <span className="min-w-0">
@@ -144,10 +149,10 @@ export function WatchPrefsFields({
                   </span>
                 </span>
                 <Tick shown={selected} />
-              </button>
+              </RadioGroupItem>
             );
           })}
-        </div>
+        </RadioGroup>
       </fieldset>
     </div>
   );

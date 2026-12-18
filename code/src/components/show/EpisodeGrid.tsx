@@ -5,6 +5,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import { Check, Loader2, Play } from "lucide-react";
+import { Tabs, TabsList, TabsPanel, TabsTrigger } from "@/components/ui/Tabs";
 import { cn } from "@/lib/utils";
 
 const PAGE = 100;
@@ -45,31 +46,120 @@ export function EpisodeGrid({
 
   const shown = useMemo(() => episodes.slice(page * PAGE, page * PAGE + PAGE), [episodes, page]);
 
+  const items = shown.map((ep) => {
+    const isWatched = ep <= watched;
+    const released = ep <= maxReleased;
+    const isNext = ep === selected;
+    const isPlaying = ep === playing;
+    const busy = ep === busyEpisode;
+    const at = airing.get(ep);
+    const state = isPlaying
+      ? "Playing"
+      : busy
+        ? "Finding stream…"
+        : !released
+          ? at
+            ? airDate(at)
+            : "Not out yet"
+          : isWatched
+            ? "Watched"
+            : isNext
+              ? "Up next"
+              : "";
+    return (
+      <li key={ep} id={`episode-${ep}`}>
+        <button
+          type="button"
+          disabled={!released}
+          onClick={() => onPlay(ep)}
+          aria-label={released ? `Play episode ${ep}${isWatched ? " (watched)" : ""}` : `Episode ${ep}: ${state}`}
+          aria-current={isNext ? "true" : undefined}
+          className={cn(
+            "group relative flex h-[68px] w-full flex-col justify-between rounded-lg border p-2.5 text-left transition-[background-color,border-color] duration-150",
+            isPlaying || isNext
+              ? "border-accent/50 bg-accent/10"
+              : isWatched
+                ? "border-border bg-surface/60 hover:bg-surface-hover"
+                : "border-border bg-surface hover:border-text-muted/30 hover:bg-surface-hover",
+            !released && "cursor-default border-dashed bg-transparent hover:bg-transparent",
+          )}
+        >
+          <span className="flex items-center justify-between gap-2">
+            <span
+              className={cn(
+                "text-[11px] font-semibold uppercase tracking-wide",
+                isPlaying || isNext ? "text-accent" : released ? "text-text-muted" : "text-text-muted/70",
+              )}
+            >
+              Ep
+            </span>
+            {busy ? (
+              <Loader2 className="size-3.5 animate-spin text-accent" aria-hidden />
+            ) : isWatched ? (
+              <Check className="size-3.5 text-success" aria-hidden />
+            ) : released ? (
+              <Play
+                className={cn(
+                  "size-3.5 fill-current transition-opacity",
+                  isNext ? "text-accent" : "text-text-muted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 pointer-coarse:opacity-60",
+                )}
+                aria-hidden
+              />
+            ) : null}
+          </span>
+          <span className="flex items-baseline justify-between gap-2">
+            <span
+              className={cn(
+                "text-[20px] font-bold leading-none tabular-nums tracking-tight",
+                isPlaying || isNext ? "text-text" : isWatched ? "text-text-muted" : released ? "text-text" : "text-text-muted/70",
+              )}
+            >
+              {ep}
+            </span>
+            <span
+              className={cn(
+                "truncate text-[11px]",
+                isPlaying || isNext ? "font-medium text-accent" : isWatched ? "text-success/90" : "text-text-muted",
+              )}
+            >
+              {state}
+            </span>
+          </span>
+        </button>
+      </li>
+    );
+  });
+
+  if (pages <= 1) {
+    return (
+      <div className="space-y-3">
+        <ol className="grid grid-cols-[repeat(auto-fill,minmax(128px,1fr))] gap-2">{items}</ol>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-3">
-      {pages > 1 ? (
+      <Tabs value={String(page)} onValueChange={(next) => setPage(Number(next))}>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="-mx-1 flex min-w-0 flex-1 gap-1 overflow-x-auto px-1" role="tablist" aria-label="Episode range">
+          <TabsList className="-mx-1 flex min-w-0 flex-1 gap-1 overflow-x-auto px-1" aria-label="Episode range">
             {Array.from({ length: pages }, (_, i) => {
               const from = i * PAGE + 1;
               const to = Math.min(episodes.length, (i + 1) * PAGE);
               return (
-                <button
+                <TabsTrigger
                   key={i}
-                  type="button"
-                  role="tab"
-                  aria-selected={i === page}
-                  onClick={() => setPage(i)}
+                  value={String(i)}
                   className={cn(
                     "h-8 shrink-0 rounded-md px-2.5 text-xs font-medium tabular-nums transition-colors pointer-coarse:h-10",
                     i === page ? "bg-accent/10 text-accent" : "text-text-secondary hover:bg-surface-hover hover:text-text",
                   )}
                 >
                   {from}–{to}
-                </button>
+                </TabsTrigger>
               );
             })}
-          </div>
+          </TabsList>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -92,93 +182,11 @@ export function EpisodeGrid({
             />
           </form>
         </div>
-      ) : null}
 
-      <ol className="grid grid-cols-[repeat(auto-fill,minmax(128px,1fr))] gap-2">
-        {shown.map((ep) => {
-          const isWatched = ep <= watched;
-          const released = ep <= maxReleased;
-          const isNext = ep === selected;
-          const isPlaying = ep === playing;
-          const busy = ep === busyEpisode;
-          const at = airing.get(ep);
-          const state = isPlaying
-            ? "Playing"
-            : busy
-              ? "Finding stream…"
-              : !released
-                ? at
-                  ? airDate(at)
-                  : "Not out yet"
-                : isWatched
-                  ? "Watched"
-                  : isNext
-                    ? "Up next"
-                    : "";
-          return (
-            <li key={ep} id={`episode-${ep}`}>
-              <button
-                type="button"
-                disabled={!released}
-                onClick={() => onPlay(ep)}
-                aria-label={released ? `Play episode ${ep}${isWatched ? " (watched)" : ""}` : `Episode ${ep}: ${state}`}
-                aria-current={isNext ? "true" : undefined}
-                className={cn(
-                  "group relative flex h-[68px] w-full flex-col justify-between rounded-lg border p-2.5 text-left transition-[background-color,border-color] duration-150",
-                  isPlaying || isNext
-                    ? "border-accent/50 bg-accent/10"
-                    : isWatched
-                      ? "border-border bg-surface/60 hover:bg-surface-hover"
-                      : "border-border bg-surface hover:border-text-muted/30 hover:bg-surface-hover",
-                  !released && "cursor-default border-dashed bg-transparent hover:bg-transparent",
-                )}
-              >
-                <span className="flex items-center justify-between gap-2">
-                  <span
-                    className={cn(
-                      "text-[11px] font-semibold uppercase tracking-wide",
-                      isPlaying || isNext ? "text-accent" : released ? "text-text-muted" : "text-text-muted/70",
-                    )}
-                  >
-                    Ep
-                  </span>
-                  {busy ? (
-                    <Loader2 className="size-3.5 animate-spin text-accent" aria-hidden />
-                  ) : isWatched ? (
-                    <Check className="size-3.5 text-success" aria-hidden />
-                  ) : released ? (
-                    <Play
-                      className={cn(
-                        "size-3.5 fill-current transition-opacity",
-                        isNext ? "text-accent" : "text-text-muted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 pointer-coarse:opacity-60",
-                      )}
-                      aria-hidden
-                    />
-                  ) : null}
-                </span>
-                <span className="flex items-baseline justify-between gap-2">
-                  <span
-                    className={cn(
-                      "text-[20px] font-bold leading-none tabular-nums tracking-tight",
-                      isPlaying || isNext ? "text-text" : isWatched ? "text-text-muted" : released ? "text-text" : "text-text-muted/70",
-                    )}
-                  >
-                    {ep}
-                  </span>
-                  <span
-                    className={cn(
-                      "truncate text-[11px]",
-                      isPlaying || isNext ? "font-medium text-accent" : isWatched ? "text-success/90" : "text-text-muted",
-                    )}
-                  >
-                    {state}
-                  </span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ol>
+        <TabsPanel as="ol" className="grid grid-cols-[repeat(auto-fill,minmax(128px,1fr))] gap-2">
+          {items}
+        </TabsPanel>
+      </Tabs>
     </div>
   );
 }

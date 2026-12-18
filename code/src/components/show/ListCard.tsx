@@ -15,6 +15,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { LIST_STATUSES, ProgressBar } from "@/components/anime";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/RadioGroup";
 import type { MediaListEntry, MediaListStatus, ScoreFormat } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { cn, statusLabel } from "@/lib/utils";
@@ -167,20 +168,21 @@ function ScoreInput({
   disabled: boolean;
   onChange: (n: number) => void;
 }) {
-  // Picking the current value again clears the score.
-  const pick = (n: number) => onChange(n === value ? 0 : n);
-
   if (format === "POINT_3") {
     return (
-      <div className="flex gap-1.5" role="radiogroup" aria-label="Your score">
+      <RadioGroup
+        value={value > 0 ? value : null}
+        onValueChange={onChange}
+        allowClear
+        onClear={() => onChange(0)}
+        disabled={disabled}
+        aria-label="Your score"
+        className="flex gap-1.5"
+      >
         {SMILEYS.map(({ value: v, label, icon: Icon }) => (
-          <button
+          <RadioGroupItem
             key={v}
-            type="button"
-            role="radio"
-            aria-checked={value === v}
-            disabled={disabled}
-            onClick={() => pick(v)}
+            value={v}
             title={label}
             className={cn(
               "flex h-9 flex-1 items-center justify-center gap-1.5 rounded-md text-xs font-medium ring-1 transition-colors pointer-coarse:h-11",
@@ -189,9 +191,9 @@ function ScoreInput({
           >
             <Icon className="size-4" aria-hidden />
             {label}
-          </button>
+          </RadioGroupItem>
         ))}
-      </div>
+      </RadioGroup>
     );
   }
 
@@ -199,16 +201,20 @@ function ScoreInput({
     const max = format === "POINT_5" ? 5 : 10;
     return (
       <div className="flex items-center gap-3">
-        <div className="flex flex-1 gap-1" role="radiogroup" aria-label={`Your score out of ${max}`}>
+        <RadioGroup
+          value={value > 0 ? value : null}
+          onValueChange={onChange}
+          allowClear
+          onClear={() => onChange(0)}
+          disabled={disabled}
+          aria-label={`Your score out of ${max}`}
+          className="flex flex-1 gap-1"
+        >
           {Array.from({ length: max }, (_, i) => i + 1).map((n) => (
-            <button
+            <RadioGroupItem
               key={n}
-              type="button"
-              role="radio"
-              aria-checked={value === n}
+              value={n}
               aria-label={`${n} out of ${max}`}
-              disabled={disabled}
-              onClick={() => pick(n)}
               className={cn(
                 "flex h-8 flex-1 items-center justify-center rounded transition-colors pointer-coarse:h-10",
                 format === "POINT_5" ? "" : n <= value ? "bg-accent" : "bg-bg ring-1 ring-border-control hover:bg-surface-hover",
@@ -217,9 +223,9 @@ function ScoreInput({
               {format === "POINT_5" ? (
                 <Star className={cn("size-5", n <= value ? "fill-accent text-accent" : "text-text-muted")} aria-hidden />
               ) : null}
-            </button>
+            </RadioGroupItem>
           ))}
-        </div>
+        </RadioGroup>
         <span className="w-12 text-right text-sm font-semibold tabular-nums text-text">
           {value > 0 ? value : "—"}
           <span className="font-normal text-text-muted">/{max}</span>

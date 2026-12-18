@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Compass, Eye, HardDrive, Info, MonitorPlay, Smartphone, UserRound, type LucideIcon } from "lucide-react";
 import { ANILIST_CLIENT_ID, ANILIST_REDIRECT_URI } from "@/lib/anilist/auth";
@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils";
 import { clearImageCache, imageCacheStats, type ImageCacheStats } from "@/lib/images";
 import { clearQueryCache, queryCacheBytes } from "@/lib/query-cache";
 import { Img } from "@/components/Img";
+import { Tabs, TabsList, TabsPanel, TabsTrigger, type TabsOrientation } from "@/components/ui/Tabs";
 
 const TABS = [
   { id: "account", label: "Account", icon: UserRound, blurb: "Your profile, your list's data, profile lock, and who else uses this Toki." },
@@ -53,6 +54,22 @@ export function SettingsPage() {
   const navigate = useNavigate({ from: "/settings" });
   const [tabs] = useState(() => (inRemote() ? TABS.filter((t) => !DESKTOP_TABS.includes(t.id)) : TABS));
   const active = tabs.find((t) => t.id === tab) ?? tabs[0];
+  const tablistRef = useRef<HTMLDivElement | null>(null);
+  const [orientation, setOrientation] = useState<TabsOrientation>("horizontal");
+
+  useLayoutEffect(() => {
+    const el = tablistRef.current;
+    if (!el) return;
+    const sync = () => {
+      const next: TabsOrientation = getComputedStyle(el).flexDirection === "column" ? "vertical" : "horizontal";
+      setOrientation((prev) => (prev === next ? prev : next));
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -60,54 +77,53 @@ export function SettingsPage() {
         <PageHeader title="Settings" />
 
         <div className="flex flex-col gap-6 @3xl:flex-row @3xl:items-start @3xl:gap-10">
-          <nav
-            aria-label="Settings sections"
-            role="tablist"
-            className="toki-shelf -mx-1 flex gap-1 overflow-x-auto px-1 @3xl:sticky @3xl:top-0 @3xl:mx-0 @3xl:w-48 @3xl:shrink-0 @3xl:flex-col @3xl:overflow-visible @3xl:px-0"
+          <Tabs
+            idPrefix="settings"
+            value={active.id}
+            onValueChange={(next) => void navigate({ search: { tab: next }, replace: true })}
+            orientation={orientation}
           >
-            {tabs.map(({ id, label, icon: Icon }) => {
-              const selected = id === active.id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  id={`settings-tab-${id}`}
-                  aria-selected={selected}
-                  aria-controls="settings-panel"
-                  onClick={() => void navigate({ search: { tab: id }, replace: true })}
-                  className={cn(
-                    "flex h-9 shrink-0 items-center gap-3 rounded-md px-3 text-sm font-medium transition-colors duration-150",
-                    selected
-                      ? "bg-accent/10 text-accent"
-                      : "text-text-secondary hover:bg-surface-hover hover:text-text",
-                  )}
-                >
-                  <Icon className={cn("size-4 shrink-0", selected ? "text-accent" : "text-text-muted")} aria-hidden />
-                  {label}
-                </button>
-              );
-            })}
-          </nav>
+            <TabsList
+              ref={tablistRef}
+              aria-label="Settings sections"
+              className="toki-shelf -mx-1 flex gap-1 overflow-x-auto px-1 @3xl:sticky @3xl:top-0 @3xl:mx-0 @3xl:w-48 @3xl:shrink-0 @3xl:flex-col @3xl:overflow-visible @3xl:px-0"
+            >
+              {tabs.map(({ id, label, icon: Icon }) => {
+                const selected = id === active.id;
+                return (
+                  <TabsTrigger
+                    key={id}
+                    value={id}
+                    className={cn(
+                      "flex h-9 shrink-0 items-center gap-3 rounded-md px-3 text-sm font-medium transition-colors duration-150",
+                      selected
+                        ? "bg-accent/10 text-accent"
+                        : "text-text-secondary hover:bg-surface-hover hover:text-text",
+                    )}
+                  >
+                    <Icon className={cn("size-4 shrink-0", selected ? "text-accent" : "text-text-muted")} aria-hidden />
+                    {label}
+                  </TabsTrigger>
+                );
+              })}
+            </TabsList>
 
-          <div
-            key={active.id}
-            id="settings-panel"
-            role="tabpanel"
-            aria-labelledby={`settings-tab-${active.id}`}
-            className="toki-step-in min-w-0 max-w-2xl flex-1 space-y-8"
-          >
-            <header>
-              <h2 className="text-lg font-semibold text-text">{active.label}</h2>
-              <p className="mt-0.5 text-sm text-text-secondary">{active.blurb}</p>
-            </header>
-            {active.id === "account" ? <AccountTab /> : null}
-            {active.id === "watching" ? <WatchingTab /> : null}
-            {active.id === "player" ? <PlayerTab /> : null}
-            {active.id === "discovery" ? <DiscoverySettings /> : null}
-            {active.id === "devices" ? <DevicesSettings /> : null}
-            {active.id === "about" ? <AboutTab /> : null}
-          </div>
+            <TabsPanel
+              key={active.id}
+              className="toki-step-in min-w-0 max-w-2xl flex-1 space-y-8"
+            >
+              <header>
+                <h2 className="text-lg font-semibold text-text">{active.label}</h2>
+                <p className="mt-0.5 text-sm text-text-secondary">{active.blurb}</p>
+              </header>
+              {active.id === "account" ? <AccountTab /> : null}
+              {active.id === "watching" ? <WatchingTab /> : null}
+              {active.id === "player" ? <PlayerTab /> : null}
+              {active.id === "discovery" ? <DiscoverySettings /> : null}
+              {active.id === "devices" ? <DevicesSettings /> : null}
+              {active.id === "about" ? <AboutTab /> : null}
+            </TabsPanel>
+          </Tabs>
         </div>
       </div>
     </div>
