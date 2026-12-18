@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
@@ -38,6 +38,7 @@ import {
 import { useAllEntries } from "@/lib/anilist/hooks";
 import { useAuth } from "@/lib/auth-context";
 import type { MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
+import { useStickyScrollPadding } from "@/lib/sticky-scroll-padding";
 import { formatTimeAgo, formatTimeUntil } from "@/lib/time";
 import { cn, statusLabel } from "@/lib/utils";
 
@@ -187,9 +188,12 @@ export function LibraryPage() {
 
   const setStatus = (next?: MediaListStatus) => void navigate({ search: next ? { status: next } : {} });
   const loading = isLoading && !data;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  useStickyScrollPadding(scrollRef, toolbarRef, "top");
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
+    <div ref={scrollRef} className="toki-scroll-pad-top min-h-0 flex-1 overflow-y-auto">
       <div className={cn(PAGE, "space-y-4 pt-6")}>
         <LibraryHeader
           total={all.length}
@@ -210,6 +214,7 @@ export function LibraryPage() {
       </div>
 
       <Toolbar
+        stickyRef={toolbarRef}
         status={status}
         counts={counts}
         total={all.length}
@@ -330,6 +335,7 @@ function LibraryHeader({
 // ─── Toolbar (sticky) ───────────────────────────────────────────────────────
 
 function Toolbar({
+  stickyRef,
   status,
   counts,
   total,
@@ -341,6 +347,7 @@ function Toolbar({
   view,
   onView,
 }: {
+  stickyRef: RefObject<HTMLDivElement | null>;
   status?: MediaListStatus;
   counts: Map<MediaListStatus, number>;
   total: number;
@@ -353,7 +360,7 @@ function Toolbar({
   onView: (v: View) => void;
 }) {
   return (
-    <div className="sticky top-0 z-20 mt-4 border-b border-border bg-bg">
+    <div ref={stickyRef} className="sticky top-0 z-20 mt-4 border-b border-border bg-bg">
       <div className={cn(PAGE, "flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5")}>
         <div className="-mx-1 flex min-w-0 gap-1 overflow-x-auto px-1" role="tablist" aria-label="List status">
           <StatusTab active={!status} onClick={() => onStatus()} label="All" count={total} />
