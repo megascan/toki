@@ -13,8 +13,10 @@ use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -29,6 +31,10 @@ pub const SCHEME: &str = "tokiimg";
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// One image. AniList banners are well under 2 MB.
 const MAX_IMAGE: u64 = 20 * 1024 * 1024;
+/// Maximum number of HTTP redirects followed per image fetch.
+const MAX_REDIRECTS: usize = 3;
+/// Timeout for each outbound HTTP request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Only re-stamp a hit's mtime (the LRU clock) when it's older than this.
 const TOUCH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -37,11 +43,6 @@ type InFlightSlot = Arc<(Mutex<Option<FetchResult>>, Condvar)>;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build())
-}
 
 fn inflight() -> &'static Mutex<HashMap<PathBuf, InFlightSlot>> {
     static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, InFlightSlot>>> = OnceLock::new();
@@ -124,23 +125,171 @@ fn touch(file: &Path) {
     }
 }
 
-fn fetch_remote(url: &str) -> FetchResult {
-    let resp = agent().get(url).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => (code, format!("AniList returned {code}")),
-        other => (502, other.to_string()),
-    })?;
-    if !resp.content_type().starts_with("image/") {
-        return Err((502, format!("not an image ({})", resp.content_type())));
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0 // 0.0.0.0/8 ("this network")
+        || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 (CGNAT / shared)
+        || (a == 192 && b == 0 && ip.octets()[2] == 0) // 192.0.0.0/24 (IETF protocol)
+        || (a == 198 && (b & 0b1111_1110) == 18) // 198.18.0.0/15 (benchmarking)
+        || a >= 240) // 240.0.0.0/4 (reserved)
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    // Deprecated IPv4-compatible IPv6 addresses (::a.b.c.d).
+    if let Some(v4) = ip.to_ipv4() {
+        return is_public_v4(v4);
+    }
+    let seg = ip.segments();
+    let unique_local = (seg[0] & 0xfe00) == 0xfc00; // fc00::/7
+    let link_local = (seg[0] & 0xffc0) == 0xfe80; // fe80::/10
+    let documentation = seg[0] == 0x2001 && seg[1] == 0x0db8; // 2001:db8::/32
+    !(unique_local || link_local || documentation)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+/// Custom ureq resolver that rejects loopback, private, link-local, unspecified,
+/// and other non-public IP addresses before any TCP connection is opened.
+fn resolve_public(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+    if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "blocked non-public IP address",
+        ));
+    }
+    Ok(addrs)
+}
+
+fn agent_builder() -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new().redirects(0).timeout(REQUEST_TIMEOUT)
+}
+
+fn image_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| agent_builder().resolver(resolve_public).build())
+}
+
+fn is_blocked_address_error(err: &ureq::Transport) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(source) = cur {
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            if io_err.kind() == io::ErrorKind::PermissionDenied {
+                return true;
+            }
+        }
+        cur = source.source();
+    }
+    false
+}
+
+fn map_ureq_error(err: ureq::Error) -> (u16, String) {
+    match err {
+        ureq::Error::Status(code, _) => (code, "upstream error".into()),
+        ureq::Error::Transport(t) if is_blocked_address_error(&t) => {
+            (403, "only public AniList images are cached".into())
+        }
+        ureq::Error::Transport(_) => (502, "upstream request failed".into()),
+    }
+}
+
+fn is_image_content_type(content_type: &str) -> bool {
+    content_type.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
+#[derive(Debug)]
+enum FetchStep {
+    Redirect(Option<String>),
+    Image(Vec<u8>),
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn fetch_single_hop(agent: &ureq::Agent, url: &Url) -> Result<FetchStep, (u16, String)> {
+    let resp = agent.get(url.as_str()).call().map_err(map_ureq_error)?;
+    let status = resp.status();
+    if is_redirect_status(status) {
+        return Ok(FetchStep::Redirect(resp.header("location").map(str::to_string)));
+    }
+    if !(200..300).contains(&status) {
+        return Err((502, "unexpected upstream response".into()));
+    }
+    if !is_image_content_type(resp.content_type()) {
+        return Err((502, "upstream response is not an image".into()));
     }
     let mut bytes = Vec::new();
     resp.into_reader()
         .take(MAX_IMAGE + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| (502, e.to_string()))?;
+        .map_err(|_| (502, "failed to read image".to_string()))?;
     if bytes.len() as u64 > MAX_IMAGE {
         return Err((502, "image too large".into()));
     }
-    Ok(bytes)
+    Ok(FetchStep::Image(bytes))
+}
+
+fn fetch_with<F>(initial_url: &Url, mut request: F) -> FetchResult
+where
+    F: FnMut(&Url) -> Result<FetchStep, (u16, String)>,
+{
+    let mut current_url = initial_url.clone();
+    let mut visited = vec![current_url.clone()];
+
+    for hops in 0..=MAX_REDIRECTS {
+        if !allowed(&current_url) {
+            return Err((403, "only AniList images are cached".into()));
+        }
+        match request(&current_url)? {
+            FetchStep::Image(bytes) => return Ok(bytes),
+            FetchStep::Redirect(location) => {
+                if hops == MAX_REDIRECTS {
+                    return Err((502, "too many redirects".into()));
+                }
+                let Some(location) = location else {
+                    return Err((502, "invalid redirect".into()));
+                };
+                let next_url = current_url
+                    .join(&location)
+                    .map_err(|_| (502, "invalid redirect".to_string()))?;
+                if !allowed(&next_url) {
+                    return Err((403, "only AniList images are cached".into()));
+                }
+                if visited.contains(&next_url) {
+                    return Err((502, "redirect loop".into()));
+                }
+                visited.push(next_url.clone());
+                current_url = next_url;
+            }
+        }
+    }
+
+    Err((502, "too many redirects".into()))
+}
+
+fn fetch_remote(url: &str) -> FetchResult {
+    let parsed = Url::parse(url).map_err(|_| (400, "not a URL".to_string()))?;
+    let agent = image_agent();
+    fetch_with(&parsed, |hop| fetch_single_hop(agent, hop))
 }
 
 fn get_or_fetch<F>(dir: &Path, url: &str, fetch: F) -> FetchResult
@@ -361,6 +510,176 @@ mod tests {
         assert_eq!(left.len(), 2);
         assert!(!left.contains(&0));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_ip_filter_rejects_non_public_addresses() {
+        let public = |s: &str| is_public_ip(s.parse().unwrap());
+        // Public IPv4 / IPv6
+        assert!(public("1.1.1.1"));
+        assert!(public("104.18.20.1"));
+        assert!(public("2606:4700::1"));
+        assert!(public("::ffff:1.1.1.1"));
+
+        // Loopback, private, link-local, unspecified, CGNAT, broadcast, multicast
+        for blocked in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(!public(blocked), "expected {blocked} to be blocked");
+        }
+    }
+
+    #[test]
+    fn resolve_public_rejects_loopback_and_private_ips() {
+        for addr in ["127.0.0.1:443", "[::1]:443", "10.0.0.1:443", "169.254.169.254:443", "0.0.0.0:443"] {
+            let err = resolve_public(addr).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "expected PermissionDenied for {addr}");
+        }
+        let ok = resolve_public("1.1.1.1:443").unwrap();
+        assert_eq!(ok, vec!["1.1.1.1:443".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn image_agent_blocks_loopback_with_403() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{addr}/image.jpg")).unwrap();
+        let (code, _) = fetch_single_hop(image_agent(), &url).unwrap_err();
+        assert_eq!(code, 403);
+    }
+
+    #[test]
+    fn redirects_to_disallowed_targets_return_403() {
+        let start = Url::parse("https://s4.anilist.co/file/cover.jpg").unwrap();
+        for location in [
+            "https://example.com/evil.jpg",
+            "https://anilist.co.evil.com/evil.jpg",
+            "//evil.com/evil.jpg",
+            "http://s4.anilist.co/file/cover.jpg",
+            "https://127.0.0.1/secret.jpg",
+            "https://10.0.0.1/internal.jpg",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/secret.jpg",
+        ] {
+            let mut calls = 0;
+            let err = fetch_with(&start, |_| {
+                calls += 1;
+                Ok(FetchStep::Redirect(Some(location.to_string())))
+            })
+            .unwrap_err();
+            assert_eq!(err.0, 403, "expected 403 for redirect to {location}");
+            assert_eq!(calls, 1, "must not follow disallowed redirect to {location}");
+        }
+    }
+
+    #[test]
+    fn valid_https_anilist_redirects_succeed() {
+        let start = Url::parse("https://s4.anilist.co/file/old.jpg").unwrap();
+        let expected = b"\xFF\xD8\xFFvalid-jpeg".to_vec();
+        let mut seen = Vec::new();
+        let bytes = fetch_with(&start, |url| {
+            seen.push(url.as_str().to_string());
+            match url.as_str() {
+                "https://s4.anilist.co/file/old.jpg" => Ok(FetchStep::Redirect(Some("/file/mid.jpg".into()))),
+                "https://s4.anilist.co/file/mid.jpg" => {
+                    Ok(FetchStep::Redirect(Some("https://img.anili.st/final.jpg".into())))
+                }
+                "https://img.anili.st/final.jpg" => Ok(FetchStep::Image(expected.clone())),
+                other => panic!("unexpected hop: {other}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(bytes, expected);
+        assert_eq!(
+            seen,
+            vec![
+                "https://s4.anilist.co/file/old.jpg",
+                "https://s4.anilist.co/file/mid.jpg",
+                "https://img.anili.st/final.jpg",
+            ]
+        );
+    }
+
+    #[test]
+    fn redirect_loops_and_excess_hops_return_502() {
+        let start = Url::parse("https://s4.anilist.co/a.jpg").unwrap();
+
+        // Loop: a -> b -> a
+        let err = fetch_with(&start, |url| match url.as_str() {
+            "https://s4.anilist.co/a.jpg" => Ok(FetchStep::Redirect(Some("/b.jpg".into()))),
+            "https://s4.anilist.co/b.jpg" => Ok(FetchStep::Redirect(Some("/a.jpg".into()))),
+            other => panic!("unexpected hop: {other}"),
+        })
+        .unwrap_err();
+        assert_eq!(err.0, 502);
+
+        // Chain exceeding MAX_REDIRECTS (4 redirects)
+        let mut hop_num = 0usize;
+        let err = fetch_with(&start, |_| {
+            hop_num += 1;
+            Ok(FetchStep::Redirect(Some(format!("/hop-{hop_num}.jpg"))))
+        })
+        .unwrap_err();
+        assert_eq!(err.0, 502);
+        assert_eq!(hop_num, MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn non_image_and_upstream_errors_do_not_expose_internal_details() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhtml",
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let test_agent = agent_builder().timeout(Duration::from_secs(5)).build();
+        let url = Url::parse(&format!("http://{addr}/test")).unwrap();
+
+        // Non-image Content-Type -> 502 with generic message (no "text/html")
+        let (code, msg) = fetch_single_hop(&test_agent, &url).unwrap_err();
+        assert_eq!(code, 502);
+        assert!(!msg.contains("text/html"), "error leaked content-type: {msg}");
+
+        // 302 with redirects(0) -> returned as FetchStep::Redirect, not auto-followed
+        match fetch_single_hop(&test_agent, &url).unwrap() {
+            FetchStep::Redirect(loc) => assert_eq!(loc.as_deref(), Some("http://127.0.0.1/other")),
+            FetchStep::Image(_) => panic!("expected redirect step"),
+        }
+
+        // 404 upstream error -> generic message
+        let (code, msg) = fetch_single_hop(&test_agent, &url).unwrap_err();
+        assert_eq!(code, 404);
+        assert!(!msg.contains("application/json"), "error leaked content-type: {msg}");
+
+        server.join().unwrap();
     }
 
     fn test_dir(name: &str) -> PathBuf {
@@ -606,10 +925,15 @@ mod tests {
         });
 
         let dir = test_dir("conn-reuse");
+        let pooled = agent_builder().build();
         let total_requests = 6;
         for i in 0..total_requests {
             let url = format!("http://{addr}/img/{i}.jpg");
-            let bytes = get_or_fetch(&dir, &url, fetch_remote).unwrap();
+            let bytes = get_or_fetch(&dir, &url, |u| match fetch_single_hop(&pooled, &Url::parse(u).unwrap())? {
+                FetchStep::Image(b) => Ok(b),
+                FetchStep::Redirect(_) => Err((502, "unexpected redirect".into())),
+            })
+            .unwrap();
             assert_eq!(bytes, body);
         }
 
