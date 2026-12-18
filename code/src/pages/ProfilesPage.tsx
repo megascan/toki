@@ -190,7 +190,6 @@ export function ProfileTile({
       onClick={onClick}
       disabled={disabled}
       aria-current={active ? "true" : undefined}
-      aria-label={managing ? `Remove ${profile.name}` : profile.signedOut ? `Sign in as ${profile.name}` : profile.name}
       className="group flex w-28 flex-col items-center gap-3 focus-visible:outline-transparent disabled:opacity-60"
     >
       <span
@@ -207,6 +206,7 @@ export function ProfileTile({
           />
         ) : (
           <span
+            aria-hidden="true"
             className={cn(
               "flex size-full items-center justify-center bg-surface-active text-3xl font-semibold uppercase text-text-secondary",
               (profile.signedOut || managing) && "opacity-50",
@@ -225,21 +225,31 @@ export function ProfileTile({
       </span>
       <span className="flex w-full items-center justify-center gap-1 text-sm text-text-secondary group-hover:text-text">
         <span className="truncate">{profile.name}</span>
-        {profile.pin ? <Lock className="size-3 shrink-0 text-text-muted" aria-label="PIN locked" /> : null}
+        {profile.pin ? (
+          <>
+            <Lock className="size-3 shrink-0 text-text-muted" aria-hidden="true" />
+            <span className="sr-only">, PIN locked</span>
+          </>
+        ) : null}
       </span>
       {isLocalProfile(profile) && !managing ? (
         <span className="-mt-2 flex items-center gap-1 text-[11px] text-text-muted" title="Saved on this computer only">
           <HardDrive className="size-3" aria-hidden />
-          Local
+          <span className="sr-only">,</span> Local
         </span>
       ) : null}
       {active && !managing ? (
         <span className="-mt-2 flex items-center gap-1 text-[11px] font-medium text-accent">
           <Check className="size-3" aria-hidden />
-          Active
+          <span className="sr-only">,</span> Active
         </span>
       ) : null}
-      {profile.signedOut && !managing ? <span className="-mt-2 text-[11px] text-warning">Sign in again</span> : null}
+      {profile.signedOut && !managing ? (
+        <span className="-mt-2 text-[11px] text-warning">
+          <span className="sr-only">,</span> Sign in again
+        </span>
+      ) : null}
+      {managing ? <span className="sr-only">, remove profile</span> : null}
     </button>
   );
 }

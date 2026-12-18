@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import {
   Cover,
+  MediaPosterLink,
   NewBadge,
   PosterCard,
   ProgressBar,
@@ -217,11 +218,11 @@ function ContinueCard({ entry, resume }: { entry: MediaListEntry; resume: Resume
 
   return (
     <article {...animeTarget(entry.media)} className="group flex w-[272px] shrink-0 flex-col overflow-hidden rounded-lg border border-border bg-surface transition-[background-color,border-color,transform] duration-150 hover:-translate-y-0.5 hover:border-text-muted/30 hover:bg-surface-hover">
-      <Link
-        to="/media/$id"
-        params={{ id: String(entry.media.id) }}
-        className="relative block h-[136px] overflow-hidden bg-surface-active"
-        aria-label={`${title} — continue from episode ${entry.progress + 1}`}
+      <MediaPosterLink
+        mediaId={entry.media.id}
+        title={title}
+        hasVisibleTitle
+        className="h-[136px]"
         {...hover.trigger}
       >
         {art ? (
@@ -241,13 +242,14 @@ function ContinueCard({ entry, resume }: { entry: MediaListEntry; resume: Resume
         </span>
         <div className="absolute inset-x-3 bottom-2.5 line-clamp-2 text-[13px] font-semibold leading-snug text-text">
           {title}
+          <span className="sr-only">, continue from episode {entry.progress + 1}</span>
         </div>
         {midway ? (
           <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20" aria-hidden>
             <div className="h-full bg-accent" style={{ width: `${Math.min(100, (midway.at / midway.duration) * 100)}%` }} />
           </div>
         ) : null}
-      </Link>
+      </MediaPosterLink>
       {hover.card}
 
       <div className="space-y-2 px-3 pb-3 pt-2.5">

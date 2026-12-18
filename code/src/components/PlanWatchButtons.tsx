@@ -30,22 +30,20 @@ export function PlanWatchButtons({
         type="button"
         disabled={pending}
         onClick={() => onAdd("PLANNING")}
-        aria-label={`Add ${title} to Plan to Watch`}
         className={cn(base, "border border-border bg-surface text-text-secondary hover:border-text-muted/40 hover:bg-surface-hover hover:text-text")}
       >
         <Plus className="size-3.5 shrink-0" aria-hidden />
-        Plan
+        Plan<span className="sr-only">, add {title} to Plan to Watch</span>
       </button>
       <button
         type="button"
         disabled={pending}
         onClick={() => onAdd("CURRENT")}
-        aria-label={`Start watching ${title}`}
         // Same box as Plan: the transparent border keeps the heights identical.
         className={cn(base, "border border-transparent bg-accent text-accent-fg hover:opacity-90")}
       >
         <Play className="size-3 shrink-0 fill-current" aria-hidden />
-        Watch
+        Watch<span className="sr-only">, start watching {title}</span>
       </button>
     </div>
   );

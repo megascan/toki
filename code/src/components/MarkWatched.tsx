@@ -49,11 +49,12 @@ const FLASH_MS = 1100;
 export function MarkWatchedButton({ entry, className }: { entry: MediaListEntry; className?: string }) {
   const mark = useMarkWatched();
   const [state, setState] = useState<"idle" | "saving" | "done">("idle");
+  const [markedEp, setMarkedEp] = useState<number | null>(null);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
   const next = entry.progress + 1;
-  const label = `Mark episode ${next} of ${mediaDisplayTitle(entry.media)} watched`;
+  const showTitle = mediaDisplayTitle(entry.media);
 
   async function onClick(e: MouseEvent) {
     // Cards are links; this button must not open the show.
@@ -61,9 +62,18 @@ export function MarkWatchedButton({ entry, className }: { entry: MediaListEntry;
     e.stopPropagation();
     if (state === "saving") return;
     setState("saving");
+    const targetEp = next;
     const ok = await mark(entry);
-    setState(ok ? "done" : "idle");
-    if (ok) timer.current = window.setTimeout(() => setState("idle"), FLASH_MS);
+    if (ok) {
+      setMarkedEp(targetEp);
+      setState("done");
+      timer.current = window.setTimeout(() => {
+        setState("idle");
+        setMarkedEp(null);
+      }, FLASH_MS);
+    } else {
+      setState("idle");
+    }
   }
 
   const done = state === "done";
@@ -71,8 +81,7 @@ export function MarkWatchedButton({ entry, className }: { entry: MediaListEntry;
     <button
       type="button"
       onClick={(e) => void onClick(e)}
-      aria-label={label}
-      title={`Mark episode ${next} watched`}
+      title={done ? `Marked episode ${markedEp ?? next} watched` : `Mark episode ${next} watched`}
       className={cn(
         "toki-hit inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[11px] pointer-coarse:h-9 pointer-coarse:px-2.5 pointer-coarse:text-xs font-semibold tabular-nums transition-[color,background-color,border-color,transform] duration-150 active:scale-95",
         done
@@ -83,7 +92,16 @@ export function MarkWatchedButton({ entry, className }: { entry: MediaListEntry;
       )}
     >
       <Check className={cn("size-3", done && "toki-step-in")} strokeWidth={done ? 3 : 2.5} aria-hidden />
-      {done ? "Watched" : `Ep ${next}`}
+      {done ? (
+        <>
+          Watched<span className="sr-only">, episode {markedEp ?? next} of {showTitle}</span>
+        </>
+      ) : (
+        <>
+          Ep {next}
+          <span className="sr-only">, mark watched for {showTitle}</span>
+        </>
+      )}
     </button>
   );
 }

@@ -78,12 +78,11 @@ export function DiscoverySettings() {
     <div className="space-y-8">
       <SettingsGroup title="Scanning">
         <SettingsRow label="Scan daily" hint="When Toki is open and the last scan is over a day old." htmlFor="discover-daily">
-          <Switch id="discover-daily" label="Scan daily" checked={draft.dailyScan} onChange={(v) => set("dailyScan", v)} />
+          <Switch id="discover-daily" checked={draft.dailyScan} onChange={(v) => set("dailyScan", v)} />
         </SettingsRow>
         <SettingsRow label="Include adult titles" hint="Let 18+ shows into picks and Outside your usual." htmlFor="discover-adult">
           <Switch
             id="discover-adult"
-            label="Include adult titles"
             checked={draft.includeAdult}
             onChange={(v) => set("includeAdult", v)}
           />

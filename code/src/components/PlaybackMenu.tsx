@@ -123,13 +123,13 @@ export function PlaybackMenu({
           type="button"
           onClick={() => setOpen(!open)}
           disabled={disabled}
-          aria-label="Playback settings"
           aria-expanded={open}
           className="flex h-8 items-center gap-1.5 rounded-md bg-black/45 px-2.5 text-[11px] font-medium text-text-secondary ring-1 ring-white/10 backdrop-blur-sm transition-colors hover:bg-black/65 hover:text-text disabled:opacity-50"
         >
           <Settings2 className="size-3.5" aria-hidden />
           {qualityText(quality, qualityLabel)} · {dub ? "Dub" : "Sub"}
           {autoSkip ? " · Auto-skip" : ""}
+          <span className="sr-only">, Playback settings</span>
         </button>
       )}
 

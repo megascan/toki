@@ -121,7 +121,6 @@ export function EpisodeGrid({
                 type="button"
                 disabled={!released}
                 onClick={() => onPlay(ep)}
-                aria-label={released ? `Play episode ${ep}${isWatched ? " (watched)" : ""}` : `Episode ${ep}: ${state}`}
                 aria-current={isNext ? "true" : undefined}
                 className={cn(
                   "group relative flex h-[68px] w-full flex-col justify-between rounded-lg border p-2.5 text-left transition-[background-color,border-color] duration-150",
@@ -156,6 +155,7 @@ export function EpisodeGrid({
                     />
                   ) : null}
                 </span>
+                {" "}
                 <span className="flex items-baseline justify-between gap-2">
                   <span
                     className={cn(
@@ -165,14 +165,16 @@ export function EpisodeGrid({
                   >
                     {ep}
                   </span>
-                  <span
-                    className={cn(
-                      "truncate text-[11px]",
-                      isPlaying || isNext ? "font-medium text-accent" : isWatched ? "text-success/90" : "text-text-muted",
-                    )}
-                  >
-                    {state}
-                  </span>
+                  {state ? (
+                    <span
+                      className={cn(
+                        "truncate text-[11px]",
+                        isPlaying || isNext ? "font-medium text-accent" : isWatched ? "text-success/90" : "text-text-muted",
+                      )}
+                    >
+                      <span className="sr-only">,</span> {state}
+                    </span>
+                  ) : null}
                 </span>
               </button>
             </li>

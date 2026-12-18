@@ -1,6 +1,7 @@
 /**
  * Shared anime presentation pieces (design.md §10–12). Pure: props in, events out.
  */
+import type { AnchorHTMLAttributes, ReactNode } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link } from "@tanstack/react-router";
 import {
@@ -135,6 +136,44 @@ export function NewBadge({ count, className }: { count: number; className?: stri
   );
 }
 
+/**
+ * Shared poster/artwork link to a media detail page. Omits overriding
+ * `aria-label` so child badges (new count, airing status, score) stay exposed
+ * in the accessibility tree, rendering an sr-only title only when no visible
+ * title sits inside the link.
+ */
+export function MediaPosterLink({
+  mediaId,
+  title,
+  hasVisibleTitle = false,
+  className,
+  children,
+  ...rest
+}: {
+  mediaId: number;
+  title: string;
+  /** Set true when `children` already renders the visible title inside the link. */
+  hasVisibleTitle?: boolean;
+  className?: string;
+  children: ReactNode;
+} & Omit<AnchorHTMLAttributes<HTMLAnchorElement>, "href" | "aria-label" | "className" | "children">) {
+  return (
+    <Link
+      to="/media/$id"
+      params={{ id: String(mediaId) }}
+      className={cn("relative block overflow-hidden bg-surface-active", className)}
+      {...rest}
+    >
+      {!hasVisibleTitle ? (
+        <>
+          <span className="sr-only">{title}</span>{" "}
+        </>
+      ) : null}
+      {children}
+    </Link>
+  );
+}
+
 // ─── Poster card (§10) ──────────────────────────────────────────────────────
 
 export function PosterCard({
@@ -158,11 +197,10 @@ export function PosterCard({
 
   return (
     <article {...animeTarget(entry.media)} className="group flex min-w-0 flex-col">
-      <Link
-        to="/media/$id"
-        params={{ id: String(entry.media.id) }}
-        className="relative block aspect-[2/3] overflow-hidden rounded-lg bg-surface-active ring-1 ring-border"
-        aria-label={title}
+      <MediaPosterLink
+        mediaId={entry.media.id}
+        title={title}
+        className="aspect-[2/3] rounded-lg ring-1 ring-border"
         {...hover.trigger}
       >
         <Cover
@@ -170,7 +208,7 @@ export function PosterCard({
           className="h-full w-full transition-transform duration-200 group-hover:scale-[1.02]"
         />
         <NewBadge count={fresh} className="absolute left-2 top-2" />
-      </Link>
+      </MediaPosterLink>
       {hover.card}
 
       <div className="mt-2 flex min-w-0 flex-1 flex-col gap-1.5">
@@ -197,7 +235,7 @@ export function PosterCard({
             {hideStatus ? <span /> : <StatusLabel status={entry.status} />}
             {score != null ? (
               <span className="tabular-nums text-text-secondary">
-                <span className="text-accent">★</span> {formatScore(score)}
+                <span className="text-accent" aria-hidden="true">★</span> {formatScore(score)}
               </span>
             ) : null}
           </div>

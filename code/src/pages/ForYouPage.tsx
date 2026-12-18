@@ -8,7 +8,7 @@ import { Link } from "@tanstack/react-router";
 import { Compass, Gem, Loader2, Pickaxe, Play, Plus, Radar, Shuffle, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
-import { Cover } from "@/components/anime";
+import { Cover, MediaPosterLink } from "@/components/anime";
 import { Img } from "@/components/Img";
 import { PlanWatchButtons } from "@/components/PlanWatchButtons";
 import { TasteProfile } from "@/components/picks";
@@ -527,21 +527,21 @@ function Tile({
   return (
     <article {...animeTarget(m)} className="group flex min-w-0 flex-col">
       <div className="relative">
-        <Link
-          to="/media/$id"
-          params={{ id: String(m.id) }}
-          className="relative block aspect-[2/3] overflow-hidden rounded-lg bg-surface-active ring-1 ring-border"
-          aria-label={title}
+        <MediaPosterLink
+          mediaId={m.id}
+          title={title}
+          className="aspect-[2/3] rounded-lg ring-1 ring-border"
           {...hover.trigger}
         >
           <Cover entry={{ media: m }} className="h-full w-full transition-transform duration-200 group-hover:scale-[1.02]" />
           <div className="absolute left-2 top-2 flex flex-wrap gap-1">{badge}</div>
+          {" "}
           {m.averageScore ? (
             <span className="absolute bottom-2 left-2 rounded bg-bg/80 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-text">
-              ★ {(m.averageScore / 10).toFixed(1)}
+              <span aria-hidden="true">★</span> {(m.averageScore / 10).toFixed(1)}
             </span>
           ) : null}
-        </Link>
+        </MediaPosterLink>
         {hover.card}
         <button
           type="button"

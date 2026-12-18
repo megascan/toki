@@ -1,6 +1,13 @@
 /** Building blocks for the Settings page: titled groups of label/control rows. */
-import type { ReactNode } from "react";
+import { createContext, useContext, useId, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
+
+type SettingsFieldContextValue = {
+  labelId: string;
+  hintId?: string;
+};
+
+const SettingsFieldContext = createContext<SettingsFieldContextValue | null>(null);
 
 /** A titled card of rows. Rows are separated by hairlines. */
 export function SettingsGroup({
@@ -47,20 +54,31 @@ export function SettingsRow({
   /** Put the control under the label (wide inputs, option grids). */
   stacked?: boolean;
 }) {
+  const baseId = useId();
+  const labelId = `${baseId}-label`;
+  const hintId = hint ? `${baseId}-hint` : undefined;
   const Label = htmlFor ? "label" : "div";
   return (
-    <div
-      className={cn(
-        "px-4 py-3.5",
-        stacked ? "space-y-3" : "flex flex-wrap items-center justify-between gap-x-6 gap-y-2",
-      )}
-    >
-      <Label htmlFor={htmlFor} className="block min-w-0 flex-1">
-        <span className="block text-sm font-medium text-text">{label}</span>
-        {hint ? <span className="mt-0.5 block text-xs text-text-muted">{hint}</span> : null}
-      </Label>
-      {children ? <div className={cn(!stacked && "shrink-0")}>{children}</div> : null}
-    </div>
+    <SettingsFieldContext.Provider value={{ labelId, hintId }}>
+      <div
+        className={cn(
+          "px-4 py-3.5",
+          stacked ? "space-y-3" : "flex flex-wrap items-center justify-between gap-x-6 gap-y-2",
+        )}
+      >
+        <Label htmlFor={htmlFor} className="block min-w-0 flex-1">
+          <span id={labelId} className="block text-sm font-medium text-text">
+            {label}
+          </span>
+          {hint ? (
+            <span id={hintId} className="mt-0.5 block text-xs text-text-muted">
+              {hint}
+            </span>
+          ) : null}
+        </Label>
+        {children ? <div className={cn(!stacked && "shrink-0")}>{children}</div> : null}
+      </div>
+    </SettingsFieldContext.Provider>
   );
 }
 
@@ -70,19 +88,31 @@ export function Switch({
   onChange,
   label,
   id,
+  labelledBy,
+  describedBy,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
-  label: string;
+  /** Fallback accessible name when rendered without a visible label or SettingsRow. */
+  label?: string;
   id?: string;
+  labelledBy?: string;
+  describedBy?: string;
 }) {
+  const field = useContext(SettingsFieldContext);
+  const ariaLabelledBy = labelledBy ?? field?.labelId;
+  const ariaDescribedBy = describedBy ?? field?.hintId;
+  const ariaLabel = ariaLabelledBy ? undefined : label;
+
   return (
     <button
       id={id}
       type="button"
       role="switch"
       aria-checked={checked}
-      aria-label={label}
+      aria-labelledby={ariaLabelledBy}
+      aria-describedby={ariaDescribedBy}
+      aria-label={ariaLabel}
       onClick={() => onChange(!checked)}
       className={cn(
         "toki-hit toki-hit-lg relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150",
