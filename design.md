@@ -70,10 +70,13 @@ The UI should look like a **serious desktop application that happens to contain 
 --color-surface-active: #2B2633;
 
 --color-border: #302B38;
+--color-border-control: #787086;
 
---color-text-primary: #F4F1F5;
+--color-text: #F4F1F5;
 --color-text-secondary: #B8B2BE;
---color-text-muted: #8A8494;
+--color-text-muted: #9E98A8;
+
+--color-accent-fg: #1A0710;
 ```
 
 `--color-text-muted` must pass WCAG AA (4.5:1) against the base background and surfaces when used for text. Icons may render one step dimmer if they still clear the 3:1 non-text threshold.
@@ -108,7 +111,7 @@ Do not create large jumps in brightness between adjacent UI layers.
 Primary accent:
 
 ```css
---color-accent: #F84982;
+--color-accent: #FF70A0;
 ```
 
 The accent is used for:
@@ -128,12 +131,14 @@ Pink should be **an accent, not a background color for entire sections**.
 ### Accent variants
 
 ```css
---color-accent-soft: rgba(248, 73, 130, 0.10);
---color-accent-medium: rgba(248, 73, 130, 0.18);
---color-accent-strong: #F84982;
+--color-accent-soft: rgba(255, 112, 160, 0.10);
+--color-accent-medium: rgba(255, 112, 160, 0.18);
+--color-accent-strong: #FF70A0;
 ```
 
 Use tinted backgrounds instead of large blocks of solid pink.
+
+> **Brand pink vs. UI accent:** Brand marks (`assets/toki.svg`, `assets/toki-wordmark.svg`, `code/src/assets/toki.svg`) and Discord embeds (`code/src/lib/discover/discord.ts`) intentionally retain `#F84982` for brand identity, while UI chrome uses the WCAG AA calibrated `#FF70A0`.
 
 ---
 
@@ -141,7 +146,7 @@ Use tinted backgrounds instead of large blocks of solid pink.
 
 ```css
 --color-success: #35C89A;
---color-error: #E95C73;
+--color-error: #F5768A;
 --color-warning: #E7B65C;
 --color-info: #7D9BE8;
 ```
@@ -247,7 +252,7 @@ It should be visually separated from the application background without requirin
 ```text
 background: transparent
 text: #B8B2BE
-icon: #8A8494
+icon: #9E98A8
 ```
 
 #### Hover
@@ -260,9 +265,9 @@ text: #F4F1F5
 #### Active
 
 ```text
-background: rgba(248, 73, 130, 0.10)
-text: #F84982
-icon: #F84982
+background: rgba(255, 112, 160, 0.10)
+text: #FF70A0
+icon: #FF70A0
 ```
 
 Navigation should be compact and functional.
@@ -347,7 +352,7 @@ Episode 18 / 28
 Active progress:
 
 ```css
-background: #F84982;
+background: #FF70A0;
 ```
 
 Track:
@@ -679,10 +684,16 @@ The application should feel structured rather than bubbly.
 
 Borders should be subtle.
 
-Default:
+Default (structural dividers, cards, and panels):
 
 ```css
-border: 1px solid #302B38;
+border: 1px solid #302B38; /* --color-border */
+```
+
+Interactive controls (inputs, selects, textareas, and buttons — clearing WCAG 3:1 non-text contrast):
+
+```css
+border: 1px solid #787086; /* --color-border-control */
 ```
 
 Do not use bright borders.
@@ -720,17 +731,17 @@ rather than large shadows.
 ### Primary
 
 ```text
-background: #F84982
+background: #FF70A0
 color: #1A0710
 ```
 
-White text on the accent only reaches 3.35:1 — acceptable for large display text but failing AA for normal button labels. Dark text on the accent passes AA at every size, so primary buttons and small accent chips use near-black text. Use white-on-accent only for text ≥ 24px (or ≥ 19px bold).
+Always pair `--color-accent` (`#FF70A0`) with `--color-accent-fg` (`#1A0710`, 7.47:1) at every size — including primary buttons, accent chips, and large headings. White text on `#FF70A0` reaches only 2.60:1 and fails WCAG AA even for large text.
 
 ### Secondary
 
 ```text
 background: #25212C
-border: #302B38
+border: #787086
 color: #F4F1F5
 ```
 
@@ -1094,7 +1105,7 @@ without copying either product's proprietary branding.
      +
 #1D1A23
      +
-#F84982
+#FF70A0
      +
 MODERN SANS TYPOGRAPHY
      +
