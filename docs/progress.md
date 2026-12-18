@@ -62,6 +62,7 @@ _Rotation rule: keep only the most recent entries here (up to ~5 entries / keep 
 ### 2026-12-18 — Frontend test runner
 
 - Run frontend tests through `bun run test` from `code/`. The Node test suites share one loader, and the TypeScript check includes test files.
+- The test loader resolves directory imports to their index files and supports `.mjs` aliases.
 
 ### 2026-12-17 — Player validation and control contrast
 
