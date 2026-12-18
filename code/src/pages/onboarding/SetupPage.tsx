@@ -12,22 +12,6 @@ import { OnboardingLayout } from "./layout";
 import { SetupStepView } from "./setupSteps";
 import { GhostButton, PrimaryButton, StepFrame } from "./ui";
 
-export type SetupSearch = { all?: boolean; from?: string };
-
-export function parseSetupSearch(search: Record<string, unknown>): SetupSearch {
-  return {
-    all: search.all === true || search.all === "1" || search.all === 1 ? true : undefined,
-    // Only in-app paths (never somewhere arbitrary), and never back into setup itself.
-    from:
-      typeof search.from === "string" &&
-      search.from.startsWith("/") &&
-      !search.from.startsWith("//") &&
-      !search.from.startsWith("/setup")
-        ? search.from
-        : undefined,
-  };
-}
-
 type Phase = "intro" | number | "done";
 
 export function SetupPage() {

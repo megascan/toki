@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Compass, Eye, HardDrive, Info, MonitorPlay, Smartphone, UserRound, type LucideIcon } from "lucide-react";
 import { ANILIST_CLIENT_ID, ANILIST_REDIRECT_URI } from "@/lib/anilist/auth";
 import { useAuth } from "@/lib/auth-context";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
-import { DevicesSettings } from "@/components/DevicesSettings";
 import { DiscoverySettings } from "@/components/DiscoverySettings";
 import { ListDataSettings } from "@/components/ListTransfer";
 import { WatchPrefsFields } from "@/components/WatchPrefsFields";
@@ -26,7 +25,12 @@ import { inTauri } from "@/lib/secrets";
 import { cn } from "@/lib/utils";
 import { clearImageCache, imageCacheStats, type ImageCacheStats } from "@/lib/images";
 import { clearQueryCache, queryCacheBytes } from "@/lib/query-cache";
+import type { SettingsTab } from "@/lib/route-search";
 import { Img } from "@/components/Img";
+
+const DevicesSettings = lazy(() =>
+  import("@/components/DevicesSettings").then((m) => ({ default: m.DevicesSettings })),
+);
 
 const TABS = [
   { id: "account", label: "Account", icon: UserRound, blurb: "Your profile, your list's data, profile lock, and who else uses this Toki." },
@@ -35,15 +39,7 @@ const TABS = [
   { id: "discovery", label: "Discovery", icon: Compass, blurb: "How For you builds your taste profile and picks new shows." },
   { id: "devices", label: "Devices", icon: Smartphone, blurb: "Open Toki from your phone or tablet, over your home network." },
   { id: "about", label: "About", icon: Info, blurb: "Version, setup, and what's coming." },
-] as const satisfies readonly { id: string; label: string; icon: LucideIcon; blurb: string }[];
-
-export type SettingsTab = (typeof TABS)[number]["id"];
-export type SettingsSearch = { tab?: SettingsTab };
-
-export function parseSettingsSearch(search: Record<string, unknown>): SettingsSearch {
-  const tab = TABS.find((t) => t.id === search.tab);
-  return { tab: tab?.id };
-}
+] as const satisfies readonly { id: SettingsTab; label: string; icon: LucideIcon; blurb: string }[];
 
 /** Tabs that configure this computer (system tools, the LAN server) — not shown on a paired phone. */
 const DESKTOP_TABS: readonly SettingsTab[] = ["player", "devices"];
@@ -105,7 +101,11 @@ export function SettingsPage() {
             {active.id === "watching" ? <WatchingTab /> : null}
             {active.id === "player" ? <PlayerTab /> : null}
             {active.id === "discovery" ? <DiscoverySettings /> : null}
-            {active.id === "devices" ? <DevicesSettings /> : null}
+            {active.id === "devices" ? (
+              <Suspense fallback={null}>
+                <DevicesSettings />
+              </Suspense>
+            ) : null}
             {active.id === "about" ? <AboutTab /> : null}
           </div>
         </div>
