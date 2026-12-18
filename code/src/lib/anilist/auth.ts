@@ -1,5 +1,5 @@
-import { Store } from "@tauri-apps/plugin-store";
 import { inRemote } from "@/lib/remote";
+import { runtimeLoadStore, runtimeLocalStorage, type RuntimeStore } from "@/lib/runtime";
 import { inTauri, keyringDelete, keyringGet, keyringSet, type SecretKey } from "@/lib/secrets";
 
 const LEGACY_KEY = "anilist_access_token";
@@ -12,9 +12,9 @@ function tokenKey(profileId: number): SecretKey {
   return `anilist_access_token:${profileId}`;
 }
 
-async function getStore(): Promise<Store | null> {
+async function getStore(): Promise<RuntimeStore | null> {
   if (!inTauri()) return null;
-  return Store.load(STORE_FILE);
+  return runtimeLoadStore(STORE_FILE);
 }
 
 // The token is (almost) full-account scope, so on desktop it lives in the OS
@@ -23,7 +23,7 @@ async function getStore(): Promise<Store | null> {
 
 async function readToken(key: SecretKey): Promise<string | null> {
   const store = await getStore();
-  if (!store) return memory.get(key) ?? localStorage.getItem(key);
+  if (!store) return memory.get(key) ?? runtimeLocalStorage()?.getItem(key) ?? null;
   try {
     const fromKeyring = await keyringGet(key);
     if (fromKeyring) return fromKeyring;
@@ -38,7 +38,7 @@ async function deleteToken(key: SecretKey): Promise<void> {
   const store = await getStore();
   if (!store) {
     memory.delete(key);
-    localStorage.removeItem(key);
+    runtimeLocalStorage()?.removeItem(key);
     return;
   }
   try {
@@ -62,7 +62,7 @@ export async function setStoredToken(profileId: number, token: string): Promise<
   if (!store) {
     memory.set(key, token);
     // A paired phone gets the token fresh from the computer each launch.
-    if (!inRemote()) localStorage.setItem(key, token);
+    if (!inRemote()) runtimeLocalStorage()?.setItem(key, token);
     return;
   }
   try {
@@ -116,7 +116,7 @@ export function tokenUserId(token: string): number | null {
  * Forks can point at their own client with VITE_ANILIST_CLIENT_ID.
  */
 export const ANILIST_CLIENT_ID =
-  (import.meta.env.VITE_ANILIST_CLIENT_ID as string | undefined)?.trim() || "50558";
+  (import.meta.env?.VITE_ANILIST_CLIENT_ID as string | undefined)?.trim() || "50558";
 
 /** Must match the Redirect URL registered on the AniList client above. */
 export const ANILIST_REDIRECT_URI = "toki://auth/callback";
@@ -127,7 +127,7 @@ export const ANILIST_REDIRECT_URI = "toki://auth/callback";
  * token for the person to copy back into Toki. Unset → phones pair by QR only.
  */
 export const ANILIST_PIN_CLIENT_ID =
-  (import.meta.env.VITE_ANILIST_PIN_CLIENT_ID as string | undefined)?.trim() || null;
+  (import.meta.env?.VITE_ANILIST_PIN_CLIENT_ID as string | undefined)?.trim() || null;
 
 export function buildAuthorizeUrl(clientId = ANILIST_CLIENT_ID): string {
   const params = new URLSearchParams({
@@ -179,4 +179,9 @@ export function parseOAuthCallback(input: string): string | null {
     hash = trimmed.includes("?") ? trimmed.slice(trimmed.indexOf("?") + 1) : trimmed;
   }
   return new URLSearchParams(hash).get("access_token")?.trim() || null;
+}
+
+/** Reset in-memory token cache (intended for tests). */
+export function resetAuth(): void {
+  memory.clear();
 }

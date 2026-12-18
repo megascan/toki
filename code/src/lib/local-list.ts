@@ -12,7 +12,6 @@
  * Scores are POINT_10_DECIMAL (0–10, one decimal), entry ids are the media id
  * (one entry per show).
  */
-import { Store } from "@tauri-apps/plugin-store";
 import { fetchMediaSummaries, mediaSummary, type SaveListInput } from "@/lib/anilist/api";
 import type {
   FuzzyDate,
@@ -22,6 +21,7 @@ import type {
   MediaListStatus,
   ScoreFormat,
 } from "@/lib/anilist/types";
+import { runtimeLoadStore, runtimeLocalStorage, type RuntimeStore } from "@/lib/runtime";
 import { inTauri } from "@/lib/secrets";
 
 export const LOCAL_SCORE_FORMAT: ScoreFormat = "POINT_10_DECIMAL";
@@ -37,15 +37,15 @@ const EMPTY = (): LocalList => ({ version: 1, entries: [], refreshedAt: 0 });
 
 const storeKey = (profileId: number) => `list:${profileId}`;
 
-async function store(): Promise<Store | null> {
-  return inTauri() ? Store.load(STORE_FILE) : null;
+async function store(): Promise<RuntimeStore | null> {
+  return inTauri() ? runtimeLoadStore(STORE_FILE) : null;
 }
 
 async function load(profileId: number): Promise<LocalList> {
   const s = await store();
   const raw = s
     ? await s.get<LocalList>(storeKey(profileId))
-    : (JSON.parse(localStorage.getItem(LS_PREFIX + profileId) ?? "null") as LocalList | null);
+    : (JSON.parse(runtimeLocalStorage()?.getItem(LS_PREFIX + profileId) ?? "null") as LocalList | null);
   if (!raw || !Array.isArray(raw.entries)) return EMPTY();
   return { version: 1, entries: raw.entries, refreshedAt: raw.refreshedAt ?? 0 };
 }
@@ -53,7 +53,7 @@ async function load(profileId: number): Promise<LocalList> {
 async function save(profileId: number, list: LocalList): Promise<void> {
   const s = await store();
   if (!s) {
-    localStorage.setItem(LS_PREFIX + profileId, JSON.stringify(list));
+    runtimeLocalStorage()?.setItem(LS_PREFIX + profileId, JSON.stringify(list));
     return;
   }
   await s.set(storeKey(profileId), list);
@@ -228,7 +228,7 @@ export async function clearLocalList(profileId: number): Promise<void> {
   if (s) {
     await s.delete(storeKey(profileId));
     await s.save();
-  } else localStorage.removeItem(LS_PREFIX + profileId);
+  } else runtimeLocalStorage()?.removeItem(LS_PREFIX + profileId);
 }
 
 // ─── Show snapshots ─────────────────────────────────────────────────────────
@@ -259,4 +259,10 @@ export function refreshLocalMedia(profileId: number, { force = false } = {}): Pr
   })().finally(() => refreshing.delete(profileId));
   refreshing.set(profileId, job);
   return job;
+}
+
+/** Reset per-profile write locks and in-flight refresh promises (intended for tests). */
+export function resetLocalList(): void {
+  locks.clear();
+  refreshing.clear();
 }

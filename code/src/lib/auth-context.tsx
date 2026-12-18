@@ -71,7 +71,7 @@ type Session = { id: number; token: string | null };
 
 const AuthContext = createContext<AuthState | null>(null);
 
-function isAuthFailure(err: unknown): boolean {
+export function isAuthFailure(err: unknown): boolean {
   if (err instanceof AniListError) {
     if (err.status === 401 || err.status === 403) return true;
     const m = err.message.toLowerCase();
@@ -89,7 +89,7 @@ function isAuthFailure(err: unknown): boolean {
  * The user id comes from the JWT, so this works offline; name and avatar fill
  * in once the Viewer query lands.
  */
-async function migrateLegacySession(): Promise<void> {
+export async function migrateLegacySession(): Promise<void> {
   if (getProfiles().length) return;
   const legacy = await getLegacyToken().catch(() => null);
   if (!legacy) return;

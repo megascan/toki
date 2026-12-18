@@ -18,6 +18,7 @@
  * Device-level things (player path, title maps, volume, sidebar) stay shared.
  */
 import { useSyncExternalStore } from "react";
+import { runtimeLocalStorage } from "@/lib/runtime";
 import type { KV } from "@/lib/setup";
 
 export type Profile = {
@@ -42,6 +43,7 @@ let cache: Profile[] | null = null;
 let activeId: number | null = null;
 const listeners = new Set<() => void>();
 const activeListeners = new Set<() => void>();
+const persistentActiveListeners = new Set<() => void>();
 
 function emit() {
   for (const l of listeners) l();
@@ -50,7 +52,7 @@ function emit() {
 function read(): Profile[] {
   if (cache) return cache;
   try {
-    const raw = JSON.parse(localStorage.getItem(KEY) ?? "null") as Profile[] | null;
+    const raw = JSON.parse(runtimeLocalStorage()?.getItem(KEY) ?? "null") as Profile[] | null;
     cache = Array.isArray(raw) ? raw.filter((p) => Number.isInteger(p?.id) && (p.id > 0 || isLocalProfile(p))) : [];
   } catch {
     cache = [];
@@ -61,7 +63,7 @@ function read(): Profile[] {
 function write(next: Profile[]) {
   cache = next;
   try {
-    localStorage.setItem(KEY, JSON.stringify(next));
+    runtimeLocalStorage()?.setItem(KEY, JSON.stringify(next));
   } catch {
     // Keep the in-memory list for this session.
   }
@@ -137,13 +139,15 @@ export function getActiveProfileId(): number | null {
 export function setActiveProfileId(id: number | null) {
   if (id === activeId) return;
   activeId = id;
+  for (const l of persistentActiveListeners) l();
   for (const l of activeListeners) l();
 }
 
 /** For module-level caches (prefs, setup) that must reset when the profile changes. */
-export function onActiveProfileChange(l: () => void): () => void {
-  activeListeners.add(l);
-  return () => activeListeners.delete(l);
+export function onActiveProfileChange(l: () => void, opts?: { persistent?: boolean }): () => void {
+  const target = opts?.persistent ? persistentActiveListeners : activeListeners;
+  target.add(l);
+  return () => target.delete(l);
 }
 
 // ─── Per-profile local storage ──────────────────────────────────────────────
@@ -155,8 +159,8 @@ export function scopedKey(key: string, id: number | null = activeId): string {
 /** localStorage, namespaced to the active profile (keys resolved per call). */
 export function profileStorage(): KV {
   return {
-    getItem: (k) => localStorage.getItem(scopedKey(k)),
-    setItem: (k, v) => localStorage.setItem(scopedKey(k), v),
+    getItem: (k) => runtimeLocalStorage()?.getItem(scopedKey(k)) ?? null,
+    setItem: (k, v) => runtimeLocalStorage()?.setItem(scopedKey(k), v),
   };
 }
 
@@ -166,8 +170,10 @@ export const PROFILE_LS_KEYS = ["toki:prefs", "toki:setup"] as const;
 /** A profile's prefs and setup, handed to a newly paired device so it doesn't re-ask them. */
 export function profileSeed(id: number): Record<string, string> {
   const seed: Record<string, string> = {};
+  const ls = runtimeLocalStorage();
+  if (!ls) return seed;
   for (const key of PROFILE_LS_KEYS) {
-    const v = localStorage.getItem(scopedKey(key, id));
+    const v = ls.getItem(scopedKey(key, id));
     if (v != null) seed[key] = v;
   }
   return seed;
@@ -175,12 +181,14 @@ export function profileSeed(id: number): Record<string, string> {
 
 /** Move unscoped (pre-profiles / pre-sign-in) localStorage data to a profile. */
 export function adoptUnscopedLocal(id: number) {
+  const ls = runtimeLocalStorage();
+  if (!ls) return;
   for (const key of PROFILE_LS_KEYS) {
     try {
-      const v = localStorage.getItem(key);
+      const v = ls.getItem(key);
       if (v == null) continue;
-      if (localStorage.getItem(scopedKey(key, id)) == null) localStorage.setItem(scopedKey(key, id), v);
-      localStorage.removeItem(key);
+      if (ls.getItem(scopedKey(key, id)) == null) ls.setItem(scopedKey(key, id), v);
+      ls.removeItem(key);
     } catch {
       // Best effort: worst case this person picks their prefs again.
     }
@@ -189,10 +197,12 @@ export function adoptUnscopedLocal(id: number) {
 
 /** Copy one profile's localStorage data to another that has none yet (moving a local profile to AniList). */
 export function copyProfileLocal(from: number, to: number) {
+  const ls = runtimeLocalStorage();
+  if (!ls) return;
   for (const key of PROFILE_LS_KEYS) {
     try {
-      const v = localStorage.getItem(scopedKey(key, from));
-      if (v != null && localStorage.getItem(scopedKey(key, to)) == null) localStorage.setItem(scopedKey(key, to), v);
+      const v = ls.getItem(scopedKey(key, from));
+      if (v != null && ls.getItem(scopedKey(key, to)) == null) ls.setItem(scopedKey(key, to), v);
     } catch {
       // Best effort.
     }
@@ -200,9 +210,11 @@ export function copyProfileLocal(from: number, to: number) {
 }
 
 export function clearProfileLocal(id: number) {
+  const ls = runtimeLocalStorage();
+  if (!ls) return;
   for (const key of PROFILE_LS_KEYS) {
     try {
-      localStorage.removeItem(scopedKey(key, id));
+      ls.removeItem(scopedKey(key, id));
     } catch {
       // ignore
     }
@@ -269,4 +281,17 @@ export async function verifyProfilePin(id: number, pin: string, now = Date.now()
   const locked = count >= MAX_TRIES;
   tries.set(id, { count: locked ? 0 : count, until: locked ? now + COOLDOWN_MS : 0 });
   return { ok: false, retryInMs: locked ? COOLDOWN_MS : 0 };
+}
+
+/** Reset profile cache, active profile, non-persistent listeners, and PIN attempts (intended for tests). */
+export function resetProfiles(): void {
+  const hadActive = activeId !== null;
+  cache = null;
+  activeId = null;
+  listeners.clear();
+  activeListeners.clear();
+  tries.clear();
+  if (hadActive) {
+    for (const l of persistentActiveListeners) l();
+  }
 }

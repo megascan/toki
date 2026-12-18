@@ -107,7 +107,7 @@ let sessionPrompt: boolean | null = null;
 // A different person is watching — decide again for them.
 onActiveProfileChange(() => {
   sessionPrompt = null;
-});
+}, { persistent: true });
 
 export function shouldPromptThisSession(): boolean {
   if (sessionPrompt === null) sessionPrompt = shouldPromptSetup();
