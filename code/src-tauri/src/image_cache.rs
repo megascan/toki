@@ -35,45 +35,198 @@ const TOUCH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 type FetchResult = Result<Vec<u8>, (u16, String)>;
 type InFlightSlot = Arc<(Mutex<Option<FetchResult>>, Condvar)>;
 
-static DIR: OnceLock<PathBuf> = OnceLock::new();
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build())
-}
-
-fn inflight() -> &'static Mutex<HashMap<PathBuf, InFlightSlot>> {
-    static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, InFlightSlot>>> = OnceLock::new();
-    INFLIGHT.get_or_init(Default::default)
-}
+static CACHE: OnceLock<ImageCache> = OnceLock::new();
 
 /// Ensures the leader always removes its in-flight key and wakes waiters, even on panic.
-struct InFlightGuard {
+struct InFlightGuard<'a> {
+    inflight: &'a Mutex<HashMap<PathBuf, InFlightSlot>>,
     key: PathBuf,
     slot: InFlightSlot,
     completed: bool,
 }
 
-impl InFlightGuard {
+impl InFlightGuard<'_> {
     fn finish(mut self, result: &FetchResult) {
         self.completed = true;
-        inflight().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
         let (lock, cvar) = &*self.slot;
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
         cvar.notify_all();
     }
 }
 
-impl Drop for InFlightGuard {
+impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            inflight().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+            self.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
             let (lock, cvar) = &*self.slot;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(Err((502, "image fetch panicked".to_string())));
             cvar.notify_all();
         }
+    }
+}
+
+pub struct ImageCache {
+    dir: PathBuf,
+    agent: ureq::Agent,
+    inflight: Mutex<HashMap<PathBuf, InFlightSlot>>,
+    tmp_seq: AtomicU64,
+    #[cfg(test)]
+    allow_test_hosts: Vec<String>,
+    #[cfg(test)]
+    allow_http: bool,
+}
+
+impl ImageCache {
+    pub fn new(dir: PathBuf, agent: ureq::Agent) -> Self {
+        Self {
+            dir,
+            agent,
+            inflight: Mutex::new(HashMap::new()),
+            tmp_seq: AtomicU64::new(0),
+            #[cfg(test)]
+            allow_test_hosts: Vec::new(),
+            #[cfg(test)]
+            allow_http: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_hosts(dir: PathBuf, agent: ureq::Agent, hosts: Vec<String>, allow_http: bool) -> Self {
+        Self {
+            dir,
+            agent,
+            inflight: Mutex::new(HashMap::new()),
+            tmp_seq: AtomicU64::new(0),
+            allow_test_hosts: hosts,
+            allow_http,
+        }
+    }
+
+    fn url_allowed(&self, url: &Url) -> bool {
+        if allowed(url) {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            let scheme_ok = url.scheme() == "https" || (self.allow_http && url.scheme() == "http");
+            let host = url.host_str().unwrap_or_default();
+            if scheme_ok && self.allow_test_hosts.iter().any(|h| h == host) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn fetch_remote(&self, url: &str) -> FetchResult {
+        let resp = self.agent.get(url).call().map_err(|e| match e {
+            ureq::Error::Status(code, _) => (code, format!("AniList returned {code}")),
+            other => (502, other.to_string()),
+        })?;
+        if !resp.content_type().starts_with("image/") {
+            return Err((502, format!("not an image ({})", resp.content_type())));
+        }
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .take(MAX_IMAGE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| (502, e.to_string()))?;
+        if bytes.len() as u64 > MAX_IMAGE {
+            return Err((502, "image too large".into()));
+        }
+        Ok(bytes)
+    }
+
+    fn get_or_fetch<F>(&self, url: &str, fetch: F) -> FetchResult
+    where
+        F: FnOnce(&str) -> FetchResult,
+    {
+        let file = path_for(&self.dir, url);
+
+        if let Ok(bytes) = fs::read(&file) {
+            touch(&file);
+            return Ok(bytes);
+        }
+
+        let (slot, is_leader) = {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&file) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new((Mutex::new(None), Condvar::new()));
+                map.insert(file.clone(), Arc::clone(&created));
+                (created, true)
+            }
+        };
+
+        if !is_leader {
+            let (lock, cvar) = &*slot;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while state.is_none() {
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            return state.as_ref().expect("in-flight slot populated").clone();
+        }
+
+        let guard = InFlightGuard {
+            inflight: &self.inflight,
+            key: file.clone(),
+            slot,
+            completed: false,
+        };
+
+        if let Ok(bytes) = fs::read(&file) {
+            touch(&file);
+            let res = Ok(bytes);
+            guard.finish(&res);
+            return res;
+        }
+
+        let res = fetch(url);
+        if let Ok(bytes) = &res {
+            // Write-then-rename so a half-written file is never served.
+            if let Some(parent) = file.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+            let tmp = file.with_extension(format!("tmp{}-{seq}", std::process::id()));
+            let saved = fs::File::create(&tmp)
+                .and_then(|mut f| f.write_all(bytes))
+                .and_then(|_| fs::rename(&tmp, &file));
+            if let Err(e) = saved {
+                let _ = fs::remove_file(&tmp);
+                eprintln!("toki: couldn't cache {url}: {e}");
+            }
+        }
+
+        guard.finish(&res);
+        res
+    }
+
+    /// Cached bytes for an AniList image URL, downloading on a miss. Err is (HTTP status, reason).
+    pub fn get(&self, raw: &str) -> FetchResult {
+        let url = Url::parse(raw).map_err(|_| (400, "not a URL".to_string()))?;
+        if !self.url_allowed(&url) {
+            return Err((403, "only AniList images are cached".into()));
+        }
+        self.get_or_fetch(url.as_str(), |u| self.fetch_remote(u))
+    }
+
+    pub fn stats(&self) -> ImageCacheStats {
+        let (files, _) = scan(&self.dir);
+        ImageCacheStats {
+            bytes: files.iter().map(|f| f.1).sum(),
+            files: files.len() as u64,
+            max_bytes: MAX_BYTES,
+        }
+    }
+
+    pub fn clear(&self) -> Result<(), String> {
+        for shard in fs::read_dir(&self.dir).map_err(|e| e.to_string())?.flatten() {
+            let _ = fs::remove_dir_all(shard.path());
+        }
+        Ok(())
     }
 }
 
@@ -88,7 +241,8 @@ pub fn init(app: &AppHandle) {
         eprintln!("toki: image cache unavailable: {e}");
         return;
     }
-    let _ = DIR.set(dir.clone());
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+    let _ = CACHE.set(ImageCache::new(dir.clone(), agent));
     std::thread::spawn(move || prune(&dir, MAX_BYTES));
 }
 
@@ -124,98 +278,10 @@ fn touch(file: &Path) {
     }
 }
 
-fn fetch_remote(url: &str) -> FetchResult {
-    let resp = agent().get(url).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => (code, format!("AniList returned {code}")),
-        other => (502, other.to_string()),
-    })?;
-    if !resp.content_type().starts_with("image/") {
-        return Err((502, format!("not an image ({})", resp.content_type())));
-    }
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(MAX_IMAGE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| (502, e.to_string()))?;
-    if bytes.len() as u64 > MAX_IMAGE {
-        return Err((502, "image too large".into()));
-    }
-    Ok(bytes)
-}
-
-fn get_or_fetch<F>(dir: &Path, url: &str, fetch: F) -> FetchResult
-where
-    F: FnOnce(&str) -> FetchResult,
-{
-    let file = path_for(dir, url);
-
-    if let Ok(bytes) = fs::read(&file) {
-        touch(&file);
-        return Ok(bytes);
-    }
-
-    let (slot, is_leader) = {
-        let mut map = inflight().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&file) {
-            (Arc::clone(existing), false)
-        } else {
-            let created = Arc::new((Mutex::new(None), Condvar::new()));
-            map.insert(file.clone(), Arc::clone(&created));
-            (created, true)
-        }
-    };
-
-    if !is_leader {
-        let (lock, cvar) = &*slot;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while state.is_none() {
-            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        return state.as_ref().expect("in-flight slot populated").clone();
-    }
-
-    let guard = InFlightGuard {
-        key: file.clone(),
-        slot,
-        completed: false,
-    };
-
-    if let Ok(bytes) = fs::read(&file) {
-        touch(&file);
-        let res = Ok(bytes);
-        guard.finish(&res);
-        return res;
-    }
-
-    let res = fetch(url);
-    if let Ok(bytes) = &res {
-        // Write-then-rename so a half-written file is never served.
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = file.with_extension(format!("tmp{}-{seq}", std::process::id()));
-        let saved = fs::File::create(&tmp)
-            .and_then(|mut f| f.write_all(bytes))
-            .and_then(|_| fs::rename(&tmp, &file));
-        if let Err(e) = saved {
-            let _ = fs::remove_file(&tmp);
-            eprintln!("toki: couldn't cache {url}: {e}");
-        }
-    }
-
-    guard.finish(&res);
-    res
-}
-
 /// Cached bytes for an AniList image URL, downloading on a miss. Err is (HTTP status, reason).
 fn get(raw: &str) -> FetchResult {
-    let url = Url::parse(raw).map_err(|_| (400, "not a URL".to_string()))?;
-    if !allowed(&url) {
-        return Err((403, "only AniList images are cached".into()));
-    }
-    let dir = DIR.get().ok_or((503, "image cache unavailable".to_string()))?;
-    get_or_fetch(dir, url.as_str(), fetch_remote)
+    let cache = CACHE.get().ok_or((503, "image cache unavailable".to_string()))?;
+    cache.get(raw)
 }
 
 /// `tokiimg://` handler. Disk and network work happen off the webview's thread.
@@ -285,26 +351,26 @@ pub struct ImageCacheStats {
 
 #[tauri::command(async)]
 pub fn image_cache_stats() -> ImageCacheStats {
-    let (files, _) = DIR.get().map(|d| scan(d)).unwrap_or_default();
-    ImageCacheStats {
-        bytes: files.iter().map(|f| f.1).sum(),
-        files: files.len() as u64,
+    CACHE.get().map(ImageCache::stats).unwrap_or(ImageCacheStats {
+        bytes: 0,
+        files: 0,
         max_bytes: MAX_BYTES,
-    }
+    })
 }
 
 #[tauri::command(async)]
 pub fn image_cache_clear() -> Result<(), String> {
-    let dir = DIR.get().ok_or("image cache unavailable")?;
-    for shard in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-        let _ = fs::remove_dir_all(shard.path());
-    }
-    Ok(())
+    let cache = CACHE.get().ok_or("image cache unavailable")?;
+    cache.clear()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use tiny_http::{Header, Response as HttpResponse, Server, StatusCode};
 
     #[test]
     fn only_anilist_https_hosts() {
@@ -325,23 +391,63 @@ mod tests {
         assert_eq!(sniff(b"<html>"), "application/octet-stream");
     }
 
-    /// Hits the real CDN: `cargo test --lib image_cache -- --ignored`.
     #[test]
-    #[ignore]
     fn downloads_once_then_serves_from_disk() {
-        let dir = std::env::temp_dir().join(format!("toki-img-net-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_t = Arc::clone(&hits);
+        let srv = Arc::clone(&server);
+        let jpeg_bytes = b"\xFF\xD8\xFF\xE0mock-jpeg-data".to_vec();
+        let jpeg_t = jpeg_bytes.clone();
+        let handle = thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                if req.url() == "/cover.jpg" {
+                    hits_t.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = HttpResponse::from_data(jpeg_t.clone());
+                    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]) {
+                        resp.add_header(h);
+                    }
+                    let _ = req.respond(resp);
+                } else {
+                    let _ = req.respond(HttpResponse::from_string("not found").with_status_code(StatusCode(404)));
+                }
+            }
+        });
+
+        let mut tag = [0u8; 6];
+        getrandom::fill(&mut tag).unwrap();
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("toki-img-net-{}-{hex}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        DIR.set(dir.clone()).unwrap();
-        let url = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-qQTzQnEJJ3oB.jpg";
-        let first = get(url).unwrap();
+
+        let cache = ImageCache::with_test_hosts(
+            dir.clone(),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build(),
+            vec!["127.0.0.1".into()],
+            true,
+        );
+        let url = format!("http://127.0.0.1:{port}/cover.jpg");
+        let first = cache.get(&url).unwrap();
+        assert_eq!(first, jpeg_bytes);
         assert_eq!(sniff(&first), "image/jpeg");
-        assert_eq!(fs::read(path_for(&dir, url)).unwrap(), first);
-        // Same bytes from disk, even with the network unreachable for this host.
-        let second = get(url).unwrap();
+        assert_eq!(fs::read(path_for(&dir, &url)).unwrap(), first);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second request is served from disk without hitting the server again.
+        let second = cache.get(&url).unwrap();
         assert_eq!(first, second);
-        assert_eq!(get("https://example.com/x.jpg").unwrap_err().0, 403);
-        assert!(get("https://s4.anilist.co/file/does-not-exist.jpg").is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        assert_eq!(cache.stats().files, 1);
+        assert_eq!(cache.get("https://example.com/x.jpg").unwrap_err().0, 403);
+        assert_eq!(cache.get(&format!("http://127.0.0.1:{port}/missing.jpg")).unwrap_err().0, 404);
+
+        cache.clear().unwrap();
+        assert_eq!(cache.stats().files, 0);
+
+        server.unblock();
+        let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -374,10 +480,13 @@ mod tests {
 
     #[test]
     fn deduplicates_concurrent_misses() {
-        use std::sync::atomic::AtomicUsize;
         use std::sync::Barrier;
 
         let dir = test_dir("dedup");
+        let cache = Arc::new(ImageCache::new(
+            dir.clone(),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build(),
+        ));
         let url = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/dedup.jpg";
         let payload = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
         let callers = 8;
@@ -386,13 +495,13 @@ mod tests {
 
         let mut handles = Vec::with_capacity(callers);
         for _ in 0..callers {
-            let dir = dir.clone();
+            let cache = Arc::clone(&cache);
             let payload = payload.clone();
             let start = Arc::clone(&start);
             let fetch_calls = Arc::clone(&fetch_calls);
             handles.push(std::thread::spawn(move || {
                 start.wait();
-                get_or_fetch(&dir, url, |_| {
+                cache.get_or_fetch(url, |_| {
                     fetch_calls.fetch_add(1, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(80));
                     Ok(payload)
@@ -411,10 +520,13 @@ mod tests {
 
     #[test]
     fn propagates_errors_without_caching_and_allows_retry() {
-        use std::sync::atomic::AtomicUsize;
         use std::sync::Barrier;
 
         let dir = test_dir("err-retry");
+        let cache = Arc::new(ImageCache::new(
+            dir.clone(),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build(),
+        ));
         let url = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/err.jpg";
         let callers = 4;
         let start = Arc::new(Barrier::new(callers));
@@ -422,12 +534,12 @@ mod tests {
 
         let mut handles = Vec::with_capacity(callers);
         for _ in 0..callers {
-            let dir = dir.clone();
+            let cache = Arc::clone(&cache);
             let start = Arc::clone(&start);
             let fetch_calls = Arc::clone(&fetch_calls);
             handles.push(std::thread::spawn(move || {
                 start.wait();
-                get_or_fetch(&dir, url, |_| {
+                cache.get_or_fetch(url, |_| {
                     fetch_calls.fetch_add(1, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(60));
                     Err((502, "upstream down".to_string()))
@@ -443,7 +555,7 @@ mod tests {
 
         // Subsequent retry should invoke the fetcher again and cache on success.
         let payload = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
-        let retry = get_or_fetch(&dir, url, |_| {
+        let retry = cache.get_or_fetch(url, |_| {
             fetch_calls.fetch_add(1, Ordering::SeqCst);
             Ok(payload.clone())
         });
@@ -455,29 +567,34 @@ mod tests {
 
     #[test]
     fn leader_panic_wakes_followers_and_cleans_up() {
+        use std::panic::AssertUnwindSafe;
         use std::sync::Barrier;
 
         let dir = test_dir("panic-guard");
+        let cache = Arc::new(ImageCache::new(
+            dir.clone(),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build(),
+        ));
         let url = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/panic.jpg";
         let entered_fetch = Arc::new(Barrier::new(2));
 
-        let dir_leader = dir.clone();
+        let cache_leader = Arc::clone(&cache);
         let entered_leader = Arc::clone(&entered_fetch);
         let leader = std::thread::spawn(move || {
-            let _ = std::panic::catch_unwind(|| {
-                let _ = get_or_fetch(&dir_leader, url, |_| {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let _ = cache_leader.get_or_fetch(url, |_| {
                     entered_leader.wait();
                     std::thread::sleep(Duration::from_millis(50));
                     panic!("simulated leader panic");
                 });
-            });
+            }));
         });
 
         // Wait until leader has inserted the in-flight entry and entered fetch.
         entered_fetch.wait();
-        let dir_follower = dir.clone();
+        let cache_follower = Arc::clone(&cache);
         let follower = std::thread::spawn(move || {
-            get_or_fetch(&dir_follower, url, |_| {
+            cache_follower.get_or_fetch(url, |_| {
                 unreachable!("follower should wait on leader, not fetch")
             })
         });
@@ -488,7 +605,7 @@ mod tests {
 
         // In-flight entry was cleaned up, so a follow-up request succeeds.
         let payload = vec![0xFF, 0xD8, 0xFF, 0xDB];
-        let recovered = get_or_fetch(&dir, url, |_| Ok(payload.clone())).unwrap();
+        let recovered = cache.get_or_fetch(url, |_| Ok(payload.clone())).unwrap();
         assert_eq!(recovered, payload);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -498,18 +615,23 @@ mod tests {
         use std::sync::Barrier;
 
         let dir = test_dir("unique-tmp");
+        let cache = Arc::new(ImageCache::new(
+            dir.clone(),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build(),
+        ));
         let workers = 8;
         let start = Arc::new(Barrier::new(workers));
         let mut handles = Vec::with_capacity(workers);
 
         for i in 0..workers {
             let dir = dir.clone();
+            let cache = Arc::clone(&cache);
             let start = Arc::clone(&start);
             handles.push(std::thread::spawn(move || {
                 let url = format!("https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/item-{i}.jpg");
                 let payload = vec![0xFF, 0xD8, 0xFF, i as u8];
                 start.wait();
-                let res = get_or_fetch(&dir, &url, |_| Ok(payload.clone())).unwrap();
+                let res = cache.get_or_fetch(&url, |_| Ok(payload.clone())).unwrap();
                 assert_eq!(res, payload);
                 assert_eq!(fs::read(path_for(&dir, &url)).unwrap(), payload);
             }));
@@ -535,7 +657,7 @@ mod tests {
     fn shared_agent_reuses_tcp_connections_on_loopback() {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::atomic::AtomicBool;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -606,10 +728,16 @@ mod tests {
         });
 
         let dir = test_dir("conn-reuse");
+        let cache = ImageCache::with_test_hosts(
+            dir.clone(),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build(),
+            vec!["127.0.0.1".into()],
+            true,
+        );
         let total_requests = 6;
         for i in 0..total_requests {
             let url = format!("http://{addr}/img/{i}.jpg");
-            let bytes = get_or_fetch(&dir, &url, fetch_remote).unwrap();
+            let bytes = cache.get(&url).unwrap();
             assert_eq!(bytes, body);
         }
 
@@ -624,7 +752,7 @@ mod tests {
         );
     }
 
-    /// Benchmarks cold-cache AniList loads (unpooled `ureq::get` vs shared `agent()`).
+    /// Benchmarks cold-cache AniList loads (unpooled `ureq::get` vs shared `ImageCache` agent).
     /// Run with: `cargo test --manifest-path code/src-tauri/Cargo.toml --lib image_cache::tests::benchmark_cold_cache_anilist_loads -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -655,11 +783,15 @@ mod tests {
         }
         let unpooled = t0.elapsed();
 
-        // Optimized: shared pooled agent() via get_or_fetch into a cold cache dir.
+        // Optimized: shared pooled ImageCache agent into a cold cache dir.
         let dir = test_dir("bench-pooled");
+        let cache = ImageCache::new(
+            dir.clone(),
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build(),
+        );
         let t1 = Instant::now();
         for url in &urls {
-            let bytes = get_or_fetch(&dir, url, fetch_remote).unwrap();
+            let bytes = cache.get(url).unwrap();
             assert!(!bytes.is_empty());
         }
         let pooled = t1.elapsed();

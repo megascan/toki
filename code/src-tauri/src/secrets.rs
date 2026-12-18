@@ -8,9 +8,127 @@
 //! available (e.g. a Linux session without a Secret Service daemon).
 
 use keyring::Entry;
+use std::sync::Arc;
 
 const SERVICE: &str = "com.toki.app";
 const ALLOWED_KEYS: &[&str] = &["anilist_access_token", "discord_webhook_url"];
+
+pub trait SecretStore: Send + Sync {
+    fn get(&self, service: &str, key: &str) -> Result<Option<String>, String>;
+    fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String>;
+    fn delete(&self, service: &str, key: &str) -> Result<(), String>;
+}
+
+pub struct KeyringStore;
+
+impl KeyringStore {
+    fn entry(service: &str, key: &str) -> Result<Entry, String> {
+        Entry::new(service, key).map_err(|e| format!("credential store: {e}"))
+    }
+}
+
+impl SecretStore for KeyringStore {
+    fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
+        match Self::entry(service, key)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("credential store: {e}")),
+        }
+    }
+
+    fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String> {
+        Self::entry(service, key)?
+            .set_password(value)
+            .map_err(|e| format!("credential store: {e}"))
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), String> {
+        match Self::entry(service, key)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("credential store: {e}")),
+        }
+    }
+}
+
+pub struct SecretsService {
+    store: Arc<dyn SecretStore>,
+}
+
+impl Default for SecretsService {
+    fn default() -> Self {
+        Self::new(Arc::new(KeyringStore))
+    }
+}
+
+impl SecretsService {
+    pub fn new(store: Arc<dyn SecretStore>) -> Self {
+        Self { store }
+    }
+
+    fn check_key(key: &str) -> Result<(), String> {
+        if !allowed(key) {
+            return Err(format!("secret key not allowed: {key}"));
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<String>, String> {
+        Self::check_key(key)?;
+        self.store.get(SERVICE, key)
+    }
+
+    pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        Self::check_key(key)?;
+        self.store.set(SERVICE, key, value)
+    }
+
+    pub fn delete(&self, key: &str) -> Result<(), String> {
+        Self::check_key(key)?;
+        self.store.delete(SERVICE, key)
+    }
+}
+
+#[cfg(test)]
+pub struct InMemorySecretStore {
+    entries: std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
+}
+
+#[cfg(test)]
+impl InMemorySecretStore {
+    pub fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl SecretStore for InMemorySecretStore {
+    fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .entries
+            .lock()
+            .map_err(|_| "secret store lock poisoned".to_string())?
+            .get(&(service.to_string(), key.to_string()))
+            .cloned())
+    }
+
+    fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String> {
+        self.entries
+            .lock()
+            .map_err(|_| "secret store lock poisoned".to_string())?
+            .insert((service.to_string(), key.to_string()), value.to_string());
+        Ok(())
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), String> {
+        self.entries
+            .lock()
+            .map_err(|_| "secret store lock poisoned".to_string())?
+            .remove(&(service.to_string(), key.to_string()));
+        Ok(())
+    }
+}
 
 fn allowed(key: &str) -> bool {
     let (base, profile) = match key.split_once(':') {
@@ -25,36 +143,20 @@ fn allowed(key: &str) -> bool {
         })
 }
 
-fn entry(key: &str) -> Result<Entry, String> {
-    if !allowed(key) {
-        return Err(format!("secret key not allowed: {key}"));
-    }
-    Entry::new(SERVICE, key).map_err(|e| format!("credential store: {e}"))
-}
-
 /// `Ok(None)` when nothing is stored; `Err` when the store itself is unusable.
 #[tauri::command(async)]
 pub fn secret_get(key: String) -> Result<Option<String>, String> {
-    match entry(&key)?.get_password() {
-        Ok(v) => Ok(Some(v)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("credential store: {e}")),
-    }
+    SecretsService::default().get(&key)
 }
 
 #[tauri::command(async)]
 pub fn secret_set(key: String, value: String) -> Result<(), String> {
-    entry(&key)?
-        .set_password(&value)
-        .map_err(|e| format!("credential store: {e}"))
+    SecretsService::default().set(&key, &value)
 }
 
 #[tauri::command(async)]
 pub fn secret_delete(key: String) -> Result<(), String> {
-    match entry(&key)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("credential store: {e}")),
-    }
+    SecretsService::default().delete(&key)
 }
 
 #[cfg(test)]
@@ -63,9 +165,10 @@ mod tests {
 
     #[test]
     fn rejects_unlisted_keys() {
-        assert!(secret_get("ssh_private_key".into()).is_err());
-        assert!(secret_set("anything".into(), "x".into()).is_err());
-        assert!(secret_delete("anything".into()).is_err());
+        let svc = SecretsService::new(Arc::new(InMemorySecretStore::new()));
+        assert!(svc.get("ssh_private_key").is_err());
+        assert!(svc.set("anything", "x").is_err());
+        assert!(svc.delete("anything").is_err());
     }
 
     #[test]
@@ -83,14 +186,16 @@ mod tests {
         assert!(!allowed("ssh_private_key:1"));
     }
 
-    /// Hits the real OS store: `cargo test -- --ignored keyring_round_trip`.
     #[test]
-    #[ignore]
     fn keyring_round_trip() {
-        let e = Entry::new("com.toki.app.test", "round_trip").unwrap();
-        e.set_password("s3cret").expect("set");
-        assert_eq!(e.get_password().expect("get"), "s3cret");
-        e.delete_credential().expect("delete");
-        assert!(matches!(e.get_password(), Err(keyring::Error::NoEntry)));
+        let svc = SecretsService::new(Arc::new(InMemorySecretStore::new()));
+        let key = "anilist_access_token:42";
+        assert_eq!(svc.get(key).expect("missing"), None);
+        svc.set(key, "s3cret").expect("set");
+        assert_eq!(svc.get(key).expect("get").as_deref(), Some("s3cret"));
+        svc.delete(key).expect("delete");
+        assert_eq!(svc.get(key).expect("after delete"), None);
+        // Deleting an already-absent key is a no-op.
+        svc.delete(key).expect("delete missing");
     }
 }
