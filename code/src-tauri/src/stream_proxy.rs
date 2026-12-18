@@ -330,6 +330,28 @@ pub(crate) fn master_with_audio(url: &str, referrer: Option<&str>) -> Option<Str
     (text.starts_with("#EXTM3U") && separate_audio && variants_use_it).then(|| master.to_string())
 }
 
+const ALLOWED_MEDIA_TYPES: &[&str] = &[
+    "video/mp2t",
+    "video/mp4",
+    "video/webm",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/webm",
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "application/octet-stream",
+];
+
+fn sanitize_media_content_type(raw: &str) -> &'static str {
+    let essence = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    ALLOWED_MEDIA_TYPES
+        .iter()
+        .copied()
+        .find(|&allowed| allowed == essence)
+        .unwrap_or("application/octet-stream")
+}
+
 fn is_m3u8(content_type: &str, target: &str, body: &[u8]) -> bool {
     let ct = content_type.to_ascii_lowercase();
     if ct.contains("mpegurl") || ct.contains("m3u8") {
@@ -358,7 +380,7 @@ impl Reply {
     }
 }
 
-fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
+fn subtitle_reply(_content_type: String, body: Vec<u8>) -> Reply {
     let text = String::from_utf8_lossy(&body);
     let signature = text.trim_start_matches('\u{feff}').lines().next().unwrap_or_default();
     if signature == "WEBVTT" || signature.starts_with("WEBVTT ") || signature.starts_with("WEBVTT\t") {
@@ -370,7 +392,7 @@ fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
     if let Some(vtt) = srt_to_vtt(&text) {
         return Reply::vtt(vtt.into_bytes());
     }
-    Reply { status: 200, content_type: Some(content_type), body }
+    Reply { status: 200, content_type: Some("text/plain; charset=utf-8".into()), body }
 }
 
 /// Answer one proxied GET. Media uses `/<token>/v/<target>`, subtitles use
@@ -419,7 +441,7 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
         }
         Ok((_, body)) if is_ass(&body) => Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes()),
         Ok((_, body)) if is_mpeg_ts(&body) => Reply { status: 200, content_type: Some("video/mp2t".into()), body },
-        Ok((ct, body)) => Reply { status: 200, content_type: Some(ct), body },
+        Ok((ct, body)) => Reply { status: 200, content_type: Some(sanitize_media_content_type(&ct).into()), body },
         Err(e) => Reply::text(502, e),
     }
 }
@@ -428,6 +450,14 @@ fn respond(request: tiny_http::Request, r: Reply) {
     let mut response = Response::from_data(r.body).with_status_code(StatusCode(r.status));
     if let Some(ct) = r.content_type {
         if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.into_bytes()) {
+            response.add_header(h);
+        }
+    }
+    for (k, v) in [
+        ("Content-Security-Policy", "sandbox"),
+        ("X-Content-Type-Options", "nosniff"),
+    ] {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
             response.add_header(h);
         }
     }
@@ -656,6 +686,120 @@ mod tests {
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
         stop_proxy();
+    }
+
+    #[test]
+    fn sanitize_media_content_type_allowlists_safe_types() {
+        assert_eq!(sanitize_media_content_type("video/mp2t"), "video/mp2t");
+        assert_eq!(sanitize_media_content_type("VIDEO/MP4; codecs=\"avc1.42E01E\""), "video/mp4");
+        assert_eq!(sanitize_media_content_type("  audio/aac ; charset=utf-8 "), "audio/aac");
+        assert_eq!(
+            sanitize_media_content_type("Application/VND.Apple.MPEGURL; charset=utf-8"),
+            "application/vnd.apple.mpegurl"
+        );
+        assert_eq!(sanitize_media_content_type("text/html; charset=utf-8"), "application/octet-stream");
+        assert_eq!(sanitize_media_content_type("image/svg+xml"), "application/octet-stream");
+        assert_eq!(sanitize_media_content_type("application/xhtml+xml"), "application/octet-stream");
+        assert_eq!(sanitize_media_content_type(""), "application/octet-stream");
+    }
+
+    #[test]
+    fn subtitle_reply_downgrades_unrecognized_active_types() {
+        let html = subtitle_reply("text/html; charset=utf-8".into(), b"<script>alert(1)</script>".to_vec());
+        assert_eq!(html.status, 200);
+        assert_eq!(html.content_type.as_deref(), Some("text/plain; charset=utf-8"));
+
+        let svg = subtitle_reply("image/svg+xml".into(), b"<svg onload=alert(1)></svg>".to_vec());
+        assert_eq!(svg.status, 200);
+        assert_eq!(svg.content_type.as_deref(), Some("text/plain; charset=utf-8"));
+    }
+
+    #[test]
+    fn loopback_proxy_downgrades_active_types_and_adds_sandbox_headers() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let cdn = Server::http("127.0.0.1:0").unwrap();
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let cdn_stop = Arc::new(AtomicBool::new(false));
+        let cdn_stop_t = Arc::clone(&cdn_stop);
+        let cdn_handle = thread::spawn(move || {
+            while !cdn_stop_t.load(Ordering::SeqCst) {
+                let Ok(Some(req)) = cdn.recv_timeout(Duration::from_millis(50)) else { continue };
+                let (ct, body): (&str, Vec<u8>) = match req.url() {
+                    "/html" => ("text/html; charset=utf-8", b"<h1>xss</h1>".to_vec()),
+                    "/svg" => ("image/svg+xml", b"<svg onload=alert(1)/>".to_vec()),
+                    "/seg.ts" => {
+                        let mut ts = vec![0u8; 200];
+                        ts[0] = 0x47;
+                        ts[188] = 0x47;
+                        ("text/html", ts)
+                    }
+                    "/seg.mp4" => ("VIDEO/MP4; codecs=\"avc1.42E01E\"", b"ftypmp42".to_vec()),
+                    "/index.m3u8" => ("application/x-mpegurl", b"#EXTM3U\n#EXTINF:4,\nseg.ts\n".to_vec()),
+                    "/sub.vtt" => ("text/plain", b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n".to_vec()),
+                    _ => ("application/octet-stream", b"ok".to_vec()),
+                };
+                let mut resp = Response::from_data(body);
+                resp.add_header(Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap());
+                let _ = req.respond(resp);
+            }
+        });
+
+        let base_cdn = format!("http://127.0.0.1:{cdn_port}");
+        let (playlist, sub, port) = start_proxy(
+            &format!("{base_cdn}/index.m3u8"),
+            None,
+            None,
+            Some(&format!("{base_cdn}/sub.vtt")),
+        )
+        .expect("start");
+        let token = playlist
+            .strip_prefix(&format!("http://127.0.0.1:{port}/"))
+            .and_then(|s| s.split('/').next())
+            .expect("token")
+            .to_string();
+
+        // /v/ with text/html and image/svg+xml are downgraded to application/octet-stream
+        for path in ["/html", "/svg"] {
+            let url = format!("http://127.0.0.1:{port}/{token}/v/{}", encode_target(&format!("{base_cdn}{path}")));
+            let resp = ureq::get(&url).call().expect("v fetch");
+            assert_eq!(resp.header("content-type"), Some("application/octet-stream"), "path={path}");
+            assert_eq!(resp.header("content-security-policy"), Some("sandbox"), "path={path}");
+            assert_eq!(resp.header("x-content-type-options"), Some("nosniff"), "path={path}");
+        }
+
+        // /s/ with text/html and image/svg+xml are downgraded to text/plain; charset=utf-8
+        for path in ["/html", "/svg"] {
+            let url = format!("http://127.0.0.1:{port}/{token}/s/{}", encode_target(&format!("{base_cdn}{path}")));
+            let resp = ureq::get(&url).call().expect("s fetch");
+            assert_eq!(resp.header("content-type"), Some("text/plain; charset=utf-8"), "path={path}");
+            assert_eq!(resp.header("content-security-policy"), Some("sandbox"), "path={path}");
+            assert_eq!(resp.header("x-content-type-options"), Some("nosniff"), "path={path}");
+        }
+
+        // Valid HLS playlist, MPEG-TS, fMP4, and WebVTT continue to work
+        let pl_resp = ureq::get(&playlist).call().expect("playlist");
+        assert_eq!(pl_resp.header("content-type"), Some("application/vnd.apple.mpegurl"));
+        assert_eq!(pl_resp.header("content-security-policy"), Some("sandbox"));
+        assert_eq!(pl_resp.header("x-content-type-options"), Some("nosniff"));
+        let pl_body = pl_resp.into_string().unwrap();
+        assert!(pl_body.contains("#EXTM3U"));
+
+        let ts_url = format!("http://127.0.0.1:{port}/{token}/v/{}", encode_target(&format!("{base_cdn}/seg.ts")));
+        let ts_resp = ureq::get(&ts_url).call().expect("ts");
+        assert_eq!(ts_resp.header("content-type"), Some("video/mp2t"));
+
+        let mp4_url = format!("http://127.0.0.1:{port}/{token}/v/{}", encode_target(&format!("{base_cdn}/seg.mp4")));
+        let mp4_resp = ureq::get(&mp4_url).call().expect("mp4");
+        assert_eq!(mp4_resp.header("content-type"), Some("video/mp4"));
+
+        let sub_resp = ureq::get(&sub.expect("sub url")).call().expect("sub");
+        assert_eq!(sub_resp.header("content-type"), Some("text/vtt; charset=utf-8"));
+        assert_eq!(sub_resp.header("content-security-policy"), Some("sandbox"));
+        assert_eq!(sub_resp.header("x-content-type-options"), Some("nosniff"));
+
+        stop_proxy();
+        cdn_stop.store(true, Ordering::SeqCst);
+        let _ = cdn_handle.join();
     }
 }
 
