@@ -1,6 +1,4 @@
-/// <reference types="node" />
-import assert from "node:assert/strict";
-import test from "node:test";
+import { expect, test } from "vitest";
 import { STATUS_ORDER, deriveListIndex, type AnimeListsData, type DerivedListIndex } from "./list-index.ts";
 import type { Media, MediaListEntry, MediaListGroup, MediaListStatus } from "./types.ts";
 
@@ -84,12 +82,12 @@ function legacyDeriveListIndex(data: AnimeListsData | undefined): DerivedListInd
 }
 
 function assertIndexEquivalent(actual: DerivedListIndex, expected: DerivedListIndex) {
-  assert.deepEqual([...actual.byStatus.keys()], [...expected.byStatus.keys()]);
+  expect([...actual.byStatus.keys()]).toEqual([...expected.byStatus.keys()]);
   for (const [status, expectedEntries] of expected.byStatus) {
-    assert.deepEqual(actual.byStatus.get(status), expectedEntries);
+    expect(actual.byStatus.get(status)).toEqual(expectedEntries);
   }
-  assert.deepEqual(actual.all, expected.all);
-  assert.deepEqual([...actual.byMediaId.entries()], [...expected.byMediaId.entries()]);
+  expect(actual.all).toEqual(expected.all);
+  expect([...actual.byMediaId.entries()]).toEqual([...expected.byMediaId.entries()]);
 }
 
 test("deriveListIndex returns shared empty index for undefined data", () => {
@@ -98,10 +96,10 @@ test("deriveListIndex returns shared empty index for undefined data", () => {
   const expected = legacyDeriveListIndex(undefined);
 
   assertIndexEquivalent(first, expected);
-  assert.strictEqual(first, second);
-  assert.strictEqual(first.byStatus, second.byStatus);
-  assert.strictEqual(first.all, second.all);
-  assert.strictEqual(first.byMediaId, second.byMediaId);
+  expect(first).toBe(second);
+  expect(first.byStatus).toBe(second.byStatus);
+  expect(first.all).toBe(second.all);
+  expect(first.byMediaId).toBe(second.byMediaId);
 });
 
 test("deriveListIndex matches legacy output for empty lists", () => {
@@ -145,8 +143,8 @@ test("deriveListIndex matches legacy output for custom-list duplicates, null upd
   assertIndexEquivalent(actual, expected);
 
   // First occurrence is kept when duplicated across custom lists.
-  assert.strictEqual(actual.byMediaId.get(100), firstOccurrence);
-  assert.strictEqual(actual.byMediaId.get(100)?.progress, 3);
+  expect(actual.byMediaId.get(100)).toBe(firstOccurrence);
+  expect(actual.byMediaId.get(100)?.progress).toBe(3);
 });
 
 test("deriveListIndex preserves fallback bucket creation for non-standard statuses", () => {
@@ -168,7 +166,7 @@ test("deriveListIndex preserves fallback bucket creation for non-standard status
   const actual = deriveListIndex(data);
   const expected = legacyDeriveListIndex(data);
   assertIndexEquivalent(actual, expected);
-  assert.deepEqual(actual.byStatus.get(nonStandardStatus), [customB, customA]);
+  expect(actual.byStatus.get(nonStandardStatus)).toEqual([customB, customA]);
 });
 
 test("deriveListIndex caches by AnimeListsData reference across 20 callers and derives only once", () => {
@@ -200,13 +198,13 @@ test("deriveListIndex caches by AnimeListsData reference across 20 callers and d
   const first = deriveListIndex(data);
   for (let i = 0; i < 19; i++) {
     const next = deriveListIndex(data);
-    assert.strictEqual(next, first);
-    assert.strictEqual(next.byStatus, first.byStatus);
-    assert.strictEqual(next.all, first.all);
-    assert.strictEqual(next.byMediaId, first.byMediaId);
+    expect(next).toBe(first);
+    expect(next.byStatus).toBe(first.byStatus);
+    expect(next.all).toBe(first.all);
+    expect(next.byMediaId).toBe(first.byMediaId);
   }
 
-  assert.strictEqual(listReads, 1);
+  expect(listReads).toBe(1);
 });
 
 test("deriveListIndex reflects optimistic save and delete updates on new AnimeListsData references", () => {
@@ -228,8 +226,8 @@ test("deriveListIndex reflects optimistic save and delete updates on new AnimeLi
   ]);
 
   const index1 = deriveListIndex(initial);
-  assert.strictEqual(index1.byMediaId.get(10)?.progress, 4);
-  assert.strictEqual(index1.all.length, 2);
+  expect(index1.byMediaId.get(10)?.progress).toBe(4);
+  expect(index1.all.length).toBe(2);
 
   // Optimistic save produces a new AnimeListsData reference (as in patchCollectionEntry).
   const afterSave: AnimeListsData = {
@@ -247,9 +245,9 @@ test("deriveListIndex reflects optimistic save and delete updates on new AnimeLi
   };
 
   const index2 = deriveListIndex(afterSave);
-  assert.notStrictEqual(index2, index1);
-  assert.strictEqual(index2.byMediaId.get(10)?.progress, 5);
-  assert.strictEqual(index2.byStatus.get("CURRENT")?.[0]?.progress, 5);
+  expect(index2).not.toBe(index1);
+  expect(index2.byMediaId.get(10)?.progress).toBe(5);
+  expect(index2.byStatus.get("CURRENT")?.[0]?.progress).toBe(5);
 
   // Optimistic delete produces a new AnimeListsData reference (as in removeCollectionEntry).
   const afterDelete: AnimeListsData = {
@@ -265,8 +263,8 @@ test("deriveListIndex reflects optimistic save and delete updates on new AnimeLi
   };
 
   const index3 = deriveListIndex(afterDelete);
-  assert.notStrictEqual(index3, index2);
-  assert.strictEqual(index3.all.length, 1);
-  assert.strictEqual(index3.byMediaId.has(20), false);
-  assert.strictEqual(index3.byStatus.get("PLANNING")?.length, 0);
+  expect(index3).not.toBe(index2);
+  expect(index3.all.length).toBe(1);
+  expect(index3.byMediaId.has(20)).toBe(false);
+  expect(index3.byStatus.get("PLANNING")?.length).toBe(0);
 });

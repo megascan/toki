@@ -43,9 +43,16 @@ async function store(): Promise<Store | null> {
 
 async function load(profileId: number): Promise<LocalList> {
   const s = await store();
-  const raw = s
-    ? await s.get<LocalList>(storeKey(profileId))
-    : (JSON.parse(localStorage.getItem(LS_PREFIX + profileId) ?? "null") as LocalList | null);
+  let raw: LocalList | null | undefined;
+  if (s) {
+    raw = await s.get<LocalList>(storeKey(profileId));
+  } else {
+    try {
+      raw = JSON.parse(localStorage.getItem(LS_PREFIX + profileId) ?? "null") as LocalList | null;
+    } catch {
+      return EMPTY();
+    }
+  }
   if (!raw || !Array.isArray(raw.entries)) return EMPTY();
   return { version: 1, entries: raw.entries, refreshedAt: raw.refreshedAt ?? 0 };
 }

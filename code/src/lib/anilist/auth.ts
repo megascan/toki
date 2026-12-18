@@ -7,6 +7,11 @@ const STORE_FILE = "toki-auth.json";
 
 const memory = new Map<string, string>();
 
+/** @internal Reset in-memory token cache between tests. */
+export function _resetAuthMemoryForTest(): void {
+  memory.clear();
+}
+
 /** Each profile's token has its own entry (lib/profiles). */
 function tokenKey(profileId: number): SecretKey {
   return `anilist_access_token:${profileId}`;

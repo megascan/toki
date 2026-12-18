@@ -270,3 +270,10 @@ export async function verifyProfilePin(id: number, pin: string, now = Date.now()
   tries.set(id, { count: locked ? 0 : count, until: locked ? now + COOLDOWN_MS : 0 });
   return { ok: false, retryInMs: locked ? COOLDOWN_MS : 0 };
 }
+
+/** @internal Reset module-level profile caches between tests. */
+export function _resetProfilesForTest(): void {
+  cache = null;
+  tries.clear();
+  setActiveProfileId(null);
+}
