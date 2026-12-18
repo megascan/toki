@@ -1,0 +1,21 @@
+name: Rust tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  toki-core:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: code/src-tauri -> target
+
+      - name: Run toki-core unit tests
+        run: cargo test --manifest-path code/src-tauri/Cargo.toml -p toki-core

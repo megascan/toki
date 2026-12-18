@@ -4586,22 +4586,31 @@ dependencies = [
 name = "toki"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "flate2",
- "getrandom 0.3.4",
  "keyring",
- "ort",
- "percent-encoding",
  "serde",
  "serde_json",
- "sha2 0.11.0",
- "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-deep-link",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-store",
+ "toki-core",
+]
+
+[[package]]
+name = "toki-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "getrandom 0.3.4",
+ "ort",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
  "tiny_http",
  "tokenizers",
  "ureq",
