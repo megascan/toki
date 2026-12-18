@@ -489,11 +489,25 @@ export function MediaPage() {
     input: Parameters<typeof playerResolveWithFallback>[0],
   ) {
     try {
-      return { resolved: await playerResolveWithFallback({ ...input, dub: wantDub }), fellBackToSub: false };
+      return {
+        resolved: await playerResolveWithFallback({
+          ...input,
+          dub: wantDub,
+          probeMaxOnFailure: !wantDub,
+        }),
+        fellBackToSub: false,
+      };
     } catch (e) {
       if (!wantDub) throw e;
       input.onAttempt?.("No dub found — trying sub…");
-      return { resolved: await playerResolveWithFallback({ ...input, dub: false }), fellBackToSub: true };
+      return {
+        resolved: await playerResolveWithFallback({
+          ...input,
+          dub: false,
+          probeMaxOnFailure: true,
+        }),
+        fellBackToSub: true,
+      };
     }
   }
 

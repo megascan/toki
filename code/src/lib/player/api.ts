@@ -11,11 +11,17 @@ import { inTauri } from "@/lib/secrets";
 import {
   chooseHit,
   EPISODE_SUFFIX,
+  EXACT_MATCH,
+  isWrongSeason,
   matchIndices,
+  matchScore,
   onlyWrongSeason,
+  pickBest,
+  RANKED_WAVE,
   resolveRanked,
   titleQueryCandidates,
   type MatchTarget,
+  type RankedCandidate,
   type SearchListing,
   type ListingInfo,
 } from "@/lib/player/matching";
@@ -65,12 +71,20 @@ export function providerMaxFromError(message: string): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+type InvalidEpisodeCandidate = {
+  query: string;
+  selectNth: number;
+  episode: number;
+};
+
 export class PlayerResolveError extends Error {
   providerMax: number | null;
-  constructor(message: string) {
+  candidate?: InvalidEpisodeCandidate;
+  constructor(message: string, candidate?: InvalidEpisodeCandidate) {
     super(message);
     this.name = "PlayerResolveError";
     this.providerMax = providerMaxFromError(message);
+    this.candidate = candidate;
   }
 }
 
@@ -160,6 +174,7 @@ export async function playerResolve(input: {
   aniCliPath?: string;
   skip?: boolean;
   dub?: boolean;
+  probeMaxEpisode?: boolean;
 }): Promise<ResolveResult> {
   const raw = await invoke<Record<string, unknown>>("player_resolve", {
     args: {
@@ -170,6 +185,7 @@ export async function playerResolve(input: {
       aniCliPath: input.aniCliPath?.trim() || null,
       skip: input.skip ?? false,
       dub: input.dub ?? false,
+      probeMaxEpisode: input.probeMaxEpisode ?? false,
     },
   });
   const str = (a: unknown, b?: unknown) =>
@@ -208,7 +224,7 @@ export function playerSearch(query: string, aniCliPath?: string): Promise<Search
   return listings;
 }
 
-type FallbackInput = {
+export type FallbackInput = {
   primaryQuery: string;
   title?: MatchTarget;
   episode: number;
@@ -217,8 +233,25 @@ type FallbackInput = {
   aniCliPath?: string;
   skip?: boolean;
   dub?: boolean;
+  /** Probe/report providerMax if every candidate fails with invalid episode. Defaults to true. */
+  probeMaxOnFailure?: boolean;
   onAttempt?: (msg: string) => void;
 };
+
+function knownRankedEpisodeCount(
+  ranked: RankedCandidate[],
+  listingCounts: Map<string, number>,
+  candidate: InvalidEpisodeCandidate,
+  requestedEpisode: number,
+): number | null {
+  if (candidate.episode !== requestedEpisode) return null;
+  const matched = ranked.find(
+    (c) => c.query === candidate.query && c.selectNth === candidate.selectNth,
+  );
+  if (!matched) return null;
+  const count = listingCounts.get(matched.id) ?? matched.episodes;
+  return count != null && count > 0 && count < requestedEpisode ? count : null;
+}
 
 /**
  * Search every AniList title variant once, score every listing, and run
@@ -230,6 +263,7 @@ type FallbackInput = {
 export async function playerResolveWithFallback(input: FallbackInput): Promise<ResolveResult> {
   const queries = titleQueryCandidates(input.title, input.primaryQuery);
   const target: MatchTarget = { ...(input.title ?? {}), episode: input.episode };
+  const probeMaxOnFailure = input.probeMaxOnFailure ?? true;
   const run = (query: string, selectNth: number, episode = input.episode) =>
     playerResolve({
       query,
@@ -239,8 +273,63 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
       aniCliPath: input.aniCliPath,
       skip: input.skip,
       dub: input.dub,
-    }).then((hit) => (hit.url ? hit : null));
+      probeMaxEpisode: false,
+    }).then(
+      (hit) => (hit.url ? hit : null),
+      (e) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new PlayerResolveError(msg, { query, selectNth, episode });
+      },
+    );
   const errors = resolveErrors();
+  let rankedCandidates: RankedCandidate[] = [];
+  const listingCounts = new Map<string, number>();
+
+  async function failResolve(played: (string | undefined)[]): Promise<ResolveResult> {
+    const range = errors.range();
+    if (range) {
+      if (range.err.providerMax != null || !probeMaxOnFailure || !range.candidate) {
+        throw range.err;
+      }
+      const knownMax = knownRankedEpisodeCount(
+        rankedCandidates,
+        listingCounts,
+        range.candidate,
+        input.episode,
+      );
+      if (knownMax != null) {
+        throw new PlayerResolveError(
+          `Episode ${input.episode} isn't on this stream listing. Provider only has episodes 1–${knownMax} for this title (AniList may list more — cour split or upload lag). Try ep ${knownMax} or lower. [providerMax=${knownMax}]`,
+        );
+      }
+      try {
+        const probed = await playerResolve({
+          query: range.candidate.query,
+          episode: range.candidate.episode,
+          quality: input.quality,
+          selectNth: range.candidate.selectNth,
+          aniCliPath: input.aniCliPath,
+          skip: input.skip,
+          dub: input.dub,
+          probeMaxEpisode: true,
+        });
+        if (probed.url) {
+          return {
+            ...probed,
+            usedQuery: range.candidate.query,
+            usedSelectNth: range.candidate.selectNth,
+          };
+        }
+      } catch (probeErr) {
+        const probeMsg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+        const wrapped = new PlayerResolveError(probeMsg);
+        if (wrapped.providerMax != null) throw wrapped;
+      }
+      throw range.err;
+    }
+    return errors.fail(played, target);
+  }
+
   input.onAttempt?.(`Searching ${queries.length} title${queries.length === 1 ? "" : "s"}…`);
 
   const ranked = await resolveRanked({
@@ -252,11 +341,20 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
         : undefined,
     search: (q) => playerSearch(q, input.aniCliPath),
     listing: (id) =>
-      invoke<ListingInfo>("player_listing", { args: { id, aniCliPath: input.aniCliPath?.trim() || null } }),
+      invoke<ListingInfo>("player_listing", {
+        args: { id, aniCliPath: input.aniCliPath?.trim() || null },
+      }).then((info) => {
+        if (typeof info.episodeCount === "number" && info.episodeCount > 0) {
+          listingCounts.set(id, info.episodeCount);
+        }
+        return info;
+      }),
     run,
     onError: errors.onError,
-    onRanked: (c) =>
-      input.onAttempt?.(`Trying the best ${Math.min(c.length, 3)} of ${c.length} matches…`),
+    onRanked: (c) => {
+      rankedCandidates = c;
+      input.onAttempt?.(`Trying the best ${Math.min(c.length, 3)} of ${c.length} matches…`);
+    },
   });
   if (ranked.kind === "hit") {
     // A mapped episode (episode 0, a split cour's next part) played from another
@@ -269,28 +367,42 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
       `“${ranked.numbering}” numbers this show's episodes differently from AniList, so episode ${input.episode} there may be another episode — open Match and pick the listing and episode by hand.`,
     );
   }
-  if (ranked.kind === "miss") return errors.fail([ranked.wrongSeason ?? undefined], target);
+  if (ranked.kind === "miss") return await failResolve([ranked.wrongSeason ?? undefined]);
 
-  // Search unavailable (provider changed, Cloudflare): try -S 1..3 blind.
+  // Search unavailable (provider changed, Cloudflare): try -S 1..3 blind in bounded waves.
   const nths = matchIndices(input.selectNth);
   // Blind runs are costly (one ani-cli each): only the main title spellings.
   const attempts = queries.slice(0, 6).flatMap((query) => nths.map((selectNth) => ({ query, selectNth })));
-  const runs = attempts.map(({ query, selectNth }) => run(query, selectNth));
-  for (const r of runs) r.catch(() => undefined);
   input.onAttempt?.(
     `Searching ${queries.length} title${queries.length === 1 ? "" : "s"} × ${nths.length} matches…`,
   );
   const played: (string | undefined)[] = [];
-  const chosen = await chooseHit(
-    runs.map((r) => r.then((hit) => (played.push(hit?.matchedTitle), hit))),
-    target,
-    errors.onError,
-  );
-  if (chosen) {
-    const { query, selectNth } = attempts[chosen.index];
-    return { ...chosen.hit, usedQuery: query, usedSelectNth: selectNth };
+  const waveHits: { hit: ResolveResult; index: number; matchedTitle?: string }[] = [];
+  for (let start = 0; start < attempts.length; start += RANKED_WAVE) {
+    const wave = attempts.slice(start, start + RANKED_WAVE);
+    const tracked = wave.map(({ query, selectNth }) =>
+      run(query, selectNth).then((hit) => (played.push(hit?.matchedTitle), hit)),
+    );
+    for (const r of tracked) r.catch(() => undefined);
+    const chosen = await chooseHit(tracked, target, errors.onError);
+    if (!chosen) continue;
+    const index = start + chosen.index;
+    if (
+      chosen.hit.matchedTitle &&
+      !isWrongSeason(chosen.hit.matchedTitle, target) &&
+      matchScore(chosen.hit.matchedTitle, target) >= EXACT_MATCH
+    ) {
+      const { query, selectNth } = attempts[index];
+      return { ...chosen.hit, usedQuery: query, usedSelectNth: selectNth };
+    }
+    waveHits.push({ hit: chosen.hit, index, matchedTitle: chosen.hit.matchedTitle });
   }
-  return errors.fail(played, target);
+  const best = pickBest(waveHits, target);
+  if (best) {
+    const { query, selectNth } = attempts[best.index];
+    return { ...best.hit, usedQuery: query, usedSelectNth: selectNth };
+  }
+  return await failResolve(played);
 }
 
 /** Failure bookkeeping shared by the ranked and blind paths. */
@@ -298,19 +410,26 @@ function resolveErrors() {
   let lastErr: Error | null = null;
   /** First "episode out of range" in priority order — the likely real listing's range. */
   let rangeErr: PlayerResolveError | null = null;
+  let rangeCandidate: InvalidEpisodeCandidate | null = null;
   return {
     onError(e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
-      const err = new PlayerResolveError(msg);
+      const err = e instanceof PlayerResolveError ? e : new PlayerResolveError(msg);
       lastErr = err;
       // Out of range on *this* listing — which may be a movie or another season,
       // so keep looking; it only becomes the answer if nothing else plays.
       if (err.providerMax != null || /invalid episode|isn't on this stream listing/i.test(msg)) {
-        rangeErr ??= err;
+        if (!rangeErr) {
+          rangeErr = err;
+          rangeCandidate = err.candidate ?? null;
+        }
         return;
       }
       // Broken install — other title variants would fail identically.
       if (/not found on PATH|not an executable|fzf not found/i.test(msg)) throw err;
+    },
+    range(): { err: PlayerResolveError; candidate: InvalidEpisodeCandidate | null } | null {
+      return rangeErr ? { err: rangeErr, candidate: rangeCandidate } : null;
     },
     fail(played: (string | undefined)[], target: MatchTarget): never {
       if (rangeErr) throw rangeErr;
