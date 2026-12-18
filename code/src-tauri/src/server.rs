@@ -872,19 +872,43 @@ mod tests {
         let m = get_json(&format!("{base}/manifest.webmanifest?key=guess"));
         assert_eq!(m["start_url"], "/");
 
-        // A fake CDN serving a one-segment playlist.
-        let cdn = Server::http("127.0.0.1:0").unwrap();
-        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        // Loopback stream URLs must be rejected without ever contacting the listener.
+        let canary = Server::http("127.0.0.1:0").unwrap();
+        let canary_port = canary.server_addr().to_ip().unwrap().port();
+        let canary_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let canary_hits_t = std::sync::Arc::clone(&canary_hits);
         thread::spawn(move || {
-            for req in cdn.incoming_requests() {
-                let body = if req.url().ends_with(".m3u8") { "#EXTM3U\n#EXTINF:4,\nseg0.ts\n" } else { "SEGMENT" };
-                let _ = req.respond(Response::from_string(body));
+            for req in canary.incoming_requests() {
+                canary_hits_t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = req.respond(Response::from_string("SECRET"));
             }
         });
+        assert_eq!(
+            status(
+                ureq::post(&format!("{base}/api/invoke/player_play_embedded"))
+                    .set("X-Toki-Key", &key)
+                    .send_string(
+                        &json!({ "args": { "url": format!("http://127.0.0.1:{canary_port}/x/index.m3u8") } })
+                            .to_string(),
+                    ),
+            ),
+            500,
+            "loopback stream URL must be rejected"
+        );
+
+        // Public split-stream URLs start the proxy and rewrite playlist URIs to the LAN `/p` base.
         let embedded: Value = serde_json::from_str(
             &ureq::post(&format!("{base}/api/invoke/player_play_embedded"))
                 .set("X-Toki-Key", &key)
-                .send_string(&json!({ "args": { "url": format!("http://127.0.0.1:{cdn_port}/x/index.m3u8") } }).to_string())
+                .send_string(
+                    &json!({
+                        "args": {
+                            "url": "https://cdn.example/x/v.m3u8",
+                            "audioUrl": "https://cdn.example/x/a.m3u8"
+                        }
+                    })
+                    .to_string(),
+                )
                 .unwrap()
                 .into_string()
                 .unwrap(),
@@ -893,9 +917,17 @@ mod tests {
         let playlist = embedded["playlistUrl"].as_str().unwrap();
         assert!(playlist.starts_with(&format!("{base}/p/")), "{playlist}");
         let body = ureq::get(playlist).call().unwrap().into_string().unwrap();
-        let seg = body.lines().find(|l| l.starts_with("http")).expect("segment line");
-        assert!(seg.starts_with(&format!("{base}/p/")), "{body}");
-        assert_eq!(ureq::get(seg).call().unwrap().into_string().unwrap(), "SEGMENT");
+        let video = body.lines().find(|l| l.starts_with("http")).expect("video line");
+        assert!(video.starts_with(&format!("{base}/p/")), "{body}");
+        let token = playlist.strip_prefix(&format!("{base}/p/")).unwrap().split('/').next().unwrap();
+        let bad_target = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!("http://127.0.0.1:{canary_port}/secret").as_bytes());
+        assert_eq!(
+            status(ureq::get(&format!("{base}/p/{token}/v/{bad_target}")).call()),
+            400,
+            "encoded loopback target must be rejected"
+        );
+        assert_eq!(canary_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         // Without the stream token the proxy is not an open relay.
         assert_eq!(status(ureq::get(&format!("{base}/p/x/v/aHR0cDovL2V4YW1wbGUuY29t")).call()), 404);
 
