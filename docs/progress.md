@@ -6,7 +6,7 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 
 **Phase:** Tracker solid (AniList + local profiles) + Discovery + LAN server mode + hybrid player (ani-cli 5.2 miruro ranked search → in-app hls.js with AniSkip via loopback proxy; allowlisted mpv IPC fallback)\
 **App code:** `code/` — Tauri 2 + Vite/React; built-in AniList OAuth (`50558`) + multi-profile / local profiles (`local-list.ts`) with export/import; Discovery (`ForYouPage`, `lib/discover/`, on-device EmbeddingGemma 2 in `embedder.rs`); LAN server mode (`server.rs`); list/image/query caches; player probe/ranked search/resolve/play with in-app AniSkip; token in OS keyring  
-**Last updated:** 2026-12-17\
+**Last updated:** 2026-12-18\
 **Priority north star:** finish the v1 core loop — auto mark-watched → SQLite watch history — before Pace and Watch together.
 
 ## Current plan
@@ -59,9 +59,16 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 
 _Rotation rule: keep only the most recent entries here (up to ~5 entries / keep `docs/progress.md` under 150 lines). Move older entries verbatim to [`docs/session-log-archive.md`](./session-log-archive.md) (contains `2026-09-01` through `2026-10-12`)._
 
-### 2026-12-17 — mpv IPC allowlist
+### 2026-12-18 — Frontend test runner
+
+- Run frontend tests through `bun run test` from `code/`. The Node test suites share one loader, and the TypeScript check includes test files.
+- The test loader resolves directory imports to their index files and supports `.mjs` aliases.
+
+### 2026-12-17 — Player validation and control contrast
 
 - Restrict mpv IPC to pause toggling and reads of position, duration, and pause state. On Linux, the mock Unix socket test and player suite passed. The app and Vite config also passed TypeScript checks.
+
+- Improve control border contrast across the app. Validate ani-cli playback queries and quality arguments before launch. Remove URL credentials, queries and fragments from second-instance argument logs.
 
 ### 2026-11-29 — ani-cli 5.2 (miruro ranked search, split audio, ASS → WebVTT)
 
