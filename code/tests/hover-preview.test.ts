@@ -224,8 +224,8 @@ describe("MEDIA_PREVIEW_QUERY and payload footprint", () => {
 });
 
 describe("query-cache persistence and hover sweep benchmark", () => {
-  it("never persists media-preview queries and keeps QUERY_CACHE_BUSTER at 5", async () => {
-    assert.equal(QUERY_CACHE_BUSTER, "5");
+  it("never persists media-preview queries and uses QUERY_CACHE_BUSTER 6", async () => {
+    assert.equal(QUERY_CACHE_BUSTER, "6");
     installMemoryLocalStorage();
 
     const client = new QueryClient();
