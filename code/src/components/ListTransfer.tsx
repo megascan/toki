@@ -7,7 +7,9 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, Download, FolderOpen, Loader2, Upload } from "lucide-react";
+import { AccessibleProgressBar } from "@/components/a11y";
 import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
+import { announce } from "@/lib/announcer";
 import { useAllEntries } from "@/lib/anilist/hooks";
 import type { MediaListEntry } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
@@ -119,12 +121,14 @@ export function ListDataSettings() {
           {exportButton("xml")}
         </SettingsRow>
         {saved || exportError ? (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3" role="status">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
             {exportError ? (
-              <p className="text-sm text-error">{exportError}</p>
+              <p className="text-sm text-error" role="alert">
+                {exportError}
+              </p>
             ) : saved ? (
               <>
-                <p className="min-w-0 flex-1 text-sm text-success">
+                <p className="min-w-0 flex-1 text-sm text-success" role="status">
                   {saved.note}{" "}
                   {saved.path ? (
                     <span className="break-all text-text-muted">Saved to {saved.path}</span>
@@ -354,8 +358,46 @@ function OptionRow({
 export function UploadProgress({ state, onDismiss }: { state: UploadState; onDismiss?: () => void }) {
   const pct = state.total ? Math.round((state.done / state.total) * 100) : 0;
   const running = state.status === "running";
+  const lastAnnounced = useRef<{ status: UploadState["status"]; step: number }>({
+    status: "idle",
+    step: -1,
+  });
+
+  // Throttle polite milestone announcements (start, 25% steps, finished, stopped, failed).
+  useEffect(() => {
+    const prev = lastAnnounced.current;
+    if (state.status === "running") {
+      if (prev.status !== "running") {
+        announce(`Uploading ${plural(state.total, "show")} to AniList.`, "polite");
+        lastAnnounced.current = { status: "running", step: 0 };
+        return;
+      }
+      const step = Math.floor(pct / 25) * 25;
+      if (step >= 25 && step < 100 && step > prev.step) {
+        announce(`Upload progress: ${step}%, ${state.done} of ${state.total} shows.`, "polite");
+        lastAnnounced.current = { status: "running", step };
+      }
+      return;
+    }
+    if (state.status !== prev.status) {
+      if (state.status === "done") {
+        announce(
+          state.failed.length
+            ? `Upload finished with ${plural(state.failed.length, "show")} failed.`
+            : "Upload finished.",
+          "polite",
+        );
+      } else if (state.status === "cancelled") {
+        announce("Upload stopped.", "polite");
+      } else if (state.status === "error") {
+        announce(state.error ? `Upload failed: ${state.error}` : "Upload failed.", "polite");
+      }
+      lastAnnounced.current = { status: state.status, step: -1 };
+    }
+  }, [state.status, state.done, state.total, state.failed.length, state.error, pct]);
+
   return (
-    <div className="space-y-3" role="status" aria-live="polite">
+    <div className="space-y-3">
       <div className="flex items-center justify-between gap-3 text-sm">
         <span className="flex items-center gap-2 text-text">
           {running ? <Loader2 className="size-4 animate-spin text-accent" aria-hidden /> : null}
@@ -372,9 +414,11 @@ export function UploadProgress({ state, onDismiss }: { state: UploadState; onDis
         </span>
         <span className="font-mono text-xs text-text-muted">{pct}%</span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-surface-active">
-        <div className="h-full rounded-full bg-accent transition-[width] duration-300" style={{ width: `${pct}%` }} />
-      </div>
+      <AccessibleProgressBar
+        label="Upload progress"
+        value={pct}
+        valueText={`${state.done} of ${state.total} shows (${pct}%)`}
+      />
       <p className="text-xs text-text-muted">
         {[
           `${plural(state.added, "added", "added")}`,
@@ -385,7 +429,11 @@ export function UploadProgress({ state, onDismiss }: { state: UploadState; onDis
           .filter(Boolean)
           .join(" · ")}
       </p>
-      {state.error ? <p className="text-sm text-error">{state.error}</p> : null}
+      {state.error ? (
+        <p className="text-sm text-error" role="alert">
+          {state.error}
+        </p>
+      ) : null}
       {state.failed.length ? (
         <details className="rounded-md border border-border bg-bg px-3 py-2 text-xs">
           <summary className="cursor-pointer text-text-secondary">Couldn't upload {plural(state.failed.length, "show")}</summary>
@@ -465,9 +513,11 @@ export function MoveToAniListPanel({ fromId, onDone }: { fromId: number; onDone:
   }
   if (!entries) {
     return error ? (
-      <p className="text-sm text-error">{error}</p>
+      <p className="text-sm text-error" role="alert">
+        {error}
+      </p>
     ) : (
-      <p className="flex items-center gap-2 text-sm text-text-muted">
+      <p className="flex items-center gap-2 text-sm text-text-muted" role="status">
         <Loader2 className="size-4 animate-spin" aria-hidden /> Reading {source.name}'s list…
       </p>
     );
@@ -510,7 +560,11 @@ export function MoveToAniListPanel({ fromId, onDone }: { fromId: number; onDone:
         </div>
       )}
 
-      {error ? <p className="text-sm text-error">{error}</p> : null}
+      {error ? (
+        <p className="text-sm text-error" role="alert">
+          {error}
+        </p>
+      ) : null}
 
       <div className="flex flex-wrap gap-2">
         {!started ? (

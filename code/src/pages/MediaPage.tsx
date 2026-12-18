@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "@tanstack/react-router";
+import { StatusMessage } from "@/components/a11y";
+import { announce } from "@/lib/announcer";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import {
   useDeleteListEntry,
@@ -548,15 +550,21 @@ export function MediaPage() {
   }
 
   if (!Number.isFinite(mediaId) || mediaId <= 0) {
-    return <p className="p-6 text-sm text-error">That isn't a valid show.</p>;
+    return (
+      <p className="p-6 text-sm text-error" role="alert">
+        That isn't a valid show.
+      </p>
+    );
   }
   if (mediaQuery.isLoading) return <ShowSkeleton />;
   if (!media) {
     return (
       <div className="mx-auto max-w-md space-y-3 px-6 py-16 text-center">
-        <h1 className="text-[22px] font-semibold text-text">Couldn't load this show</h1>
-        <p className="text-sm text-text-secondary">AniList didn't answer. Check your connection and try again.</p>
-        <Link to="/library" className="text-sm font-medium text-accent hover:underline">
+        <div role="alert" className="space-y-3">
+          <h1 className="text-[22px] font-semibold text-text">Couldn't load this show</h1>
+          <p className="text-sm text-text-secondary">AniList didn't answer. Check your connection and try again.</p>
+        </div>
+        <Link to="/library" className="inline-block text-sm font-medium text-accent hover:underline">
           Back to your library
         </Link>
       </div>
@@ -821,6 +829,9 @@ function NowPlaying({
             {totalEps ? ` of ${totalEps}` : ""}
             {message ? ` · ${message}` : ""}
           </p>
+          <StatusMessage as="span" srOnly>
+            {message ?? ""}
+          </StatusMessage>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {episode > watched ? (
@@ -865,28 +876,37 @@ function NowPlaying({
 }
 
 function ShowSkeleton() {
+  useEffect(() => {
+    announce("Loading show…", "polite");
+  }, []);
+
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto" aria-hidden>
-      <div className="bg-surface/40">
-        <div className="mx-auto flex w-full max-w-[1440px] gap-8 px-6 pb-8 pt-14 @5xl:px-8">
-          <div className="hidden aspect-[2/3] w-[230px] animate-pulse rounded-xl bg-surface @3xl:block" />
-          <div className="flex flex-1 flex-col justify-end gap-3">
-            <div className="h-4 w-24 animate-pulse rounded bg-surface" />
-            <div className="h-10 w-2/3 animate-pulse rounded bg-surface" />
-            <div className="h-4 w-1/2 animate-pulse rounded bg-surface" />
-            <div className="h-16 w-full max-w-2xl animate-pulse rounded bg-surface" />
-            <div className="h-12 w-52 animate-pulse rounded-md bg-surface" />
+    <>
+      <p className="sr-only" role="status">
+        Loading show…
+      </p>
+      <div className="min-h-0 flex-1 overflow-y-auto" aria-hidden>
+        <div className="bg-surface/40">
+          <div className="mx-auto flex w-full max-w-[1440px] gap-8 px-6 pb-8 pt-14 @5xl:px-8">
+            <div className="hidden aspect-[2/3] w-[230px] animate-pulse rounded-xl bg-surface @3xl:block" />
+            <div className="flex flex-1 flex-col justify-end gap-3">
+              <div className="h-4 w-24 animate-pulse rounded bg-surface" />
+              <div className="h-10 w-2/3 animate-pulse rounded bg-surface" />
+              <div className="h-4 w-1/2 animate-pulse rounded bg-surface" />
+              <div className="h-16 w-full max-w-2xl animate-pulse rounded bg-surface" />
+              <div className="h-12 w-52 animate-pulse rounded-md bg-surface" />
+            </div>
           </div>
         </div>
-      </div>
-      <div className="mx-auto grid w-full max-w-[1440px] gap-8 px-6 pt-6 @5xl:grid-cols-[minmax(0,1fr)_340px] @5xl:px-8">
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(128px,1fr))] gap-2">
-          {Array.from({ length: 12 }, (_, i) => (
-            <div key={i} className="h-[68px] animate-pulse rounded-lg bg-surface" />
-          ))}
+        <div className="mx-auto grid w-full max-w-[1440px] gap-8 px-6 pt-6 @5xl:grid-cols-[minmax(0,1fr)_340px] @5xl:px-8">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(128px,1fr))] gap-2">
+            {Array.from({ length: 12 }, (_, i) => (
+              <div key={i} className="h-[68px] animate-pulse rounded-lg bg-surface" />
+            ))}
+          </div>
+          <div className="h-72 animate-pulse rounded-xl bg-surface" />
         </div>
-        <div className="h-72 animate-pulse rounded-xl bg-surface" />
       </div>
-    </div>
+    </>
   );
 }
