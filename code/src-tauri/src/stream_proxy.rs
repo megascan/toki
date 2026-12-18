@@ -8,7 +8,8 @@
 //! http(s) host, with permissive CORS) while a stream is playing.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use std::io::Read;
+use std::error::Error as _;
+use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,10 +87,21 @@ fn synth_master(video: &str, audio: &str, origin: &str) -> String {
 }
 
 fn ass_time(t: &str) -> Option<String> {
-    let (hms, frac) = t.trim().split_once('.').unwrap_or((t.trim(), "0"));
-    let mut parts = hms.split(':').map(|p| p.parse::<u32>().ok());
-    let (h, m, sec) = (parts.next()??, parts.next()??, parts.next()??);
-    let cs: u32 = format!("{frac:0<2}")[..2].parse().ok()?;
+    let trimmed = t.trim();
+    let (hms, frac) = trimmed.split_once('.').unwrap_or((trimmed, "0"));
+    let mut parts = hms.split(':');
+    let (h, m, sec) = (
+        parts.next()?.parse::<u32>().ok()?,
+        parts.next()?.parse::<u32>().ok()?,
+        parts.next()?.parse::<u32>().ok()?,
+    );
+    if parts.next().is_some() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = frac.as_bytes();
+    let d0 = bytes.first().map(|b| (b - b'0') as u32).unwrap_or(0);
+    let d1 = bytes.get(1).map(|b| (b - b'0') as u32).unwrap_or(0);
+    let cs = d0 * 10 + d1;
     Some(format!("{h:02}:{m:02}:{sec:02}.{:03}", cs * 10))
 }
 
@@ -106,7 +118,11 @@ fn ass_text(raw: &str) -> String {
             _ => out.push(c),
         }
     }
-    out.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+    let text = out.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ");
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn ass_is_typesetting(raw: &str) -> bool {
@@ -164,14 +180,22 @@ fn is_ass(body: &[u8]) -> bool {
 }
 
 fn srt_timestamp(time: &str) -> Option<String> {
-    let bytes = time.as_bytes();
-    if bytes.len() != 12 || bytes[2] != b':' || bytes[5] != b':' || bytes[8] != b',' {
+    let (hms, ms) = time.split_once(',').or_else(|| time.split_once('.'))?;
+    if ms.len() != 3 || !ms.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if !bytes.iter().enumerate().all(|(i, byte)| matches!(i, 2 | 5 | 8) || byte.is_ascii_digit()) {
+    let mut parts = hms.split(':');
+    let (h, m, s) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
         return None;
     }
-    Some(time.replace(',', "."))
+    let valid_h = matches!(h.len(), 1 | 2) && h.bytes().all(|b| b.is_ascii_digit());
+    let valid_m = m.len() == 2 && m.bytes().all(|b| b.is_ascii_digit());
+    let valid_s = s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+    if !(valid_h && valid_m && valid_s) {
+        return None;
+    }
+    Some(format!("{h:0>2}:{m}:{s}.{ms}"))
 }
 
 fn srt_to_vtt(srt: &str) -> Option<String> {
@@ -206,10 +230,12 @@ fn absolute_from(base: &Url, maybe_rel: &str) -> Option<String> {
     if t.is_empty() {
         return None;
     }
-    if t.starts_with("http://") || t.starts_with("https://") {
-        return Some(t.to_string());
-    }
-    base.join(t).ok().map(|u| u.to_string())
+    let resolved = if t.starts_with("http://") || t.starts_with("https://") {
+        Url::parse(t).ok()?
+    } else {
+        base.join(t).ok()?
+    };
+    matches!(resolved.scheme(), "http" | "https").then(|| resolved.to_string())
 }
 
 /// Rewrite m3u8 so media/playlist URIs go back through this proxy.
@@ -276,14 +302,59 @@ fn rewrite_hash_line(line: &str, base: &Url, origin: &str) -> Option<String> {
     }
 }
 
-fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), String> {
-    let mut req = crate::dns::stream_agent().get(target)
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const MASTER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const UPSTREAM_MAX_RETRIES: usize = 2;
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+enum UpstreamError {
+    Status {
+        code: u16,
+        retry_after: Option<String>,
+        message: String,
+    },
+    Timeout(String),
+    Transport(String),
+}
+
+fn is_timeout_io(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
+fn is_timeout_transport(t: &ureq::Transport) -> bool {
+    if let Some(source) = t.source() {
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            if is_timeout_io(io_err) {
+                return true;
+            }
+        }
+    }
+    let msg = t.to_string().to_ascii_lowercase();
+    msg.contains("timed out") || msg.contains("deadline")
+}
+
+fn retry_delay(err: &UpstreamError, attempt: usize) -> Option<Duration> {
+    let base = Duration::from_millis(150 * (1u64 << attempt.min(3)));
+    match err {
+        UpstreamError::Status { code: 429 | 500..=599, retry_after, .. } => {
+            let from_header = retry_after
+                .as_deref()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_BACKOFF));
+            Some(from_header.unwrap_or(base))
+        }
+        UpstreamError::Status { .. } => None,
+        UpstreamError::Timeout(_) | UpstreamError::Transport(_) => Some(base),
+    }
+}
+
+fn fetch_upstream_once(target: &str, referrer: &str, timeout: Duration) -> Result<(String, Vec<u8>), UpstreamError> {
+    let mut req = crate::dns::stream_agent()
+        .get(target)
         .set("User-Agent", UA)
-        .set(
-            "Accept",
-            "*/*",
-        )
-        .timeout(Duration::from_secs(30));
+        .set("Accept", "*/*")
+        .timeout(timeout);
     if !referrer.is_empty() {
         req = req.set("Referer", referrer);
         // Some CDNs also check Origin
@@ -296,7 +367,29 @@ fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), Str
             req = req.set("Origin", &origin);
         }
     }
-    let resp = req.call().map_err(|e| format!("upstream fetch: {e}"))?;
+    let resp = match req.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp)) => {
+            let retry_after = resp
+                .header("retry-after")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            return Err(UpstreamError::Status {
+                code,
+                retry_after,
+                message: format!("upstream HTTP {code}"),
+            });
+        }
+        Err(ureq::Error::Transport(t)) => {
+            let msg = format!("upstream fetch: {t}");
+            return Err(if is_timeout_transport(&t) {
+                UpstreamError::Timeout(msg)
+            } else {
+                UpstreamError::Transport(msg)
+            });
+        }
+    };
     let content_type = resp
         .header("content-type")
         .unwrap_or("application/octet-stream")
@@ -305,8 +398,44 @@ fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), Str
     resp.into_reader()
         .take(64 * 1024 * 1024)
         .read_to_end(&mut body)
-        .map_err(|e| format!("upstream read: {e}"))?;
+        .map_err(|e| {
+            let msg = format!("upstream read: {e}");
+            if is_timeout_io(&e) {
+                UpstreamError::Timeout(msg)
+            } else {
+                UpstreamError::Transport(msg)
+            }
+        })?;
     Ok((content_type, body))
+}
+
+fn fetch_upstream_opts(
+    target: &str,
+    referrer: &str,
+    timeout: Duration,
+    max_retries: usize,
+) -> Result<(String, Vec<u8>), UpstreamError> {
+    for attempt in 0..=max_retries {
+        match fetch_upstream_once(target, referrer, timeout) {
+            Ok(res) => return Ok(res),
+            Err(err) => {
+                if attempt < max_retries {
+                    if let Some(delay) = retry_delay(&err, attempt) {
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
+                        }
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    unreachable!("loop always returns")
+}
+
+fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), UpstreamError> {
+    fetch_upstream_opts(target, referrer, UPSTREAM_TIMEOUT, UPSTREAM_MAX_RETRIES)
 }
 
 /// Some sources (ani-cli 5.1's hianime) hand out one quality's playlist —
@@ -323,7 +452,7 @@ pub(crate) fn master_with_audio(url: &str, referrer: Option<&str>) -> Option<Str
         return None;
     }
     master.set_path(&format!("{parent}/master.m3u8"));
-    let (_, body) = fetch_upstream(master.as_str(), referrer.unwrap_or("")).ok()?;
+    let (_, body) = fetch_upstream_opts(master.as_str(), referrer.unwrap_or(""), MASTER_PROBE_TIMEOUT, 0).ok()?;
     let text = String::from_utf8_lossy(&body);
     let separate_audio = text.lines().any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
     let variants_use_it = text.lines().any(|l| l.starts_with("#EXT-X-STREAM-INF") && l.contains("AUDIO="));
@@ -335,7 +464,10 @@ fn is_m3u8(content_type: &str, target: &str, body: &[u8]) -> bool {
     if ct.contains("mpegurl") || ct.contains("m3u8") {
         return true;
     }
-    if target.contains(".m3u8") {
+    if Url::parse(target)
+        .ok()
+        .is_some_and(|u| u.path().to_ascii_lowercase().ends_with(".m3u8"))
+    {
         return true;
     }
     body.starts_with(b"#EXTM3U")
@@ -346,15 +478,43 @@ pub struct Reply {
     pub status: u16,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+    pub retry_after: Option<String>,
 }
 
 impl Reply {
+    fn ok(content_type: impl Into<String>, body: Vec<u8>) -> Self {
+        Reply {
+            status: 200,
+            content_type: Some(content_type.into()),
+            body,
+            retry_after: None,
+        }
+    }
+
     fn text(status: u16, body: impl Into<String>) -> Self {
-        Reply { status, content_type: None, body: body.into().into_bytes() }
+        Reply {
+            status,
+            content_type: None,
+            body: body.into().into_bytes(),
+            retry_after: None,
+        }
     }
 
     fn vtt(body: Vec<u8>) -> Self {
-        Reply { status: 200, content_type: Some("text/vtt; charset=utf-8".into()), body }
+        Reply::ok("text/vtt; charset=utf-8", body)
+    }
+
+    fn from_upstream_error(err: UpstreamError) -> Self {
+        match err {
+            UpstreamError::Status { code, retry_after, message } => Reply {
+                status: code,
+                content_type: None,
+                body: message.into_bytes(),
+                retry_after,
+            },
+            UpstreamError::Timeout(message) => Reply::text(504, message),
+            UpstreamError::Transport(message) => Reply::text(502, message),
+        }
     }
 }
 
@@ -370,7 +530,7 @@ fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
     if let Some(vtt) = srt_to_vtt(&text) {
         return Reply::vtt(vtt.into_bytes());
     }
-    Reply { status: 200, content_type: Some(content_type), body }
+    Reply::ok(content_type, body)
 }
 
 /// Answer one proxied GET. Media uses `/<token>/v/<target>`, subtitles use
@@ -386,11 +546,10 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
             return Reply::text(400, "bad master path");
         };
         return match (decode_target(v), decode_target(a)) {
-            (Ok(v), Ok(a)) => Reply {
-                status: 200,
-                content_type: Some("application/vnd.apple.mpegurl".into()),
-                body: synth_master(&v, &a, &origin).into_bytes(),
-            },
+            (Ok(v), Ok(a)) => Reply::ok(
+                "application/vnd.apple.mpegurl",
+                synth_master(&v, &a, &origin).into_bytes(),
+            ),
             _ => Reply::text(400, "bad master path"),
         };
     }
@@ -411,16 +570,12 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
                 Ok(base) => rewrite_m3u8(&text, &base, &origin),
                 Err(_) => text.into_owned(),
             };
-            Reply {
-                status: 200,
-                content_type: Some("application/vnd.apple.mpegurl".into()),
-                body: rewritten.into_bytes(),
-            }
+            Reply::ok("application/vnd.apple.mpegurl", rewritten.into_bytes())
         }
         Ok((_, body)) if is_ass(&body) => Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes()),
-        Ok((_, body)) if is_mpeg_ts(&body) => Reply { status: 200, content_type: Some("video/mp2t".into()), body },
-        Ok((ct, body)) => Reply { status: 200, content_type: Some(ct), body },
-        Err(e) => Reply::text(502, e),
+        Ok((_, body)) if is_mpeg_ts(&body) => Reply::ok("video/mp2t", body),
+        Ok((ct, body)) => Reply::ok(ct, body),
+        Err(e) => Reply::from_upstream_error(e),
     }
 }
 
@@ -428,6 +583,11 @@ fn respond(request: tiny_http::Request, r: Reply) {
     let mut response = Response::from_data(r.body).with_status_code(StatusCode(r.status));
     if let Some(ct) = r.content_type {
         if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.into_bytes()) {
+            response.add_header(h);
+        }
+    }
+    if let Some(ra) = r.retry_after {
+        if let Ok(h) = Header::from_bytes(&b"Retry-After"[..], ra.into_bytes()) {
             response.add_header(h);
         }
     }
@@ -656,6 +816,214 @@ mod tests {
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
         stop_proxy();
+    }
+
+    #[test]
+    fn ass_time_rejects_non_ascii_without_panic() {
+        assert_eq!(ass_time("0:00:01.あ"), None);
+        assert_eq!(ass_time("0:00:01.é"), None);
+        assert_eq!(ass_time("0:00:01.ab"), None);
+        assert_eq!(ass_time("0:00:01.5"), Some("00:00:01.500".into()));
+        assert_eq!(ass_time("0:00:01.125"), Some("00:00:01.120".into()));
+        assert_eq!(ass_time("0:00:01"), Some("00:00:01.000".into()));
+    }
+
+    #[test]
+    fn ass_text_collapses_blank_lines_in_webvtt_cues() {
+        assert_eq!(ass_text("First\\N\\NSecond\\N \\NThird"), "First\nSecond\nThird");
+        let ass = "[Script Info]\n[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,Line 1\\N\\NLine 2\n";
+        let vtt = ass_to_vtt(ass);
+        assert_eq!(vtt, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nLine 1\nLine 2\n\n");
+    }
+
+    #[test]
+    fn srt_timestamp_accepts_single_digit_hours_and_dot_decimals() {
+        assert_eq!(srt_timestamp("0:01:02,345"), Some("00:01:02.345".into()));
+        assert_eq!(srt_timestamp("1:02:03.456"), Some("01:02:03.456".into()));
+        assert_eq!(srt_timestamp("12:34:56.789"), Some("12:34:56.789".into()));
+        assert_eq!(srt_timestamp("123:00:00,000"), None);
+        assert_eq!(srt_timestamp("00:00:00,12"), None);
+
+        let srt = "1\n0:00:01.250 --> 0:00:02,500\nHello\n";
+        let vtt = srt_to_vtt(srt).expect("valid srt");
+        assert_eq!(vtt, "WEBVTT\n\n00:00:01.250 --> 00:00:02.500\nHello\n\n");
+    }
+
+    #[test]
+    fn rewrite_m3u8_preserves_data_and_non_http_uris() {
+        let base = Url::parse("https://cdn.example/a/b/index.m3u8").unwrap();
+        let body = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"data:text/plain;base64,AAAA\"\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
+            "skd://fairplay-key\n",
+            "seg0.ts\n",
+        );
+        let out = rewrite_m3u8(body, &base, "http://127.0.0.1:9/tok");
+        assert!(out.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"data:text/plain;base64,AAAA\"\n"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "#EXT-X-KEY:METHOD=AES-128,URI=\"http://127.0.0.1:9/tok{}\"\n",
+                proxy_path_for("https://cdn.example/a/b/key.bin")
+            )),
+            "{out}"
+        );
+        assert!(out.contains("skd://fairplay-key\n"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "http://127.0.0.1:9/tok{}\n",
+                proxy_path_for("https://cdn.example/a/b/seg0.ts")
+            )),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn is_m3u8_checks_url_path_suffix_not_query_string() {
+        assert!(!is_m3u8(
+            "video/mp2t",
+            "https://cdn.example/seg0.ts?playlist=index.m3u8",
+            b"\x47\x00\x00\x00"
+        ));
+        assert!(is_m3u8(
+            "application/octet-stream",
+            "https://cdn.example/stream/index.m3u8?token=abc",
+            b"not-extm3u"
+        ));
+        assert!(is_m3u8(
+            "application/octet-stream",
+            "https://cdn.example/stream/INDEX.M3U8",
+            b"not-extm3u"
+        ));
+    }
+
+    #[test]
+    fn upstream_retries_transient_503_and_succeeds() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_t = Arc::clone(&attempts);
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let n = attempts_t.fetch_add(1, Ordering::SeqCst);
+                let resp = if n < 2 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let target = format!("http://127.0.0.1:{port}/seg.ts");
+        let path = format!("/tok{}", proxy_path_for(&target));
+        let r = reply(&path, "tok", "", "http://127.0.0.1:9");
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn upstream_preserves_4xx_without_retrying() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_t = Arc::clone(&attempts);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            attempts_t.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing");
+        });
+
+        let target = format!("http://127.0.0.1:{port}/missing.ts");
+        let path = format!("/tok{}", proxy_path_for(&target));
+        let r = reply(&path, "tok", "", "http://127.0.0.1:9");
+        assert_eq!(r.status, 404);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn upstream_preserves_429_retry_after_and_caps_backoff() {
+        use std::io::Write;
+
+        let err = UpstreamError::Status {
+            code: 429,
+            retry_after: Some("86400".into()),
+            message: "upstream HTTP 429".into(),
+        };
+        assert_eq!(retry_delay(&err, 0), Some(MAX_RETRY_BACKOFF));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+                );
+            }
+        });
+
+        let target = format!("http://127.0.0.1:{port}/rate.ts");
+        let path = format!("/tok{}", proxy_path_for(&target));
+        let r = reply(&path, "tok", "", "http://127.0.0.1:9");
+        assert_eq!(r.status, 429);
+        assert_eq!(r.retry_after.as_deref(), Some("0"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn upstream_timeout_maps_to_504() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(400));
+        });
+
+        let target = format!("http://127.0.0.1:{port}/stall");
+        let err = fetch_upstream_opts(&target, "", Duration::from_millis(120), 0).unwrap_err();
+        let r = Reply::from_upstream_error(err);
+        assert_eq!(r.status, 504);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn master_with_audio_makes_single_attempt_on_failure() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_t = Arc::clone(&attempts);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            attempts_t.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let url = format!("http://127.0.0.1:{port}/stream/1080/index.m3u8");
+        assert_eq!(master_with_audio(&url, None), None);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
     }
 }
 
