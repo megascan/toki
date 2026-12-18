@@ -194,6 +194,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearProfileLocal(id);
       deleteProfile(id);
       queryClient.removeQueries({ queryKey: ["anilist", "lists", id] });
+      queryClient.removeQueries({ queryKey: ["anilist", "lists-cache", id] });
       queryClient.removeQueries({ queryKey: ["anilist", "entry", id] });
       queryClient.removeQueries({ queryKey: ["discover", id] });
     },
