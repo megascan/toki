@@ -8,8 +8,12 @@ Tauri 2 shell (`src-tauri/`, Rust) + Vite/React frontend (`src/`). Product docs 
 npm install
 npm run tauri dev    # desktop app; needs webkit2gtk-4.1 on Linux
 npm run dev          # browser-only preview at http://localhost:1420 (no player, no deep links)
+npx tsc --noEmit     # strict typecheck across src/ and tests/
+npm test             # run all frontend unit tests (src/**/*.test.ts and tests/**/*.test.ts)
 npm run build        # typecheck + production frontend build
 ```
+
+Frontend unit tests use Node's built-in `node:test` runner with the shared loader (`tests/register-loader.mjs` + `tests/ts-loader.mjs`) so `@/` aliases and `import.meta.env` work identically in local runs and CI.
 
 Rust tests (from `src-tauri/`):
 
