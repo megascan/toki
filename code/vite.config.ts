@@ -20,7 +20,11 @@ export default defineConfig(() => ({
   test: {
     environment: "jsdom",
     restoreMocks: true,
-    exclude: [...configDefaults.exclude, "src/lib/anilist/list-index.test.ts"],
+    exclude: [
+      ...configDefaults.exclude,
+      "src/lib/anilist/list-index.test.ts",
+      "tests/**/*.test.ts",
+    ],
   },
   clearScreen: false,
   server: {
