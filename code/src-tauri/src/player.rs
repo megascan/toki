@@ -1303,19 +1303,29 @@ fn miruro_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> 
     Ok(ListingInfo { aired: parse_miruro_aired(&page), seasons: parse_miruro_seasons(&page), episode_count, episodes })
 }
 
-#[tauri::command(async)]
-pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
-    let id = args.id.trim();
+fn validate_listing_id_basic(raw: &str) -> Result<&str, String> {
+    let id = raw.trim();
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err("Bad listing id".into());
     }
+    Ok(id)
+}
+
+fn validate_listing_id_for_provider(id: &str, kind: ProviderKind) -> Result<(), String> {
+    if kind != ProviderKind::Miruro && id.contains('_') {
+        return Err("Bad listing id".into());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
+    let id = validate_listing_id_basic(&args.id)?;
     let provider = installed_provider(args.ani_cli_path.as_deref())?;
     if provider.kind == ProviderKind::Miruro {
         return miruro_listing(&provider, id);
     }
-    if id.contains('_') {
-        return Err("Bad listing id".into());
-    }
+    validate_listing_id_for_provider(id, provider.kind)?;
     let page = provider_fetch(&provider, &format!("/{id}"), None)?;
     let num = id.rsplit('-').next().unwrap_or("");
     let episodes = provider_fetch(&provider, &format!("/api/theme/episode/list/{num}"), None)
@@ -1357,6 +1367,63 @@ struct LiveSession {
 }
 
 static SESSION: Mutex<Option<LiveSession>> = Mutex::new(None);
+#[cfg(test)]
+static TEST_SESSION: Mutex<()> = Mutex::new(());
+
+fn validate_stream_url(raw: &str) -> Result<&str, String> {
+    let url = raw.trim();
+    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Invalid stream URL".into());
+    }
+    Ok(url)
+}
+
+fn build_mpv_args(args: &PlayArgs, ipc: &Path) -> Result<Vec<String>, String> {
+    let url = validate_stream_url(&args.url)?;
+    let mut out = vec![
+        format!("--input-ipc-server={}", ipc.display()),
+        "--force-window=yes".into(),
+        "--keep-open=yes".into(),
+        "--no-terminal".into(),
+        "--idle=once".into(),
+        // HLS CDNs often need a browser-like UA in addition to referrer.
+        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36".into(),
+    ];
+    if let Some(title) = args.title.as_deref() {
+        let t = title.replace('=', " ");
+        out.push(format!("--title=Toki — {t}"));
+        out.push(format!("--force-media-title={t}"));
+    }
+    if let Some(ref_url) = args.referrer.as_deref() {
+        let r = ref_url.trim();
+        if r.starts_with("http://") || r.starts_with("https://") {
+            out.push(format!("--referrer={r}"));
+            if let Ok(u) = url::Url::parse(r) {
+                if let Some(host) = u.host_str() {
+                    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                    out.push(format!("--http-header-fields=Origin: {}://{host}{port}", u.scheme()));
+                }
+            }
+        }
+    }
+    if let Some(audio) = args.audio_url.as_deref().and_then(http_url) {
+        out.push(format!("--audio-file={audio}"));
+    }
+    for extra in args.mpv_extra_args.iter().filter(|a| is_skip_flag(a)) {
+        out.push(extra.clone());
+    }
+    if let Some(start) = args.start.filter(|s| s.is_finite() && *s > 0.0) {
+        out.push(format!("--start={start:.1}"));
+    }
+    if let Some(sub) = args.subtitle_url.as_deref() {
+        if sub.starts_with("http://") || sub.starts_with("https://") {
+            out.push(format!("--sub-file={sub}"));
+        }
+    }
+    out.push("--".into());
+    out.push(url.to_string());
+    Ok(out)
+}
 
 fn default_ipc_path() -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -1382,58 +1449,17 @@ pub fn player_stop() -> Result<(), String> {
 
 #[tauri::command(async)]
 pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
-    let url = args.url.trim();
-    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Invalid stream URL".into());
-    }
+    let ipc = default_ipc_path();
+    let mpv_args = build_mpv_args(&args, &ipc)?;
 
     let mpv = find_on_path("mpv").ok_or_else(|| "mpv not found on PATH".to_string())?;
-    let ipc = default_ipc_path();
     let _ = std::fs::remove_file(&ipc);
 
     let mut slot = SESSION.lock().map_err(|_| "player lock poisoned")?;
     kill_session_locked(&mut slot);
 
     let mut cmd = Command::new(&mpv);
-    cmd.arg(format!("--input-ipc-server={}", ipc.display()))
-        .arg("--force-window=yes")
-        .arg("--keep-open=yes")
-        .arg("--no-terminal")
-        .arg("--idle=once")
-        // HLS CDNs often need a browser-like UA in addition to referrer.
-        .arg("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
-    if let Some(title) = args.title.as_deref() {
-        let t = title.replace('=', " ");
-        cmd.arg(format!("--title=Toki — {t}"));
-        cmd.arg(format!("--force-media-title={t}"));
-    }
-    if let Some(ref_url) = args.referrer.as_deref() {
-        let r = ref_url.trim();
-        if r.starts_with("http://") || r.starts_with("https://") {
-            cmd.arg(format!("--referrer={r}"));
-            if let Ok(u) = url::Url::parse(r) {
-                if let Some(host) = u.host_str() {
-                    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-                    cmd.arg(format!("--http-header-fields=Origin: {}://{host}{port}", u.scheme()));
-                }
-            }
-        }
-    }
-    if let Some(audio) = args.audio_url.as_deref().and_then(http_url) {
-        cmd.arg(format!("--audio-file={audio}"));
-    }
-    for extra in args.mpv_extra_args.iter().filter(|a| is_skip_flag(a)) {
-        cmd.arg(extra);
-    }
-    if let Some(start) = args.start.filter(|s| s.is_finite() && *s > 0.0) {
-        cmd.arg(format!("--start={start:.1}"));
-    }
-    if let Some(sub) = args.subtitle_url.as_deref() {
-        if sub.starts_with("http://") || sub.starts_with("https://") {
-            cmd.arg(format!("--sub-file={sub}"));
-        }
-    }
-    cmd.arg("--").arg(url);
+    cmd.args(&mpv_args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1480,10 +1506,7 @@ pub struct EmbeddedPlaySession {
 /// Play inside the WebView: start loopback proxy + return playlist URL for hls.js.
 #[tauri::command(async)]
 pub fn player_play_embedded(args: PlayArgs) -> Result<EmbeddedPlaySession, String> {
-    let url = args.url.trim();
-    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Invalid stream URL".into());
-    }
+    let url = validate_stream_url(&args.url)?;
 
     // Stop any external mpv session — embedded takes over.
     {
@@ -2114,6 +2137,95 @@ exit 0
     }
 
     #[test]
+    fn build_mpv_args_validates_url_and_filters_extra_args() {
+        let ipc = Path::new("/tmp/toki-test.sock");
+
+        for bad in ["", "   ", "file:///etc/passwd", "javascript:alert(1)", "--flag"] {
+            let err = build_mpv_args(
+                &PlayArgs {
+                    url: bad.into(),
+                    subtitle_url: None,
+                    audio_url: None,
+                    referrer: None,
+                    title: None,
+                    mpv_extra_args: vec![],
+                    start: None,
+                },
+                ipc,
+            )
+            .unwrap_err();
+            assert_eq!(err, "Invalid stream URL");
+        }
+
+        let built = build_mpv_args(
+            &PlayArgs {
+                url: "  https://cdn.example/video.m3u8  ".into(),
+                subtitle_url: Some("https://cdn.example/sub.vtt".into()),
+                audio_url: Some("https://cdn.example/audio.m3u8".into()),
+                referrer: Some("https://player.example:8443/embed/1".into()),
+                title: Some("Show=Ep1".into()),
+                mpv_extra_args: vec![
+                    "--chapters-file=/tmp/skip.ch".into(),
+                    "--script-opts=skip-skip_chapters=op".into(),
+                    "--script=/tmp/skip.lua".into(),
+                    "--run-command=rm -rf /".into(),
+                    "--input-ipc-server=/tmp/evil.sock".into(),
+                ],
+                start: Some(42.25),
+            },
+            ipc,
+        )
+        .unwrap();
+
+        assert!(built.contains(&"--input-ipc-server=/tmp/toki-test.sock".to_string()));
+        assert!(built.contains(&"--title=Toki — Show Ep1".to_string()));
+        assert!(built.contains(&"--force-media-title=Show Ep1".to_string()));
+        assert!(built.contains(&"--referrer=https://player.example:8443/embed/1".to_string()));
+        assert!(built.contains(&"--http-header-fields=Origin: https://player.example:8443".to_string()));
+        assert!(built.contains(&"--audio-file=https://cdn.example/audio.m3u8".to_string()));
+        assert!(built.contains(&"--sub-file=https://cdn.example/sub.vtt".to_string()));
+        assert!(built.contains(&"--start=42.2".to_string()));
+        assert!(built.contains(&"--chapters-file=/tmp/skip.ch".to_string()));
+        assert!(built.contains(&"--script-opts=skip-skip_chapters=op".to_string()));
+        assert!(built.contains(&"--script=/tmp/skip.lua".to_string()));
+        assert!(!built.iter().any(|a| a.contains("rm -rf")));
+        assert!(!built.iter().any(|a| a.contains("evil.sock")));
+        assert_eq!(&built[built.len() - 2..], ["--", "https://cdn.example/video.m3u8"]);
+
+        // Non-http auxiliary URLs and non-positive/NaN start times are ignored.
+        let filtered = build_mpv_args(
+            &PlayArgs {
+                url: "http://cdn.example/v.m3u8".into(),
+                subtitle_url: Some("file:///etc/passwd".into()),
+                audio_url: Some("file:///etc/shadow".into()),
+                referrer: Some("file:///tmp".into()),
+                title: None,
+                mpv_extra_args: vec![],
+                start: Some(f64::NAN),
+            },
+            ipc,
+        )
+        .unwrap();
+        assert!(!filtered.iter().any(|a| a.starts_with("--sub-file=")));
+        assert!(!filtered.iter().any(|a| a.starts_with("--audio-file=")));
+        assert!(!filtered.iter().any(|a| a.starts_with("--referrer=")));
+        assert!(!filtered.iter().any(|a| a.starts_with("--start=")));
+    }
+
+    #[test]
+    fn player_listing_validates_ids() {
+        for bad in ["", "   ", "../etc/passwd", "show/1", "show?ep=1", "show 1", "show;id"] {
+            let err = player_listing(SeasonsArgs { id: bad.into(), ani_cli_path: None }).unwrap_err();
+            assert_eq!(err, "Bad listing id", "expected rejection for {bad:?}");
+        }
+
+        assert_eq!(validate_listing_id_basic("  -ZpQ_x-  ").unwrap(), "-ZpQ_x-");
+        assert!(validate_listing_id_for_provider("-ZpQ_x-", ProviderKind::Miruro).is_ok());
+        assert!(validate_listing_id_for_provider("-ZpQ_x-", ProviderKind::Hianime).is_err());
+        assert!(validate_listing_id_for_provider("one-piece-100", ProviderKind::Hianime).is_ok());
+    }
+
+    #[test]
     fn ipc_command_allowlist_accepts_safe_playback_commands() {
         let allowed = [
             vec![serde_json::json!("cycle"), serde_json::json!("pause")],
@@ -2196,12 +2308,138 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    fn ipc_send_and_player_ipc_over_unix_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let _session_serial = TEST_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let _stream_serial = crate::stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        player_stop().unwrap();
+
+        // Empty command and missing session errors.
+        assert_eq!(player_ipc(IpcArgs { command: vec![] }).unwrap_err(), "empty IPC command");
+        assert_eq!(
+            player_ipc(IpcArgs {
+                command: vec![serde_json::json!("get_property"), serde_json::json!("pause")],
+            })
+            .unwrap_err(),
+            "no active mpv session"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "toki-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("mpv.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            // Serve 2 connections: one for direct ipc_send, one for player_ipc.
+            for expected in ["get_property", "cycle"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(parsed["command"][0], expected);
+                stream.write_all(br#"{"data":"ok","error":"success"}"#).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+
+        let direct = ipc_send(&sock_path, &[serde_json::json!("get_property"), serde_json::json!("pause")]).unwrap();
+        assert_eq!(direct["error"], "success");
+
+        // Register a live session backed by a harmless sleeping process and our local socket.
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(LiveSession { child, ipc_path: sock_path.clone() });
+        }
+
+        let res = player_ipc(IpcArgs { command: vec![serde_json::json!("cycle"), serde_json::json!("pause")] }).unwrap();
+        assert_eq!(res.raw["data"], "ok");
+        server_thread.join().unwrap();
+
+        assert!(player_session_active());
+        player_stop().unwrap();
+        assert!(!player_session_active());
+        assert!(!sock_path.exists(), "player_stop should remove the IPC socket");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_stop_and_session_active_track_proxy_and_exited_child() {
+        let _session_serial = TEST_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let _stream_serial = crate::stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        player_stop().unwrap();
+        assert!(!player_session_active());
+
+        // Embedded proxy makes session active; player_stop clears it.
+        let _ = player_play_embedded(PlayArgs {
+            url: "https://example.invalid/index.m3u8".into(),
+            subtitle_url: None,
+            audio_url: None,
+            referrer: None,
+            title: None,
+            mpv_extra_args: vec![],
+            start: None,
+        })
+        .unwrap();
+        assert!(player_session_active());
+        player_stop().unwrap();
+        assert!(!player_session_active());
+
+        // An exited child process is reaped by player_session_active and its socket removed.
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "toki-reap-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake_sock = dir.join("exited.sock");
+            std::fs::write(&fake_sock, b"").unwrap();
+            let child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+            {
+                let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(LiveSession { child, ipc_path: fake_sock.clone() });
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while player_session_active() {
+                assert!(Instant::now() < deadline, "exited child should be reaped");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!fake_sock.exists(), "exited session socket should be removed");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn player_ipc_enforces_allowlist_against_mock_socket() {
         use std::os::unix::net::UnixListener;
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         };
+
+        let _session_serial = TEST_SESSION.lock().unwrap_or_else(|e| e.into_inner());
 
         // Disallowed commands must fail validation before checking SESSION.
         let no_session_err = player_ipc(IpcArgs {

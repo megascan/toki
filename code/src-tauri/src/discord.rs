@@ -27,11 +27,9 @@ fn validate_webhook(raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-#[tauri::command(async)]
-pub fn discord_post(url: String, payload: serde_json::Value) -> Result<(), String> {
-    let url = validate_webhook(&url)?;
-    let body = serde_json::to_string(&payload).map_err(|e| format!("payload: {e}"))?;
-    match ureq::post(url.as_str())
+fn post_webhook(url: &str, payload: &serde_json::Value) -> Result<(), String> {
+    let body = serde_json::to_string(payload).map_err(|e| format!("payload: {e}"))?;
+    match ureq::post(url)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(15))
         .send_string(&body)
@@ -48,9 +46,18 @@ pub fn discord_post(url: String, payload: serde_json::Value) -> Result<(), Strin
     }
 }
 
+#[tauri::command(async)]
+pub fn discord_post(url: String, payload: serde_json::Value) -> Result<(), String> {
+    let url = validate_webhook(&url)?;
+    post_webhook(url.as_str(), &payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+    use tiny_http::{Response, Server, StatusCode};
 
     #[test]
     fn accepts_real_webhooks() {
@@ -71,5 +78,68 @@ mod tests {
         ] {
             assert!(validate_webhook(bad).is_err(), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn post_webhook_handles_200_success() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut req = server.recv().unwrap();
+            let ct = req
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("content-type"))
+                .map(|h| h.value.as_str().to_string());
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            req.respond(Response::from_string("ok").with_status_code(StatusCode(200)))
+                .unwrap();
+            (ct, body)
+        });
+
+        let payload = serde_json::json!({ "content": "hello toki" });
+        post_webhook(&format!("http://127.0.0.1:{port}/api/webhooks/1/a"), &payload).unwrap();
+
+        let (ct, body) = handle.join().unwrap();
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), payload);
+    }
+
+    #[test]
+    fn post_webhook_truncates_non_2xx_error_body_at_200_chars() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let long_body = format!("{}TAIL", "x".repeat(250));
+        let expected_prefix = format!("Discord webhook failed (400): {}", "x".repeat(200));
+        let handle = thread::spawn(move || {
+            let req = server.recv().unwrap();
+            req.respond(Response::from_string(long_body).with_status_code(StatusCode(400)))
+                .unwrap();
+        });
+
+        let err = post_webhook(
+            &format!("http://127.0.0.1:{port}/api/webhooks/1/a"),
+            &serde_json::json!({ "content": "hi" }),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err, expected_prefix);
+        assert!(!err.contains("TAIL"));
+    }
+
+    #[test]
+    fn post_webhook_surfaces_transport_errors() {
+        // Bind and immediately drop a listener to obtain a closed local port.
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let err = post_webhook(
+            &format!("http://127.0.0.1:{port}/api/webhooks/1/a"),
+            &serde_json::json!({ "content": "hi" }),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Discord webhook failed: "), "{err}");
     }
 }

@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use tauri::{AppHandle, Manager};
@@ -109,6 +109,8 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static PROFILES: Mutex<Vec<HostProfile>> = Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_SERVER: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,29 +125,36 @@ pub struct ServerStatus {
 
 // ─── Config ─────────────────────────────────────────────────────────────────
 
-fn config_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|d| d.join(CONFIG_FILE))
+fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_config_dir().map_err(|_| "no config directory".to_string())
 }
 
-fn load_config(app: &AppHandle) -> Config {
-    config_path(app)
-        .and_then(|p| std::fs::read(p).ok())
+fn load_config_from(dir: &Path) -> Config {
+    std::fs::read(dir.join(CONFIG_FILE))
+        .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
-fn save_config(app: &AppHandle, cfg: &Config) -> Result<(), String> {
-    let path = config_path(app).ok_or("no config directory")?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("config dir: {e}"))?;
-    }
+fn save_config_to(dir: &Path, cfg: &Config) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("config dir: {e}"))?;
+    let path = dir.join(CONFIG_FILE);
     let body = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
     // Holds pairing keys: owner-only where the OS lets us say so.
     write_private(&path, &body).map_err(|e| format!("save {CONFIG_FILE}: {e}"))
 }
 
+fn load_config(app: &AppHandle) -> Config {
+    config_dir(app).map(|d| load_config_from(&d)).unwrap_or_default()
+}
+
+fn save_config(app: &AppHandle, cfg: &Config) -> Result<(), String> {
+    let dir = config_dir(app)?;
+    save_config_to(&dir, cfg)
+}
+
 #[cfg(unix)]
-fn write_private(path: &PathBuf, body: &[u8]) -> std::io::Result<()> {
+fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
@@ -158,7 +167,7 @@ fn write_private(path: &PathBuf, body: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &PathBuf, body: &[u8]) -> std::io::Result<()> {
+fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, body)
 }
 
@@ -275,8 +284,12 @@ pub fn server_status() -> ServerStatus {
     status()
 }
 
-#[tauri::command(async)]
-pub fn server_configure(app: AppHandle, enabled: bool, port: Option<u16>) -> Result<ServerStatus, String> {
+fn configure_in(
+    dir: &Path,
+    enabled: bool,
+    port: Option<u16>,
+    apply_fn: impl FnOnce(bool, u16),
+) -> Result<ServerStatus, String> {
     let port = port.unwrap_or(DEFAULT_PORT);
     if port < 1024 {
         return Err("Use a port from 1024 to 65535.".into());
@@ -286,9 +299,15 @@ pub fn server_configure(app: AppHandle, enabled: bool, port: Option<u16>) -> Res
         c.port = port;
         c.clone()
     });
-    save_config(&app, &cfg)?;
-    apply(enabled, port);
+    save_config_to(dir, &cfg)?;
+    apply_fn(enabled, port);
     Ok(status())
+}
+
+#[tauri::command(async)]
+pub fn server_configure(app: AppHandle, enabled: bool, port: Option<u16>) -> Result<ServerStatus, String> {
+    let dir = config_dir(&app)?;
+    configure_in(&dir, enabled, port, apply)
 }
 
 #[derive(Debug, Serialize)]
@@ -298,15 +317,13 @@ pub struct PairLink {
     url: String,
 }
 
-/// The pairing link for a profile, creating its key on first use. Refreshes
-/// the name/avatar/seed a newly paired device starts from.
-#[tauri::command(async)]
-pub fn server_pair(
-    app: AppHandle,
+fn pair_in(
+    dir: &Path,
+    address: Option<String>,
     profile: SharedProfile,
     seed: HashMap<String, String>,
 ) -> Result<PairLink, String> {
-    let address = status().address.ok_or("Server mode isn't running, or this computer has no network.")?;
+    let address = address.ok_or("Server mode isn't running, or this computer has no network.")?;
     let key = new_key()?;
     let cfg = with_config(|c| {
         match c.pairings.iter_mut().find(|p| p.profile.id == profile.id) {
@@ -318,9 +335,21 @@ pub fn server_pair(
         }
         c.clone()
     });
-    save_config(&app, &cfg)?;
+    save_config_to(dir, &cfg)?;
     let key = cfg.pairings.iter().find(|p| p.profile.id == profile.id).map(|p| p.key.clone()).unwrap_or_default();
     Ok(PairLink { url: format!("{address}/?key={key}") })
+}
+
+/// The pairing link for a profile, creating its key on first use. Refreshes
+/// the name/avatar/seed a newly paired device starts from.
+#[tauri::command(async)]
+pub fn server_pair(
+    app: AppHandle,
+    profile: SharedProfile,
+    seed: HashMap<String, String>,
+) -> Result<PairLink, String> {
+    let dir = config_dir(&app)?;
+    pair_in(&dir, status().address, profile, seed)
 }
 
 /// The window's profile list (and each one's prefs seed), for unpaired devices to pick from.
@@ -344,14 +373,19 @@ fn ensure_pairing(profile: SharedProfile, seed: HashMap<String, String>) -> Resu
     Ok(cfg.pairings.iter().find(|p| p.profile.id == profile.id).map(|p| p.key.clone()).unwrap_or_default())
 }
 
-/// Revoke every device paired to this profile (the next link gets a new key).
-#[tauri::command(async)]
-pub fn server_unpair(app: AppHandle, profile_id: u64) -> Result<(), String> {
+fn unpair_in(dir: &Path, profile_id: u64) -> Result<(), String> {
     let cfg = with_config(|c| {
         c.pairings.retain(|p| p.profile.id != profile_id);
         c.clone()
     });
-    save_config(&app, &cfg)
+    save_config_to(dir, &cfg)
+}
+
+/// Revoke every device paired to this profile (the next link gets a new key).
+#[tauri::command(async)]
+pub fn server_unpair(app: AppHandle, profile_id: u64) -> Result<(), String> {
+    let dir = config_dir(&app)?;
+    unpair_in(&dir, profile_id)
 }
 
 // ─── HTTP ───────────────────────────────────────────────────────────────────
@@ -460,10 +494,27 @@ fn host_profiles() -> Value {
 
 /// Pair this device as a profile, given an AniList token for that account.
 fn claim(req: &mut Request) -> Reply {
-    if req.method() != &Method::Post {
+    let method = req.method().clone();
+    claim_with(
+        &method,
+        || read_json(req),
+        anilist_viewer_id,
+        |id| profile_token(id).is_some(),
+        ensure_pairing,
+    )
+}
+
+fn claim_with(
+    method: &Method,
+    read_args: impl FnOnce() -> Result<Value, Reply>,
+    viewer_id: impl FnOnce(&str) -> Result<i64, String>,
+    has_token: impl FnOnce(u64) -> bool,
+    pair_fn: impl FnOnce(SharedProfile, HashMap<String, String>) -> Result<String, String>,
+) -> Reply {
+    if method != &Method::Post {
         return Reply::error(405, "use POST");
     }
-    let args = match read_json(req) {
+    let args = match read_args() {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -476,18 +527,18 @@ fn claim(req: &mut Request) -> Reply {
     if host.local || id <= 0 {
         return Reply::error(403, format!("{} is a local profile, so it only opens on the computer.", host.name));
     }
-    match anilist_viewer_id(token) {
+    match viewer_id(token) {
         Ok(v) if v == id => {}
         Ok(_) => {
             return Reply::error(403, format!("That's a different AniList account than {}'s.", host.name));
         }
         Err(e) => return Reply::error(502, e),
     }
-    if profile_token(id as u64).is_none() {
+    if !has_token(id as u64) {
         return Reply::error(409, format!("{} is signed out on your computer. Sign in there first.", host.name));
     }
     let profile = SharedProfile { id: id as u64, name: host.name, avatar: host.avatar };
-    match ensure_pairing(profile, host.seed) {
+    match pair_fn(profile, host.seed) {
         Ok(key) => Reply::json(200, &json!({ "key": key })),
         Err(e) => Reply::error(500, e),
     }
@@ -695,6 +746,14 @@ fn asset(path: &str) -> Reply {
     let Some(app) = APP.get() else {
         return Reply::error(503, "starting");
     };
+    asset_with(path, |resolved| {
+        app.asset_resolver()
+            .get(resolved.to_string())
+            .map(|a| (a.mime_type().to_string(), a.bytes().to_vec()))
+    })
+}
+
+fn asset_with(path: &str, resolver: impl FnOnce(&str) -> Option<(String, Vec<u8>)>) -> Reply {
     // Dev builds read dist/ straight off disk and don't drop `..` (release
     // assets are embedded, so this only bites there — but it's on the LAN).
     if path.split(['/', '\\']).any(|seg| seg == ".." || seg.contains('%')) {
@@ -704,21 +763,20 @@ fn asset(path: &str) -> Reply {
     // Release builds fall back to it on their own; dev builds don't.
     let is_file = path.rsplit('/').next().is_some_and(|last| last.contains('.'));
     let path = if is_file { path } else { "/index.html" };
-    let Some(a) = app.asset_resolver().get(path.to_string()) else {
+    let Some((mime, bytes)) = resolver(path) else {
         return Reply::error(
             404,
             "Toki's UI isn't built. Run `npm run build` in code/ (dev builds read dist/).",
         );
     };
-    let mime = a.mime_type().to_string();
     if mime.starts_with("text/html") {
         // Marks this as the browser-on-another-device build (lib/remote.ts).
-        let html = String::from_utf8_lossy(a.bytes())
+        let html = String::from_utf8_lossy(&bytes)
             .replacen("<head>", "<head><script>window.__TOKI_REMOTE__=1</script>", 1);
         return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache" };
     }
     let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache }
+    Reply { status: 200, content_type: mime, body: bytes, cache }
 }
 
 #[cfg(test)]
@@ -786,6 +844,7 @@ mod tests {
     /// played through `/p` with playlist URIs rewritten to the LAN address.
     #[test]
     fn serves_paired_devices() {
+        let _server_serial = TEST_SERVER.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
         *CONFIG.lock().unwrap() = Some(Config {
             enabled: true,
@@ -907,5 +966,189 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    fn temp_server_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "toki-server-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_private_sets_owner_only_permissions() {
+        let dir = temp_server_dir("private");
+        let path = dir.join(CONFIG_FILE);
+        write_private(&path, b"secret-config").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret-config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0o600, got {mode:#o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_validates_port_and_persists_config() {
+        let _serial = TEST_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Config::default());
+        let dir = temp_server_dir("configure");
+
+        for bad in [0u16, 80, 443, 1023] {
+            let err = configure_in(&dir, true, Some(bad), |_, _| panic!("apply should not run")).unwrap_err();
+            assert!(err.contains("1024"), "{err}");
+        }
+        assert!(!dir.join(CONFIG_FILE).exists());
+
+        let mut applied = None;
+        let st = configure_in(&dir, true, Some(8080), |e, p| applied = Some((e, p))).unwrap();
+        assert_eq!(applied, Some((true, 8080)));
+        assert!(st.enabled);
+        assert_eq!(st.port, 8080);
+
+        let loaded = load_config_from(&dir);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.port, 8080);
+
+        // None port falls back to DEFAULT_PORT.
+        let st_default = configure_in(&dir, false, None, |_, _| {}).unwrap();
+        assert!(!st_default.enabled);
+        assert_eq!(st_default.port, DEFAULT_PORT);
+
+        *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Config::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_and_unpair_manage_keys_and_persist() {
+        let _serial = TEST_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Config::default());
+        let dir = temp_server_dir("pair");
+
+        let profile = SharedProfile { id: 42, name: "Alice".into(), avatar: None };
+        assert!(pair_in(&dir, None, profile.clone(), HashMap::new()).is_err());
+
+        let mut seed1 = HashMap::new();
+        seed1.insert("k".into(), "v1".into());
+        let link1 = pair_in(&dir, Some("http://192.168.1.5:7330".into()), profile.clone(), seed1).unwrap();
+        assert!(link1.url.starts_with("http://192.168.1.5:7330/?key="));
+
+        // Pairing the same profile again preserves its key while updating profile/seed.
+        let mut seed2 = HashMap::new();
+        seed2.insert("k".into(), "v2".into());
+        let updated = SharedProfile { id: 42, name: "Alice Updated".into(), avatar: Some("https://a".into()) };
+        let link2 = pair_in(&dir, Some("http://192.168.1.5:7330".into()), updated, seed2).unwrap();
+        assert_eq!(link1.url, link2.url);
+
+        let persisted = load_config_from(&dir);
+        assert_eq!(persisted.pairings.len(), 1);
+        assert_eq!(persisted.pairings[0].profile.name, "Alice Updated");
+        assert_eq!(persisted.pairings[0].seed.get("k").map(String::as_str), Some("v2"));
+
+        // Pair a second profile, then unpair only the first.
+        let other = SharedProfile { id: 99, name: "Bob".into(), avatar: None };
+        pair_in(&dir, Some("http://192.168.1.5:7330".into()), other, HashMap::new()).unwrap();
+        unpair_in(&dir, 42).unwrap();
+
+        let after = load_config_from(&dir);
+        assert_eq!(after.pairings.len(), 1);
+        assert_eq!(after.pairings[0].profile.id, 99);
+
+        *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Config::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_with_blocks_traversal_injects_remote_script_and_sets_cache() {
+        for bad in ["/../etc/passwd", "/a/../b.js", "/%2e%2e/secret", "/foo%20bar.js", "/a\\..\\b"] {
+            let r = asset_with(bad, |_| panic!("resolver must not run for {bad}"));
+            assert_eq!(r.status, 400, "expected 400 for {bad}");
+        }
+
+        // Non-file SPA route falls back to /index.html and injects remote marker.
+        let r = asset_with("/library", |resolved| {
+            assert_eq!(resolved, "/index.html");
+            Some(("text/html; charset=utf-8".into(), b"<html><head><title>Toki</title></head></html>".to_vec()))
+        });
+        assert_eq!(r.status, 200);
+        assert_eq!(r.cache, "no-cache");
+        let html = String::from_utf8(r.body).unwrap();
+        assert!(html.contains("<head><script>window.__TOKI_REMOTE__=1</script><title>Toki</title>"), "{html}");
+
+        // Static asset under /assets/ gets immutable caching and is not modified.
+        let js = asset_with("/assets/app.js", |resolved| {
+            assert_eq!(resolved, "/assets/app.js");
+            Some(("application/javascript".into(), b"console.log(1);".to_vec()))
+        });
+        assert_eq!(js.status, 200);
+        assert_eq!(js.cache, "public, max-age=31536000, immutable");
+        assert_eq!(js.body, b"console.log(1);");
+
+        // Missing asset returns 404.
+        let missing = asset_with("/missing.js", |_| None);
+        assert_eq!(missing.status, 404);
+    }
+
+    #[test]
+    fn claim_with_covers_all_status_branches() {
+        let _serial = TEST_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        server_set_profiles(vec![
+            HostProfile { id: -1, name: "Local".into(), avatar: None, local: true, seed: HashMap::new() },
+            HostProfile { id: 100, name: "Alice".into(), avatar: None, local: false, seed: HashMap::new() },
+        ]);
+
+        // 405 on non-POST
+        let r = claim_with(&Method::Get, || panic!("should not read body"), |_| Ok(100), |_| true, |_, _| Ok("k".into()));
+        assert_eq!(r.status, 405);
+
+        // 400 on bad JSON or missing fields
+        let r = claim_with(&Method::Post, || Err(Reply::error(400, "bad JSON")), |_| Ok(100), |_| true, |_, _| Ok("k".into()));
+        assert_eq!(r.status, 400);
+        let r = claim_with(&Method::Post, || Ok(json!({ "profileId": 100 })), |_| Ok(100), |_| true, |_, _| Ok("k".into()));
+        assert_eq!(r.status, 400);
+
+        // 404 unknown profile
+        let r = claim_with(&Method::Post, || Ok(json!({ "profileId": 999, "token": "t" })), |_| Ok(999), |_| true, |_, _| Ok("k".into()));
+        assert_eq!(r.status, 404);
+
+        // 403 local profile
+        let r = claim_with(&Method::Post, || Ok(json!({ "profileId": -1, "token": "t" })), |_| Ok(-1), |_| true, |_, _| Ok("k".into()));
+        assert_eq!(r.status, 403);
+
+        // 403 account mismatch
+        let r = claim_with(&Method::Post, || Ok(json!({ "profileId": 100, "token": "t" })), |_| Ok(200), |_| true, |_, _| Ok("k".into()));
+        assert_eq!(r.status, 403);
+
+        // 502 AniList lookup error
+        let r = claim_with(&Method::Post, || Ok(json!({ "profileId": 100, "token": "t" })), |_| Err("upstream down".into()), |_| true, |_, _| Ok("k".into()));
+        assert_eq!(r.status, 502);
+
+        // 409 signed out on host
+        let r = claim_with(&Method::Post, || Ok(json!({ "profileId": 100, "token": "t" })), |_| Ok(100), |_| false, |_, _| Ok("k".into()));
+        assert_eq!(r.status, 409);
+
+        // 500 pairing persistence error
+        let r = claim_with(&Method::Post, || Ok(json!({ "profileId": 100, "token": "t" })), |_| Ok(100), |_| true, |_, _| Err("disk full".into()));
+        assert_eq!(r.status, 500);
+
+        // 200 success
+        let r = claim_with(&Method::Post, || Ok(json!({ "profileId": 100, "token": "t" })), |_| Ok(100), |_| true, |p, _| {
+            assert_eq!(p.id, 100);
+            Ok("paired-key-123".into())
+        });
+        assert_eq!(r.status, 200);
+        let body: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(body["key"], "paired-key-123");
+
+        server_set_profiles(Vec::new());
     }
 }

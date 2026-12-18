@@ -124,16 +124,12 @@ fn touch(file: &Path) {
     }
 }
 
-fn fetch_remote(url: &str) -> FetchResult {
-    let resp = agent().get(url).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => (code, format!("AniList returned {code}")),
-        other => (502, other.to_string()),
-    })?;
-    if !resp.content_type().starts_with("image/") {
-        return Err((502, format!("not an image ({})", resp.content_type())));
+fn read_image_body<R: Read>(content_type: &str, reader: R) -> FetchResult {
+    if !content_type.starts_with("image/") {
+        return Err((502, format!("not an image ({content_type})")));
     }
     let mut bytes = Vec::new();
-    resp.into_reader()
+    reader
         .take(MAX_IMAGE + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| (502, e.to_string()))?;
@@ -141,6 +137,25 @@ fn fetch_remote(url: &str) -> FetchResult {
         return Err((502, "image too large".into()));
     }
     Ok(bytes)
+}
+
+fn fetch_url(url: &Url) -> Result<(String, Box<dyn Read + Send>), (u16, String)> {
+    let resp = agent().get(url.as_str()).call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => (code, format!("AniList returned {code}")),
+        other => (502, other.to_string()),
+    })?;
+    let content_type = resp.content_type().to_string();
+    Ok((content_type, Box::new(resp.into_reader())))
+}
+
+#[cfg(test)]
+fn fetch_remote(url: &str) -> FetchResult {
+    let resp = agent().get(url).call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => (code, format!("AniList returned {code}")),
+        other => (502, other.to_string()),
+    })?;
+    let content_type = resp.content_type().to_string();
+    read_image_body(&content_type, resp.into_reader())
 }
 
 fn get_or_fetch<F>(dir: &Path, url: &str, fetch: F) -> FetchResult
@@ -208,14 +223,25 @@ where
     res
 }
 
-/// Cached bytes for an AniList image URL, downloading on a miss. Err is (HTTP status, reason).
-fn get(raw: &str) -> FetchResult {
+fn get_with<R: Read>(
+    raw: &str,
+    dir: Option<&Path>,
+    fetch: impl FnOnce(&Url) -> Result<(String, R), (u16, String)>,
+) -> FetchResult {
     let url = Url::parse(raw).map_err(|_| (400, "not a URL".to_string()))?;
     if !allowed(&url) {
         return Err((403, "only AniList images are cached".into()));
     }
-    let dir = DIR.get().ok_or((503, "image cache unavailable".to_string()))?;
-    get_or_fetch(dir, url.as_str(), fetch_remote)
+    let dir = dir.ok_or((503, "image cache unavailable".to_string()))?;
+    get_or_fetch(dir, url.as_str(), |_| {
+        let (content_type, reader) = fetch(&url)?;
+        read_image_body(&content_type, reader)
+    })
+}
+
+/// Cached bytes for an AniList image URL, downloading on a miss. Err is (HTTP status, reason).
+fn get(raw: &str) -> FetchResult {
+    get_with(raw, DIR.get().map(PathBuf::as_path), fetch_url)
 }
 
 /// `tokiimg://` handler. Disk and network work happen off the webview's thread.
@@ -283,9 +309,8 @@ pub struct ImageCacheStats {
     max_bytes: u64,
 }
 
-#[tauri::command(async)]
-pub fn image_cache_stats() -> ImageCacheStats {
-    let (files, _) = DIR.get().map(|d| scan(d)).unwrap_or_default();
+fn stats_in(dir: Option<&Path>) -> ImageCacheStats {
+    let (files, _) = dir.map(scan).unwrap_or_default();
     ImageCacheStats {
         bytes: files.iter().map(|f| f.1).sum(),
         files: files.len() as u64,
@@ -293,13 +318,22 @@ pub fn image_cache_stats() -> ImageCacheStats {
     }
 }
 
-#[tauri::command(async)]
-pub fn image_cache_clear() -> Result<(), String> {
-    let dir = DIR.get().ok_or("image cache unavailable")?;
+fn clear_in(dir: Option<&Path>) -> Result<(), String> {
+    let dir = dir.ok_or("image cache unavailable")?;
     for shard in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
         let _ = fs::remove_dir_all(shard.path());
     }
     Ok(())
+}
+
+#[tauri::command(async)]
+pub fn image_cache_stats() -> ImageCacheStats {
+    stats_in(DIR.get().map(PathBuf::as_path))
+}
+
+#[tauri::command(async)]
+pub fn image_cache_clear() -> Result<(), String> {
+    clear_in(DIR.get().map(PathBuf::as_path))
 }
 
 #[cfg(test)]
@@ -370,6 +404,89 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    type TestFetch = Result<(String, std::io::Cursor<Vec<u8>>), (u16, String)>;
+
+    #[test]
+    fn get_with_validates_url_host_dir_and_content_type() {
+        let dir = test_dir("validate");
+        let empty = |_: &Url| -> TestFetch {
+            panic!("fetcher should not run")
+        };
+
+        assert_eq!(get_with("not a url", Some(&dir), empty).unwrap_err().0, 400);
+        assert_eq!(get_with("https://example.com/a.jpg", Some(&dir), empty).unwrap_err().0, 403);
+        assert_eq!(
+            get_with("https://s4.anilist.co/a.jpg", None, empty).unwrap_err().0,
+            503
+        );
+
+        let err = get_with("https://s4.anilist.co/not-image.html", Some(&dir), |_| {
+            Ok(("text/html".to_string(), std::io::Cursor::new(b"<html></html>".to_vec())))
+        })
+        .unwrap_err();
+        assert_eq!(err.0, 502);
+        assert!(err.1.contains("not an image"), "{}", err.1);
+        assert!(!path_for(&dir, "https://s4.anilist.co/not-image.html").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_with_enforces_max_image_cap() {
+        let dir = test_dir("max");
+        let url = "https://s4.anilist.co/huge.jpg";
+        let err = get_with(url, Some(&dir), |_| {
+            Ok(("image/jpeg".to_string(), std::io::repeat(0xFF).take(MAX_IMAGE + 1)))
+        })
+        .unwrap_err();
+        assert_eq!(err, (502, "image too large".to_string()));
+        assert!(!path_for(&dir, url).exists(), "oversized image must not be cached");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_with_caches_hits_and_stats_clear_work() {
+        let dir = test_dir("hit-stats-clear");
+        let url = "https://s4.anilist.co/cover.png";
+        let png = b"\x89PNG\r\n\x1a\npayload".to_vec();
+        let mut fetches = 0usize;
+
+        let first = get_with(url, Some(&dir), |_| {
+            fetches += 1;
+            Ok(("image/png".to_string(), std::io::Cursor::new(png.clone())))
+        })
+        .unwrap();
+        assert_eq!(first, png);
+        assert_eq!(fetches, 1);
+
+        // Second call serves from disk without invoking the fetcher.
+        let second = get_with(url, Some(&dir), |_| -> TestFetch {
+            fetches += 1;
+            panic!("cache hit should not call fetcher")
+        })
+        .unwrap();
+        assert_eq!(second, png);
+        assert_eq!(fetches, 1);
+
+        let stats = stats_in(Some(&dir));
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.bytes, png.len() as u64);
+        assert_eq!(stats.max_bytes, MAX_BYTES);
+
+        let empty_stats = stats_in(None);
+        assert_eq!(empty_stats.files, 0);
+        assert_eq!(empty_stats.bytes, 0);
+
+        assert!(clear_in(None).is_err());
+        clear_in(Some(&dir)).unwrap();
+        let cleared = stats_in(Some(&dir));
+        assert_eq!(cleared.files, 0);
+        assert_eq!(cleared.bytes, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

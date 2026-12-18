@@ -15,14 +15,26 @@ pub fn export_save(app: AppHandle, file_name: String, contents: String) -> Resul
     if contents.len() > MAX_BYTES {
         return Err("That export is too large to save.".into());
     }
-    let name = sanitize(&file_name)?;
-    let dir = app
-        .path()
-        .download_dir()
-        .or_else(|_| app.path().home_dir())
-        .map_err(|e| format!("Couldn't find your Downloads folder: {e}"))?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't open {}: {e}", dir.display()))?;
-    let path = unique_path(&dir, &name);
+    let dir = resolve_export_dir(app.path().download_dir(), || app.path().home_dir())?;
+    export_save_to(&dir, &file_name, &contents)
+}
+
+fn resolve_export_dir<E1, E2: std::fmt::Display>(
+    download: Result<PathBuf, E1>,
+    home: impl FnOnce() -> Result<PathBuf, E2>,
+) -> Result<PathBuf, String> {
+    download
+        .or_else(|_| home())
+        .map_err(|e| format!("Couldn't find your Downloads folder: {e}"))
+}
+
+fn export_save_to(dir: &Path, file_name: &str, contents: &str) -> Result<String, String> {
+    if contents.len() > MAX_BYTES {
+        return Err("That export is too large to save.".into());
+    }
+    let name = sanitize(file_name)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't open {}: {e}", dir.display()))?;
+    let path = unique_path(dir, &name);
     std::fs::write(&path, contents).map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -86,5 +98,62 @@ mod tests {
         std::fs::write(&b, "x").unwrap();
         assert_eq!(unique_path(&dir, "list.xml"), dir.join("list (3).xml"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn temp_export_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "toki-export-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn export_save_to_rejects_oversized_payload_and_bad_names() {
+        let dir = temp_export_dir("limits");
+        let oversized = "a".repeat(MAX_BYTES + 1);
+        let err = export_save_to(&dir, "list.json", &oversized).unwrap_err();
+        assert_eq!(err, "That export is too large to save.");
+        assert!(!dir.exists(), "oversized export should not create directory");
+
+        let bad_ext = export_save_to(&dir, "evil.sh", "{}").unwrap_err();
+        assert!(bad_ext.contains("Can't save"), "{bad_ext}");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn export_save_to_sanitizes_and_writes_unique_files() {
+        let dir = temp_export_dir("unique");
+        let first = export_save_to(&dir, "../my/list.json", r#"{"v":1}"#).unwrap();
+        assert_eq!(Path::new(&first), dir.join("_my_list.json"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), r#"{"v":1}"#);
+
+        let second = export_save_to(&dir, "../my/list.json", r#"{"v":2}"#).unwrap();
+        assert_eq!(Path::new(&second), dir.join("_my_list (2).json"));
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), r#"{"v":2}"#);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), r#"{"v":1}"#);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_export_dir_falls_back_to_home_and_writes() {
+        let fallback = temp_export_dir("fallback");
+        let dir = resolve_export_dir::<&str, &str>(Err("no downloads"), || Ok(fallback.clone())).unwrap();
+        assert_eq!(dir, fallback);
+
+        let saved = export_save_to(&dir, "backup.xml", "<myanimelist/>").unwrap();
+        assert_eq!(Path::new(&saved), fallback.join("backup.xml"));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "<myanimelist/>");
+
+        let err = resolve_export_dir::<&str, &str>(Err("no downloads"), || Err("no home")).unwrap_err();
+        assert!(err.contains("Couldn't find your Downloads folder: no home"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&fallback);
     }
 }

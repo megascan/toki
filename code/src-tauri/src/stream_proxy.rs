@@ -594,6 +594,73 @@ mod tests {
     }
 
     #[test]
+    fn decode_target_enforces_http_schemes_and_valid_encoding() {
+        let http = encode_target("http://cdn.example/index.m3u8");
+        let https = encode_target("https://cdn.example/seg.ts?a=1");
+        assert_eq!(decode_target(&http).unwrap(), "http://cdn.example/index.m3u8");
+        assert_eq!(decode_target(&format!("  {https}\n")).unwrap(), "https://cdn.example/seg.ts?a=1");
+
+        for bad_scheme in [
+            "file:///etc/passwd",
+            "ftp://cdn.example/video.ts",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "/relative/path.ts",
+        ] {
+            let err = decode_target(&encode_target(bad_scheme)).unwrap_err();
+            assert!(err.contains("http(s)"), "expected scheme rejection for {bad_scheme}, got {err}");
+        }
+
+        assert!(decode_target("!!!not-base64!!!").unwrap_err().contains("bad target encoding"));
+        let invalid_utf8 = URL_SAFE_NO_PAD.encode([0xff, 0xfe, 0xfd]);
+        assert!(decode_target(&invalid_utf8).unwrap_err().contains("bad target utf8"));
+    }
+
+    #[test]
+    fn rewrite_hash_line_rewrites_ext_x_key_and_ext_x_media() {
+        let base = Url::parse("https://cdn.example/stream/1080/index.m3u8").unwrap();
+        let origin = "http://127.0.0.1:9/tok";
+
+        assert_eq!(rewrite_hash_line("#EXTINF:4.0,", &base, origin), None);
+
+        let key_line = "#EXT-X-KEY:METHOD=AES-128,URI=\"keys/k1.bin\",IV=0x01";
+        let rewritten_key = rewrite_hash_line(key_line, &base, origin).expect("rewritten key");
+        let expected_key = format!(
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"{origin}{}\",IV=0x01",
+            proxy_path_for("https://cdn.example/stream/1080/keys/k1.bin")
+        );
+        assert_eq!(rewritten_key, expected_key);
+
+        let abs_key = "#EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.example/k2.bin\"";
+        let rewritten_abs = rewrite_hash_line(abs_key, &base, origin).expect("rewritten abs key");
+        assert_eq!(
+            rewritten_abs,
+            format!(
+                "#EXT-X-KEY:METHOD=AES-128,URI=\"{origin}{}\"",
+                proxy_path_for("https://keys.example/k2.bin")
+            )
+        );
+
+        let media_line = "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Japanese\",DEFAULT=YES,URI=\"../audio/index.m3u8\"";
+        let rewritten_media = rewrite_hash_line(media_line, &base, origin).expect("rewritten media");
+        let expected_media = format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Japanese\",DEFAULT=YES,URI=\"{origin}{}\"",
+            proxy_path_for("https://cdn.example/stream/audio/index.m3u8")
+        );
+        assert_eq!(rewritten_media, expected_media);
+
+        // Unclosed quote should not panic and returns None (unchanged).
+        assert_eq!(rewrite_hash_line("#EXT-X-KEY:URI=\"unclosed", &base, origin), None);
+
+        // Full playlist rewrite includes both hash-line tags and segment lines.
+        let playlist = format!("#EXTM3U\n{key_line}\n{media_line}\nseg0.ts\n");
+        let rewritten = rewrite_m3u8(&playlist, &base, origin);
+        assert!(rewritten.contains(&expected_key));
+        assert!(rewritten.contains(&expected_media));
+        assert!(rewritten.contains(&format!("{origin}{}", proxy_path_for("https://cdn.example/stream/1080/seg0.ts"))));
+    }
+
+    #[test]
     fn ass_converts_to_vtt() {
         let ass = "\u{feff}[Script Info]\nTitle: x\n\n[V4+ Styles]\nFormat: Name\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:12.30,0:00:14.05,Default,,0,0,0,,{\\i1}Hello, world{\\i0}\\NA <b> & c\\hd\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,First\nComment: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,skip\nDialogue: 0,0:00:05.00,0:00:06.00,Signs,,0,0,0,,{\\pos(10,20)}Sign\nDialogue: 0,0:00:05.00,0:00:06.00,Signs,,0,0,0,,{\\p1}m 0 0 l 10 10{\\p0}\n";
         assert!(is_ass(ass.as_bytes()));
