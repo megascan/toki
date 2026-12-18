@@ -129,12 +129,12 @@ describe("anilist/auth", () => {
     it("opens external URL via plugin-opener in Tauri and window.open in browser", async () => {
       const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
       await openExternal("https://anilist.co");
-      expect(openSpy).toHaveBeenCalledWith("https://anilist.co", "_blank", "noopener,noreferrer");
+      expect(openSpy).toHaveBeenCalledWith("https://anilist.co/", "_blank", "noopener,noreferrer");
       expect(openUrlMock).not.toHaveBeenCalled();
 
       enableTauri();
       await openExternal("https://anilist.co");
-      expect(openUrlMock).toHaveBeenCalledWith("https://anilist.co");
+      expect(openUrlMock).toHaveBeenCalledWith("https://anilist.co/");
     });
   });
 });
