@@ -19,7 +19,7 @@ import {
   setStoredToken,
   tokenUserId,
 } from "@/lib/anilist/auth";
-import { AniListError, onAniListUnauthorized } from "@/lib/anilist/client";
+import { isAuthFailure, onAniListUnauthorized } from "@/lib/anilist/client";
 import { clearListCache } from "@/lib/anilist/list-cache";
 import { fetchViewer } from "@/lib/anilist/api";
 import type { Viewer } from "@/lib/anilist/types";
@@ -71,9 +71,7 @@ type Session = { id: number; token: string | null };
 
 const AuthContext = createContext<AuthState | null>(null);
 
-export function isAuthFailure(err: unknown): boolean {
-  return err instanceof AniListError && err.status === 401;
-}
+export { isAuthFailure };
 
 /**
  * Pre-profiles installs had one unscoped token: make it the first profile.

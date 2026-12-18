@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import { KEYRING_IPC_TIMEOUT_MS, withTimeout } from "@/lib/secrets";
 import { createTokenStorage, type KeyValueStore } from "@/lib/anilist/auth";
 import { createWebhookStorage } from "@/lib/discover/store";
-import { AniListError, anilistRequest, onAniListUnauthorized } from "@/lib/anilist/client";
-import { isAuthFailure } from "@/lib/auth-context";
+import { AniListError, anilistRequest, isAuthFailure, onAniListUnauthorized } from "@/lib/anilist/client";
 import { fetchAnimeListsWithFallback } from "@/lib/anilist/hooks";
 
 function createMemoryStore(initial: Record<string, unknown> = {}): KeyValueStore & { data: Map<string, unknown>; saves: number } {
@@ -324,7 +323,10 @@ test("auth-context.tsx: isAuthFailure is strictly restricted to HTTP 401", () =>
 });
 
 test("hooks.ts: fetchAnimeListsWithFallback rethrows HTTP 401 instead of returning cached snapshot", async () => {
-  const cachedCollection = { lists: [] };
+  const cachedCollection = {
+    user: { id: 123, name: "Test", avatar: { large: null, medium: null } },
+    lists: [],
+  };
 
   // 401 must rethrow and NOT return fromCache: true.
   await assert.rejects(
@@ -333,7 +335,7 @@ test("hooks.ts: fetchAnimeListsWithFallback rethrows HTTP 401 instead of returni
         fetchCollection: async () => {
           throw new AniListError("AniList HTTP 401: Invalid token", 401);
         },
-        readCache: async () => ({ collection: cachedCollection, cachedAt: 12345 }),
+        readCache: async () => ({ userId: 123, collection: cachedCollection, cachedAt: 12345 }),
         writeCache: async () => undefined,
       }),
     (err: unknown) => err instanceof AniListError && err.status === 401,
@@ -344,7 +346,7 @@ test("hooks.ts: fetchAnimeListsWithFallback rethrows HTTP 401 instead of returni
     fetchCollection: async () => {
       throw new AniListError("AniList HTTP 403", 403);
     },
-    readCache: async () => ({ collection: cachedCollection, cachedAt: 12345 }),
+    readCache: async () => ({ userId: 123, collection: cachedCollection, cachedAt: 12345 }),
     writeCache: async () => undefined,
   });
   assert.equal(offline.fromCache, true);

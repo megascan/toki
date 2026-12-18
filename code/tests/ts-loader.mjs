@@ -35,7 +35,7 @@ export async function resolve(specifier, context, nextResolve) {
 }
 
 export async function load(url, context, nextLoad) {
-  if (url.startsWith("file:") && (url.endsWith(".ts") || url.endsWith(".mts"))) {
+  if (url.startsWith("file:") && (url.endsWith(".ts") || url.endsWith(".tsx") || url.endsWith(".mts"))) {
     const raw = await readFile(fileURLToPath(url), "utf8");
     const patched = raw.replaceAll("import.meta.env", "(import.meta.env ?? {})");
     return {

@@ -14,6 +14,10 @@ export class AniListError extends Error {
   }
 }
 
+export function isAuthFailure(err: unknown): boolean {
+  return err instanceof AniListError && err.status === 401;
+}
+
 export type UnauthorizedEvent = {
   token: string;
   error: AniListError;
