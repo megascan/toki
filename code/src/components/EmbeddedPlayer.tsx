@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import Hls from "hls.js";
@@ -31,11 +32,13 @@ import {
 import { pickSegments, type SkipKind, type SkipSegment, type SkipTime } from "@/lib/player/aniskip";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
 import { PlaybackMenu, type PlaybackSettings } from "@/components/PlaybackMenu";
+import { SeekSlider, formatTime } from "@/components/SeekSlider";
 import { webviewCanPlayStreams } from "@/lib/codecs";
 import { TOUCH_QUERY, useMediaQuery } from "@/lib/media-query";
 import { usePrefs } from "@/lib/prefs";
 import { installPlatform } from "@/lib/remote";
 import { inTauri } from "@/lib/secrets";
+import { useFocusTrap } from "@/lib/use-focus-trap";
 import { cn } from "@/lib/utils";
 
 type Props = {
@@ -126,25 +129,11 @@ const SKIP_LABEL: Record<SkipKind, string> = {
   credits: "Skip credits",
   recap: "Skip recap",
 };
-const SKIPPABLE_LABEL: Record<SkipKind, string> = {
-  intro: "intro (skippable)",
-  credits: "credits (skippable)",
-  recap: "recap (skippable)",
-};
 const SKIPPED_LABEL: Record<SkipKind, string> = {
   intro: "Skipped intro",
   credits: "Skipped credits",
   recap: "Skipped recap",
 };
-
-function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) sec = 0;
-  const s = Math.floor(sec);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const ss = String(s % 60).padStart(2, "0");
-  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
-}
 
 function storedVolume(): number {
   const v = Number(localStorage.getItem(VOLUME_KEY));
@@ -154,6 +143,18 @@ function storedVolume(): number {
 function isTypingTarget(t: EventTarget | null): boolean {
   if (!(t instanceof HTMLElement)) return false;
   return t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName);
+}
+
+const INTERACTIVE_SPACE_SELECTOR =
+  'button, a, input, select, [role="switch"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
+const ARROW_WIDGET_SELECTOR = 'input[type="range"], [role="slider"], [role="menu"]';
+
+function isInteractiveControl(t: EventTarget | null): boolean {
+  return t instanceof HTMLElement && Boolean(t.closest(INTERACTIVE_SPACE_SELECTOR));
+}
+
+function isArrowWidget(t: EventTarget | null): boolean {
+  return t instanceof HTMLElement && Boolean(t.closest(ARROW_WIDGET_SELECTOR));
 }
 
 /**
@@ -184,7 +185,6 @@ export function EmbeddedPlayer({
 }: Props) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const seekRef = useRef<HTMLDivElement | null>(null);
   const onEndedRef = useRef(onEnded);
   const onErrorRef = useRef(onError);
   const [ready, setReady] = useState(false);
@@ -202,9 +202,9 @@ export function EmbeddedPlayer({
   const [subsOn, setSubsOn] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
   const [active, setActive] = useState(true);
+  const [focusWithin, setFocusWithin] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrub, setScrub] = useState<number | null>(null);
-  const [hover, setHover] = useState<{ x: number; t: number } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [upNextDismissed, setUpNextDismissed] = useState(false);
   const [marked, setMarked] = useState(false);
@@ -214,7 +214,7 @@ export function EmbeddedPlayer({
   const touchUI = useMediaQuery(TOUCH_QUERY);
   const [compact, setCompact] = useState(false);
   const [pip, setPip] = useState(false);
-  const { pauseOnBlur } = usePrefs();
+  const { pauseOnBlur, playerShortcuts } = usePrefs();
   const [seekFlash, setSeekFlash] = useState<{ side: "left" | "right"; amount: number; key: number } | null>(
     null,
   );
@@ -744,6 +744,8 @@ export function EmbeddedPlayer({
     }
   }, [fullscreen]);
 
+  useFocusTrap(rootRef, fullscreen);
+
   const toggleFullscreen = useCallback(() => {
     void setWindowFullscreen(!fullscreen);
   }, [fullscreen, setWindowFullscreen]);
@@ -874,92 +876,81 @@ export function EmbeddedPlayer({
     return () => window.clearTimeout(t);
   }, [seekFlash]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
-      const v = videoRef.current;
-      if (!v) return;
-      let handled = true;
-      switch (e.key) {
-        case " ":
-        case "k":
-          togglePlay();
-          break;
-        case "ArrowLeft":
-          seekTo(v.currentTime - 5);
-          break;
-        case "ArrowRight":
-          seekTo(v.currentTime + 5);
-          break;
-        case "j":
-          seekTo(v.currentTime - 10);
-          break;
-        case "l":
-          seekTo(v.currentTime + 10);
-          break;
-        case "ArrowUp":
-          setVolumeTo(v.volume + 0.05);
-          break;
-        case "ArrowDown":
-          setVolumeTo(v.volume - 0.05);
-          break;
-        case "m":
-          toggleMute();
-          break;
-        case "f":
-          toggleFullscreen();
-          break;
-        case "c":
-          if (subtitleUrl) setSubsOn((s) => !s);
-          break;
-        case "s":
-          if (current) skip(current);
-          break;
-        case "n":
-          if (onNext && nextLabel) onNext();
-          break;
-        case "Escape":
-          if (fullscreen) void setWindowFullscreen(false);
-          else handled = false;
-          break;
-        default:
-          handled = false;
-      }
-      if (handled) {
-        e.preventDefault();
-        poke();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [
-    togglePlay,
-    seekTo,
-    setVolumeTo,
-    toggleMute,
-    toggleFullscreen,
-    setWindowFullscreen,
-    fullscreen,
-    subtitleUrl,
-    current,
-    skip,
-    onNext,
-    nextLabel,
-    poke,
-  ]);
+  const onPlayerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+    const v = videoRef.current;
+    if (!v) return;
+    if (e.key === " " && isInteractiveControl(e.target)) return;
+    if (
+      (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") &&
+      isArrowWidget(e.target)
+    ) {
+      return;
+    }
 
-  // ── Seek bar ──────────────────────────────────────────────────────────────
-  const timeAt = (clientX: number) => {
-    const el = seekRef.current;
-    if (!el || duration <= 0) return { x: 0, t: 0 };
-    const r = el.getBoundingClientRect();
-    const x = Math.max(0, Math.min(r.width, clientX - r.left));
-    return { x, t: (x / r.width) * duration };
+    let handled = true;
+    switch (e.key) {
+      case " ":
+        togglePlay();
+        break;
+      case "ArrowLeft":
+        seekTo(v.currentTime - 5);
+        break;
+      case "ArrowRight":
+        seekTo(v.currentTime + 5);
+        break;
+      case "ArrowUp":
+        setVolumeTo(v.volume + 0.05);
+        break;
+      case "ArrowDown":
+        setVolumeTo(v.volume - 0.05);
+        break;
+      case "k":
+        if (playerShortcuts) togglePlay();
+        else handled = false;
+        break;
+      case "j":
+        if (playerShortcuts) seekTo(v.currentTime - 10);
+        else handled = false;
+        break;
+      case "l":
+        if (playerShortcuts) seekTo(v.currentTime + 10);
+        else handled = false;
+        break;
+      case "m":
+        if (playerShortcuts) toggleMute();
+        else handled = false;
+        break;
+      case "f":
+        if (playerShortcuts) toggleFullscreen();
+        else handled = false;
+        break;
+      case "c":
+        if (playerShortcuts && subtitleUrl) setSubsOn((s) => !s);
+        else handled = false;
+        break;
+      case "s":
+        if (playerShortcuts && current) skip(current);
+        else handled = false;
+        break;
+      case "n":
+        if (playerShortcuts && onNext && nextLabel) onNext();
+        else handled = false;
+        break;
+      case "Escape":
+        if (fullscreen && !menuOpen) void setWindowFullscreen(false);
+        else handled = false;
+        break;
+      default:
+        handled = false;
+    }
+    if (handled) {
+      e.preventDefault();
+      poke();
+    }
   };
 
   const shown = scrub ?? time;
-  const pct = (t: number) => (duration > 0 ? `${Math.min(100, (t / duration) * 100)}%` : "0%");
-  const hoverSegment = hover ? segments.find((s) => hover.t >= s.start && hover.t < s.end) : null;
 
   // ── Up next ───────────────────────────────────────────────────────────────
   const canUpNext = Boolean(onMarkWatched || (onNext && nextLabel));
@@ -975,7 +966,7 @@ export function EmbeddedPlayer({
     setMarked(true);
   }
 
-  const chromeVisible = active || paused || menuOpen || scrub !== null || !ready || Boolean(err);
+  const chromeVisible = active || paused || menuOpen || scrub !== null || focusWithin || !ready || Boolean(err);
   const at = () => videoRef.current?.currentTime ?? time;
   const skipStatus =
     skipTimes === undefined
@@ -992,14 +983,23 @@ export function EmbeddedPlayer({
   return (
     <div
       ref={rootRef}
+      role="region"
+      aria-label={title ? `Video player: ${title}` : "Video player"}
+      tabIndex={-1}
       className={cn(
-        "group/player relative h-full w-full select-none overflow-hidden bg-black",
+        "group/player relative h-full w-full select-none overflow-hidden bg-black focus:outline-none",
         fullscreen ? "fixed inset-0 z-50 m-0 h-full max-h-none w-full max-w-none border-0 p-0" : className,
+        !fullscreen && focusWithin && "ring-1 ring-inset ring-accent/60",
         !chromeVisible && "cursor-none",
       )}
       // Lifts subtitles above the control bar while it's showing (see .toki-video in index.css).
       data-chrome={chromeVisible ? "on" : "off"}
       data-touch={touchUI ? "on" : "off"}
+      onKeyDown={onPlayerKeyDown}
+      onFocusCapture={() => setFocusWithin(true)}
+      onBlurCapture={(e) => {
+        if (!rootRef.current?.contains(e.relatedTarget as Node | null)) setFocusWithin(false);
+      }}
       onPointerMove={poke}
       onPointerDown={poke}
       onPointerLeave={(e) => {
@@ -1018,6 +1018,9 @@ export function EmbeddedPlayer({
         onPointerDown={(e) => {
           lastPointer.current = e.pointerType;
           chromeAtDown.current = chromeVisible;
+          if (!rootRef.current?.contains(document.activeElement)) {
+            rootRef.current?.focus({ preventScroll: true });
+          }
         }}
         onPointerUp={onSurfaceTap}
         onClick={() => {
@@ -1045,34 +1048,48 @@ export function EmbeddedPlayer({
         </div>
       ) : null}
 
-      {/* Top: title + hand-off / close */}
-      <div
-        className={cn(
-          "pointer-events-none absolute inset-x-0 top-0 flex items-start gap-3 bg-gradient-to-b from-black/70 to-transparent px-4 pb-10 pt-3 transition-opacity duration-200",
-          fullscreen && SAFE_AREA_TOP,
-          chromeVisible ? "opacity-100 [&_button]:pointer-events-auto" : "opacity-0",
-        )}
-      >
-        <div className="min-w-0 flex-1">
-          {title ? <div className="truncate text-sm font-semibold text-text">{title}</div> : null}
-          {notice ? <div className="truncate text-[11px] text-text-secondary">{notice}</div> : null}
-        </div>
-        {onOpenExternal ? (
-          <button
-            type="button"
-            onClick={() => onOpenExternal(at())}
-            className="flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-text/90 transition-colors hover:bg-white/10 hover:text-text"
-            title="Continue in mpv from here"
+      {/* Top: optional error banner + title / hand-off / close */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col">
+        {err ? (
+          <div
+            className={cn(
+              "pointer-events-auto border-b border-error/60 bg-bg px-3 py-2 text-center text-xs font-medium text-text",
+              fullscreen && SAFE_AREA_TOP,
+            )}
+            role="alert"
           >
-            <ExternalLink className="size-3.5" aria-hidden />
-            Open in mpv
-          </button>
+            {err}
+          </div>
         ) : null}
-        {onClose ? (
-          <CtrlButton label="Close player" onClick={onClose}>
-            <X className="size-5" aria-hidden />
-          </CtrlButton>
-        ) : null}
+        <div
+          inert={!chromeVisible}
+          className={cn(
+            "flex items-start gap-3 bg-gradient-to-b from-black/70 to-transparent px-4 pb-10 pt-3 transition-opacity duration-200",
+            fullscreen && !err && SAFE_AREA_TOP,
+            chromeVisible ? "opacity-100 [&_button]:pointer-events-auto" : "opacity-0",
+          )}
+        >
+          <div className="min-w-0 flex-1">
+            {title ? <div className="truncate text-sm font-semibold text-text">{title}</div> : null}
+            {notice ? <div className="truncate text-[11px] text-text-secondary">{notice}</div> : null}
+          </div>
+          {onOpenExternal ? (
+            <button
+              type="button"
+              onClick={() => onOpenExternal(at())}
+              className="flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-white/15 bg-white/10 px-2.5 text-xs font-medium text-text transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-black"
+              title="Continue in mpv from here"
+            >
+              <ExternalLink className="size-3.5" aria-hidden />
+              Open in mpv
+            </button>
+          ) : null}
+          {onClose ? (
+            <CtrlButton label="Close player" onClick={onClose}>
+              <X className="size-5" aria-hidden />
+            </CtrlButton>
+          ) : null}
+        </div>
       </div>
 
       {/* Center: loading / paused */}
@@ -1243,6 +1260,7 @@ export function EmbeddedPlayer({
 
       {/* Bottom: control bar */}
       <div
+        inert={!chromeVisible}
         className={cn(
           // The gradient is click-through; only the controls inside take pointer events.
           "pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/50 to-transparent pb-3 pt-12 transition-opacity duration-200",
@@ -1252,98 +1270,24 @@ export function EmbeddedPlayer({
         )}
       >
         {/* Seek bar */}
-        <div
-          ref={seekRef}
-          role="slider"
-          tabIndex={0}
-          aria-label="Seek"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(duration)}
-          aria-valuenow={Math.round(shown)}
-          aria-valuetext={`${formatTime(shown)} of ${formatTime(duration)}`}
-          // touch-none: dragging the bar scrubs instead of scrolling the page.
-          className={cn("group/seek relative flex cursor-pointer touch-none items-center", touchUI ? "h-8" : "h-4")}
-          onPointerDown={(e) => {
-            if (duration <= 0) return;
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setScrub(timeAt(e.clientX).t);
-          }}
-          onPointerMove={(e) => {
-            const h = timeAt(e.clientX);
-            setHover(h);
-            if (scrub !== null) setScrub(h.t);
-          }}
-          onPointerUp={(e) => {
-            // Touch has no hover: the time bubble is only for the duration of the drag.
-            if (e.pointerType !== "mouse") setHover(null);
-            if (scrub === null) return;
-            seekTo(timeAt(e.clientX).t);
-            setScrub(null);
-          }}
-          onPointerCancel={() => {
-            setScrub(null);
-            setHover(null);
-          }}
-          onPointerLeave={() => setHover(null)}
-        >
-          <div
-            className={cn(
-              "relative w-full overflow-hidden rounded-full bg-white/20 transition-[height] duration-150",
-              touchUI ? "h-1.5" : "h-1 group-hover/seek:h-1.5",
-            )}
-          >
-            <div className="absolute inset-y-0 left-0 bg-white/30" style={{ width: pct(bufferedEnd) }} />
-            <div className="absolute inset-y-0 left-0 bg-accent" style={{ width: pct(shown) }} />
-            {/* Skippable ranges sit on top so they stay visible once played. */}
-            {segments.map((s) => (
-              <div
-                key={s.id}
-                className="absolute inset-y-0 border-x border-black/70 bg-info/75"
-                style={{ left: pct(s.start), width: `calc(${pct(s.end)} - ${pct(s.start)})` }}
-              />
-            ))}
-          </div>
-          {segments.map((s) =>
-            duration > 0 && (s.end - s.start) / duration > 0.035 ? (
-              <span
-                key={s.id}
-                className="pointer-events-none absolute bottom-full mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-info"
-                // Right-half segments (credits) hang off their end so the label isn't clipped.
-                style={
-                  s.start > duration / 2
-                    ? { right: `calc(100% - ${pct(s.end)})` }
-                    : { left: pct(s.start) }
-                }
-              >
-                {s.kind}
-              </span>
-            ) : null,
-          )}
-          <div
-            className={cn(
-              "pointer-events-none absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent shadow transition-transform duration-150",
-              scrub !== null || touchUI ? "scale-100" : "scale-0 group-hover/seek:scale-100",
-              touchUI && (scrub !== null ? "size-5" : "size-3.5"),
-            )}
-            style={{ left: pct(shown) }}
-          />
-          {hover && duration > 0 ? (
-            <div
-              className="pointer-events-none absolute bottom-5 -translate-x-1/2 whitespace-nowrap rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums text-text"
-              style={{ left: hover.x }}
-            >
-              {formatTime(scrub ?? hover.t)}
-              {hoverSegment ? (
-                <span className="text-info"> · {SKIPPABLE_LABEL[hoverSegment.kind]}</span>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
+        <SeekSlider
+          value={time}
+          duration={duration}
+          bufferedEnd={bufferedEnd}
+          segments={segments}
+          touchUI={touchUI}
+          onSeek={seekTo}
+          onScrubChange={setScrub}
+        />
 
         <div className="mt-1.5 flex items-center gap-1 text-text">
           {/* Touch gets play/pause and ±10s in the middle of the picture instead. */}
           {!touchUI ? (
-            <CtrlButton label={paused ? "Play (k)" : "Pause (k)"} onClick={togglePlay}>
+            <CtrlButton
+              label={paused ? "Play" : "Pause"}
+              title={paused ? (playerShortcuts ? "Play (k)" : "Play") : playerShortcuts ? "Pause (k)" : "Pause"}
+              onClick={togglePlay}
+            >
               {paused ? (
                 <Play className="size-5" fill="currentColor" aria-hidden />
               ) : (
@@ -1353,17 +1297,29 @@ export function EmbeddedPlayer({
           ) : null}
           {!touchUI && !compact ? (
             <>
-              <CtrlButton label="Back 10s (j)" onClick={() => seekTo(time - 10)}>
+              <CtrlButton
+                label="Back 10 seconds"
+                title={playerShortcuts ? "Back 10s (j)" : "Back 10s"}
+                onClick={() => seekTo(time - 10)}
+              >
                 <RotateCcw className="size-[18px]" aria-hidden />
               </CtrlButton>
-              <CtrlButton label="Forward 10s (l)" onClick={() => seekTo(time + 10)}>
+              <CtrlButton
+                label="Forward 10 seconds"
+                title={playerShortcuts ? "Forward 10s (l)" : "Forward 10s"}
+                onClick={() => seekTo(time + 10)}
+              >
                 <RotateCw className="size-[18px]" aria-hidden />
               </CtrlButton>
             </>
           ) : null}
 
           <div className="group/vol flex items-center">
-            <CtrlButton label={muted ? "Unmute (m)" : "Mute (m)"} onClick={toggleMute}>
+            <CtrlButton
+              label={muted ? "Unmute" : "Mute"}
+              title={muted ? (playerShortcuts ? "Unmute (m)" : "Unmute") : playerShortcuts ? "Mute (m)" : "Mute"}
+              onClick={toggleMute}
+            >
               <VolumeIcon className="size-5" aria-hidden />
             </CtrlButton>
             {/* Phones have hardware volume (and iOS ignores video.volume entirely). */}
@@ -1412,7 +1368,8 @@ export function EmbeddedPlayer({
           ) : null}
           {subtitleUrl ? (
             <CtrlButton
-              label={subsOn ? "Hide subtitles (c)" : "Show subtitles (c)"}
+              label="Subtitles"
+              title={playerShortcuts ? "Subtitles (c)" : "Subtitles"}
               onClick={() => setSubsOn((s) => !s)}
               pressed={subsOn}
             >
@@ -1423,20 +1380,23 @@ export function EmbeddedPlayer({
               )}
             </CtrlButton>
           ) : null}
-          <CtrlButton label={fullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)"} onClick={toggleFullscreen}>
+          <CtrlButton
+            label={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+            title={
+              fullscreen
+                ? playerShortcuts
+                  ? "Exit fullscreen (f)"
+                  : "Exit fullscreen"
+                : playerShortcuts
+                  ? "Fullscreen (f)"
+                  : "Fullscreen"
+            }
+            onClick={toggleFullscreen}
+          >
             {fullscreen ? <Minimize className="size-5" aria-hidden /> : <Maximize className="size-5" aria-hidden />}
           </CtrlButton>
         </div>
       </div>
-
-      {err ? (
-        <div
-          className="absolute inset-x-0 top-0 bg-error/90 px-3 py-2 text-center text-xs text-white"
-          role="alert"
-        >
-          {err}
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -1449,11 +1409,13 @@ const SAFE_AREA_BOTTOM =
 
 function CtrlButton({
   label,
+  title,
   onClick,
   pressed,
   children,
 }: {
   label: string;
+  title?: string;
   onClick: () => void;
   pressed?: boolean;
   children: ReactNode;
@@ -1462,10 +1424,15 @@ function CtrlButton({
     <button
       type="button"
       onClick={onClick}
-      title={label}
+      title={title ?? label}
       aria-label={label}
       aria-pressed={pressed}
-      className="flex h-9 min-w-9 items-center justify-center rounded-md px-1.5 text-text/90 transition-colors hover:bg-white/10 hover:text-text"
+      className={cn(
+        "flex h-9 min-w-9 items-center justify-center rounded-md px-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-black",
+        pressed
+          ? "bg-accent/20 text-accent ring-1 ring-inset ring-accent/40 hover:bg-accent/25"
+          : "text-text/90 hover:bg-white/10 hover:text-text",
+      )}
     >
       {children}
     </button>

@@ -4,6 +4,7 @@
  * - audio: sub or dub, passed to ani-cli when playing
  * - titleLanguage: how every title in the app is shown
  * - pauseOnBlur: pause the in-app player when the window loses focus
+ * - playerShortcuts: single-character keyboard shortcuts inside the in-app player
  *
  * Read synchronously (titles render everywhere), so this is localStorage with
  * an in-memory cache — UI preferences, not secrets. Per profile (lib/profiles).
@@ -21,6 +22,7 @@ export type WatchPrefs = {
   audio: AudioPref;
   titleLanguage: TitleLanguage;
   pauseOnBlur: boolean;
+  playerShortcuts: boolean;
 };
 
 export const DEFAULT_PREFS: WatchPrefs = {
@@ -28,6 +30,7 @@ export const DEFAULT_PREFS: WatchPrefs = {
   audio: "sub",
   titleLanguage: "anilist",
   pauseOnBlur: false,
+  playerShortcuts: true,
 };
 
 /** AniList `MediaFormat` values each preference covers. */
