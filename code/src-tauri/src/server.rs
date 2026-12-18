@@ -43,6 +43,8 @@ const MAX_BODY: u64 = 1024 * 1024;
 const PLAYER_STORE: &str = "toki-player-maps.json";
 /// Plaintext token fallback (lib/anilist/auth.ts) when no keyring is usable.
 const AUTH_STORE: &str = "toki-auth.json";
+/// Strict CSP for the LAN web UI: blocks cross-origin framing and inline scripts.
+const LAN_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.anilist.co https://*.anili.st; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' https://graphql.anilist.co https://api.aniskip.com https://discord.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -429,6 +431,8 @@ fn handle(mut req: Request) {
         ("Cache-Control", reply.cache),
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"),
+        ("X-Frame-Options", "DENY"),
+        ("Content-Security-Policy", LAN_CSP),
     ] {
         if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
             response.add_header(h);
@@ -713,12 +717,15 @@ fn asset(path: &str) -> Reply {
     let mime = a.mime_type().to_string();
     if mime.starts_with("text/html") {
         // Marks this as the browser-on-another-device build (lib/remote.ts).
-        let html = String::from_utf8_lossy(a.bytes())
-            .replacen("<head>", "<head><script>window.__TOKI_REMOTE__=1</script>", 1);
+        let html = inject_remote_marker(&String::from_utf8_lossy(a.bytes()));
         return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache" };
     }
     let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
     Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache }
+}
+
+fn inject_remote_marker(html: &str) -> String {
+    html.replacen("<head>", r#"<head><meta name="toki-remote" content="1">"#, 1)
 }
 
 #[cfg(test)]
@@ -805,8 +812,22 @@ mod tests {
             Err(ureq::Error::Status(c, _)) => c,
             Err(e) => panic!("{e}"),
         };
+        let assert_security_headers = |resp: &ureq::Response| {
+            assert_eq!(resp.header("X-Frame-Options"), Some("DENY"));
+            assert_eq!(resp.header("X-Content-Type-Options"), Some("nosniff"));
+            assert_eq!(resp.header("Referrer-Policy"), Some("no-referrer"));
+            let csp = resp.header("Content-Security-Policy").expect("CSP header present");
+            assert_eq!(csp, LAN_CSP);
+            assert!(csp.contains("frame-ancestors 'none'"), "missing frame-ancestors: {csp}");
+            assert!(csp.contains("script-src 'self'"), "missing strict script-src: {csp}");
+            assert!(!csp.contains("script-src 'self' 'unsafe-inline'"), "inline scripts must not be allowed: {csp}");
+        };
 
-        assert_eq!(status(ureq::get(&format!("{base}/api/session")).call()), 401);
+        let unauth_resp = match ureq::get(&format!("{base}/api/session")).call() {
+            Err(ureq::Error::Status(401, r)) => r,
+            other => panic!("expected 401, got {other:?}"),
+        };
+        assert_security_headers(&unauth_resp);
         assert_eq!(status(ureq::get(&format!("{base}/api/session")).set("X-Toki-Key", "nope").call()), 401);
         // Paired, but no token stored for this profile on "the computer".
         assert_eq!(status(ureq::get(&format!("{base}/api/session")).set("X-Toki-Key", &key).call()), 409);
@@ -867,7 +888,9 @@ mod tests {
         assert_eq!(claim(json!({})), 400);
         server_set_profiles(Vec::new());
 
-        let m = get_json(&format!("{base}/manifest.webmanifest?key={key}"));
+        let manifest_resp = ureq::get(&format!("{base}/manifest.webmanifest?key={key}")).call().unwrap();
+        assert_security_headers(&manifest_resp);
+        let m: Value = serde_json::from_str(&manifest_resp.into_string().unwrap()).unwrap();
         assert_eq!(m["start_url"], format!("/?key={key}"));
         let m = get_json(&format!("{base}/manifest.webmanifest?key=guess"));
         assert_eq!(m["start_url"], "/");
@@ -907,5 +930,21 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[test]
+    fn remote_marker_uses_meta_tag_without_inline_script() {
+        let index_html = include_str!("../../index.html");
+        let served = inject_remote_marker(index_html);
+        assert!(
+            served.contains(r#"<head><meta name="toki-remote" content="1">"#),
+            "expected toki-remote meta tag in <head>"
+        );
+        assert!(!served.contains("__TOKI_REMOTE__"), "must not inject legacy inline script");
+        assert!(!served.contains("<script>"), "served HTML must not contain inline <script> tags");
+        assert!(
+            served.contains(r#"<script src="/crash-fallback.js"></script>"#),
+            "expected externalized crash-fallback script"
+        );
     }
 }
