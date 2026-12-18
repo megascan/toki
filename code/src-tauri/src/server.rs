@@ -398,6 +398,7 @@ fn handle(mut req: Request) {
     // The phone reached us by this name; URLs we hand back must use it too.
     let host = header(&req, "Host").unwrap_or_else(|| "localhost".into());
 
+    let is_proxy = path.starts_with("/p/");
     let reply = if let Some(rest) = path.strip_prefix("/p/") {
         let r = stream_proxy::lan_reply(&format!("/{rest}?{query}"), &format!("http://{host}/p"));
         Reply {
@@ -432,6 +433,16 @@ fn handle(mut req: Request) {
     ] {
         if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
             response.add_header(h);
+        }
+    }
+    if is_proxy {
+        for (k, v) in [
+            ("Content-Security-Policy", "sandbox"),
+            ("Content-Disposition", "attachment"),
+        ] {
+            if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                response.add_header(h);
+            }
         }
     }
     let _ = req.respond(response);
@@ -907,5 +918,111 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[test]
+    fn proxy_responses_are_sandboxed_and_downgrade_active_mime_types() {
+        let _serial = stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        start(port).expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+
+        // Non-proxy endpoints should not receive sandbox/attachment headers.
+        let profiles_resp = ureq::get(&format!("{base}/api/profiles")).call().unwrap();
+        assert_eq!(profiles_resp.header("content-security-policy"), None);
+        assert_eq!(profiles_resp.header("content-disposition"), None);
+
+        let cdn = Server::http("127.0.0.1:0").unwrap();
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let cdn_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cdn_stop_t = Arc::clone(&cdn_stop);
+        let cdn_handle = thread::spawn(move || {
+            while !cdn_stop_t.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok(Some(req)) = cdn.recv_timeout(std::time::Duration::from_millis(50)) else { continue };
+                let (ct, body): (&str, Vec<u8>) = match req.url() {
+                    "/index.m3u8" => ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXTINF:4,\nseg0.ts\n".to_vec()),
+                    "/seg0.ts" => {
+                        let mut ts = vec![0u8; 200];
+                        ts[0] = 0x47;
+                        ts[188] = 0x47;
+                        ("video/mp2t", ts)
+                    }
+                    "/sub.srt" => (
+                        "application/x-subrip",
+                        b"1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n".to_vec(),
+                    ),
+                    "/evil.html" => ("text/html; charset=utf-8", b"<script>alert(1)</script>".to_vec()),
+                    "/evil.svg" => ("image/svg+xml", b"<svg onload=alert(1)/>".to_vec()),
+                    _ => ("application/octet-stream", b"ok".to_vec()),
+                };
+                let mut resp = Response::from_data(body);
+                resp.add_header(Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap());
+                let _ = req.respond(resp);
+            }
+        });
+
+        let cdn_base = format!("http://127.0.0.1:{cdn_port}");
+        let (loopback_pl, loopback_sub, _) = stream_proxy::start_proxy(
+            &format!("{cdn_base}/index.m3u8"),
+            None,
+            None,
+            Some(&format!("{cdn_base}/sub.srt")),
+        )
+        .expect("start proxy");
+        let to_lan = |u: &str| {
+            let rest = u.strip_prefix("http://127.0.0.1:").unwrap();
+            let path = rest.split_once('/').unwrap().1;
+            format!("{base}/p/{path}")
+        };
+        let lan_pl = to_lan(&loopback_pl);
+        let lan_sub = to_lan(&loopback_sub.unwrap());
+        let token = lan_pl
+            .strip_prefix(&format!("{base}/p/"))
+            .and_then(|s| s.split('/').next())
+            .unwrap()
+            .to_string();
+
+        // Valid playlist
+        let pl_resp = ureq::get(&lan_pl).call().unwrap();
+        assert_eq!(pl_resp.header("content-type"), Some("application/vnd.apple.mpegurl"));
+        assert_eq!(pl_resp.header("content-security-policy"), Some("sandbox"));
+        assert_eq!(pl_resp.header("content-disposition"), Some("attachment"));
+        assert_eq!(pl_resp.header("x-content-type-options"), Some("nosniff"));
+        let pl_body = pl_resp.into_string().unwrap();
+        let seg_url = pl_body.lines().find(|l| l.starts_with("http")).expect("seg url");
+
+        // Valid MPEG-TS segment
+        let seg_resp = ureq::get(seg_url).call().unwrap();
+        assert_eq!(seg_resp.header("content-type"), Some("video/mp2t"));
+        assert_eq!(seg_resp.header("content-security-policy"), Some("sandbox"));
+        assert_eq!(seg_resp.header("content-disposition"), Some("attachment"));
+
+        // Valid SRT subtitle converted to WebVTT
+        let sub_resp = ureq::get(&lan_sub).call().unwrap();
+        assert_eq!(sub_resp.header("content-type"), Some("text/vtt; charset=utf-8"));
+        assert_eq!(sub_resp.header("content-security-policy"), Some("sandbox"));
+        assert_eq!(sub_resp.header("content-disposition"), Some("attachment"));
+        assert!(sub_resp.into_string().unwrap().starts_with("WEBVTT"));
+
+        // Malicious HTML and SVG through /p/<token>/v/ and /p/<token>/s/
+        for path in ["/evil.html", "/evil.svg"] {
+            let enc = URL_SAFE_NO_PAD.encode(format!("{cdn_base}{path}").as_bytes());
+            let v_resp = ureq::get(&format!("{base}/p/{token}/v/{enc}")).call().unwrap();
+            assert_eq!(v_resp.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(v_resp.header("content-security-policy"), Some("sandbox"));
+            assert_eq!(v_resp.header("content-disposition"), Some("attachment"));
+            assert_eq!(v_resp.header("x-content-type-options"), Some("nosniff"));
+
+            let s_resp = ureq::get(&format!("{base}/p/{token}/s/{enc}")).call().unwrap();
+            assert_eq!(s_resp.header("content-type"), Some("text/plain; charset=utf-8"));
+            assert_eq!(s_resp.header("content-security-policy"), Some("sandbox"));
+            assert_eq!(s_resp.header("content-disposition"), Some("attachment"));
+            assert_eq!(s_resp.header("x-content-type-options"), Some("nosniff"));
+        }
+
+        stream_proxy::stop_proxy();
+        stop();
+        cdn_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = cdn_handle.join();
     }
 }
