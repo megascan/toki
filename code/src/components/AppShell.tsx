@@ -430,12 +430,16 @@ function WatchingItem({ entry, collapsed }: { entry: MediaListEntry; collapsed: 
   const total = entry.media.episodes;
   const ratio = progressRatio(entry);
   const title = mediaDisplayTitle(entry.media);
+  const progressText =
+    entry.progress === 0 ? "Not started" : `Ep ${entry.progress}${total != null ? ` / ${total}` : ""}`;
+  const collapsedLabel = `${title}, ${progressText}${fresh > 0 ? `, ${fresh} new` : ""}`;
   const hover = useAnimeHoverCard(entry.media);
   return (
     <li {...animeTarget(entry.media)}>
       <Link
         to="/media/$id"
         params={{ id: String(entry.media.id) }}
+        aria-label={collapsed ? collapsedLabel : undefined}
         className="group flex items-center gap-2.5 rounded-md px-1.5 py-1.5 transition-colors duration-150 hover:bg-surface-hover"
         activeProps={{ className: "bg-surface-hover" }}
         {...hover.trigger}
@@ -462,9 +466,7 @@ function WatchingItem({ entry, collapsed }: { entry: MediaListEntry; collapsed: 
             <NewBadge count={fresh} className="shrink-0" />
           </div>
           <div className="mt-1 flex items-center gap-2">
-            <span className="shrink-0 text-[11px] tabular-nums text-text-muted">
-              {entry.progress === 0 ? "Not started" : `Ep ${entry.progress}${total != null ? ` / ${total}` : ""}`}
-            </span>
+            <span className="shrink-0 text-[11px] tabular-nums text-text-muted">{progressText}</span>
             {ratio != null && entry.progress > 0 ? (
               <ProgressBar ratio={ratio} label={`${title} progress`} className="h-[3px] flex-1" />
             ) : null}

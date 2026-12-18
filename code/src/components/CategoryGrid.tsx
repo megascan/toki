@@ -4,10 +4,9 @@
  * opens a panel saying what the category is, how it fits you, and its most
  * popular shows. Pure: click → onPick.
  */
-import { useLayoutEffect, useMemo, useRef } from "react";
-import { createPortal } from "react-dom";
-import { Sparkles } from "lucide-react";
-import { placeBeside, useHoverAnchor } from "@/components/AnimeHoverCard";
+import { useMemo, useRef } from "react";
+import { Info, Sparkles } from "lucide-react";
+import { FloatingPreview, useHoverAnchor, type HoverPanelProps } from "@/components/AnimeHoverCard";
 import { Cover } from "@/components/anime";
 import { Img } from "@/components/Img";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
@@ -16,6 +15,7 @@ import { CATEGORY_BLURBS } from "@/lib/anilist/categories";
 import { formatScore, userScore10 } from "@/lib/anilist/derive";
 import { useAllEntries, useCatalogue, useCategoryArt } from "@/lib/anilist/hooks";
 import { useDiscover } from "@/lib/discover/hooks";
+import { TOUCH_QUERY, useMediaQuery } from "@/lib/media-query";
 
 export function CategoryGrid({ onPick }: { onPick: (tile: CategoryTile) => void }) {
   return (
@@ -36,28 +36,48 @@ function TileSection({
   onPick: (tile: CategoryTile) => void;
 }) {
   const art = useCategoryArt();
+  const isTouch = useMediaQuery(TOUCH_QUERY);
   return (
     <section className="space-y-3" aria-label={title}>
       <h2 className="toki-section-title">{title}</h2>
       <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-2 @2xl:grid-cols-[repeat(auto-fill,minmax(180px,1fr))] @2xl:gap-3">
         {tiles.map((t) => (
-          <Tile key={`${t.kind}:${t.name}`} tile={t} art={art.data?.[`${t.kind}:${t.name}`]} onPick={onPick} />
+          <Tile
+            key={`${t.kind}:${t.name}`}
+            tile={t}
+            art={art.data?.[`${t.kind}:${t.name}`]}
+            isTouch={isTouch}
+            onPick={onPick}
+          />
         ))}
       </div>
     </section>
   );
 }
 
-function Tile({ tile, art, onPick }: { tile: CategoryTile; art?: CategoryArt; onPick: (tile: CategoryTile) => void }) {
-  const { anchor, trigger } = useHoverAnchor();
+function Tile({
+  tile,
+  art,
+  isTouch,
+  onPick,
+}: {
+  tile: CategoryTile;
+  art?: CategoryArt;
+  isTouch: boolean;
+  onPick: (tile: CategoryTile) => void;
+}) {
+  const { anchor, open, toggle, trigger, panelProps } = useHoverAnchor();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const infoBtnRef = useRef<HTMLButtonElement>(null);
   const blurb = CATEGORY_BLURBS[tile.name];
+
   return (
-    <>
+    <div ref={wrapRef} className="relative">
       <button
         type="button"
         onClick={() => onPick(tile)}
         {...trigger}
-        className="group relative h-20 overflow-hidden rounded-lg @2xl:h-24 bg-surface-active text-left ring-1 ring-border transition-shadow hover:ring-accent/60"
+        className="group relative h-20 w-full overflow-hidden rounded-lg @2xl:h-24 bg-surface-active text-left ring-1 ring-border transition-shadow hover:ring-accent/60"
         style={art?.color ? { backgroundColor: art.color } : undefined}
       >
         {art?.image ? (
@@ -71,11 +91,24 @@ function Tile({ tile, art, onPick }: { tile: CategoryTile; art?: CategoryArt; on
         <span className="absolute inset-x-3 bottom-2.5 text-[15px] font-semibold leading-tight text-white drop-shadow">
           {tile.label}
         </span>
-        {/* The panel is mouse-only; screen readers get the description here. */}
-        {blurb ? <span className="sr-only">. {blurb}</span> : null}
+        {/* Concise fallback only while closed; when open, aria-describedby links to CategoryPanel. */}
+        {!open && blurb ? <span className="sr-only">. {blurb}</span> : null}
       </button>
-      {anchor ? createPortal(<CategoryPanel tile={tile} art={art} anchor={anchor} />, document.body) : null}
-    </>
+      {isTouch ? (
+        <button
+          ref={infoBtnRef}
+          type="button"
+          aria-label={`Preview ${tile.label}`}
+          aria-expanded={open}
+          aria-controls={open ? panelProps.id : undefined}
+          onClick={() => toggle(wrapRef.current, infoBtnRef.current)}
+          className="toki-hit absolute right-1.5 top-1.5 z-10 flex size-7 items-center justify-center rounded-full bg-bg/75 text-text-secondary ring-1 ring-border backdrop-blur-xs transition-colors active:bg-surface-active"
+        >
+          <Info className="size-3.5" aria-hidden />
+        </button>
+      ) : null}
+      {anchor ? <CategoryPanel tile={tile} art={art} anchor={anchor} panelProps={panelProps} /> : null}
+    </div>
   );
 }
 
@@ -83,8 +116,17 @@ function Tile({ tile, art, onPick }: { tile: CategoryTile; art?: CategoryArt; on
 
 const PANEL_WIDTH = 300;
 
-function CategoryPanel({ tile, art, anchor }: { tile: CategoryTile; art?: CategoryArt; anchor: DOMRect }) {
-  const ref = useRef<HTMLDivElement>(null);
+function CategoryPanel({
+  tile,
+  art,
+  anchor,
+  panelProps,
+}: {
+  tile: CategoryTile;
+  art?: CategoryArt;
+  anchor: DOMRect;
+  panelProps: HoverPanelProps;
+}) {
   const blurb = CATEGORY_BLURBS[tile.name];
   // AniList's own tag text, only when Toki has no blurb of its own.
   const catalogue = useCatalogue();
@@ -92,17 +134,8 @@ function CategoryPanel({ tile, art, anchor }: { tile: CategoryTile; art?: Catego
     blurb ?? catalogue.data?.tags.find((t) => t.name === tile.name)?.description ?? null;
   const personal = usePersonalLine(tile);
 
-  useLayoutEffect(() => {
-    if (ref.current) placeBeside(ref.current, anchor, PANEL_WIDTH);
-  });
-
   return (
-    <div
-      ref={ref}
-      aria-hidden
-      className="toki-step-in pointer-events-none fixed z-50 overflow-hidden rounded-lg border border-border bg-surface shadow-2xl shadow-black/50"
-      style={{ width: PANEL_WIDTH, visibility: "hidden", left: 0, top: 0 }}
-    >
+    <FloatingPreview anchor={anchor} width={PANEL_WIDTH} panelProps={panelProps}>
       <div className="relative h-20 bg-surface-active" style={art?.color ? { backgroundColor: art.color } : undefined}>
         {art?.image ? <Img src={art.image} className="h-full w-full object-cover" /> : null}
         <div className="absolute inset-0 bg-gradient-to-t from-surface via-surface/50 to-transparent" />
@@ -138,9 +171,11 @@ function CategoryPanel({ tile, art, anchor }: { tile: CategoryTile; art?: Catego
           </div>
         ) : null}
 
-        <p className="text-[11px] text-text-muted">Click to browse {tile.label.toLowerCase()} anime</p>
+        <p className="text-[11px] text-text-muted">
+          Select to browse {tile.label.toLowerCase()} anime · Esc to dismiss
+        </p>
       </div>
-    </div>
+    </FloatingPreview>
   );
 }
 
