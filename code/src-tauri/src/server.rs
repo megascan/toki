@@ -74,7 +74,11 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: false, port: DEFAULT_PORT, pairings: Vec::new() }
+        Config {
+            enabled: false,
+            port: DEFAULT_PORT,
+            pairings: Vec::new(),
+        }
     }
 }
 
@@ -124,7 +128,10 @@ pub struct ServerStatus {
 // ─── Config ─────────────────────────────────────────────────────────────────
 
 fn config_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|d| d.join(CONFIG_FILE))
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|d| d.join(CONFIG_FILE))
 }
 
 fn load_config(app: &AppHandle) -> Config {
@@ -176,7 +183,11 @@ fn new_key() -> Result<String, String> {
 
 /// Constant-time, so response timing can't be used to guess a key.
 fn same_key(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
 }
 
 fn pairing_for(key: &str) -> Option<Pairing> {
@@ -192,7 +203,9 @@ fn pairing_for(key: &str) -> Option<Pairing> {
 /// default route (UDP connect sends nothing).
 fn lan_ip() -> Option<IpAddr> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("10.255.255.255:9").or_else(|_| s.connect("8.8.8.8:80")).ok()?;
+    s.connect("10.255.255.255:9")
+        .or_else(|_| s.connect("8.8.8.8:80"))
+        .ok()?;
     let ip = s.local_addr().ok()?.ip();
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
@@ -210,7 +223,8 @@ fn start(port: u16) -> Result<(), String> {
             format!("Couldn't open port {port}: {e}")
         }
     })?;
-    let server = Arc::new(Server::from_listener(listener, None).map_err(|e| format!("server: {e}"))?);
+    let server =
+        Arc::new(Server::from_listener(listener, None).map_err(|e| format!("server: {e}"))?);
     let accept = Arc::clone(&server);
     thread::Builder::new()
         .name("toki-lan-server".into())
@@ -218,7 +232,9 @@ fn start(port: u16) -> Result<(), String> {
             for req in accept.incoming_requests() {
                 // ani-cli resolves take seconds and segments stream in
                 // parallel, so every request gets its own thread.
-                let _ = thread::Builder::new().name("toki-lan-req".into()).spawn(move || handle(req));
+                let _ = thread::Builder::new()
+                    .name("toki-lan-req".into())
+                    .spawn(move || handle(req));
             }
         })
         .map_err(|e| format!("spawn server thread: {e}"))?;
@@ -263,7 +279,10 @@ fn status() -> ServerStatus {
         enabled,
         running,
         port,
-        address: running.then(lan_ip).flatten().map(|ip| format!("http://{ip}:{port}")),
+        address: running
+            .then(lan_ip)
+            .flatten()
+            .map(|ip| format!("http://{ip}:{port}")),
         error: LAST_ERROR.lock().ok().and_then(|e| e.clone()),
     }
 }
@@ -276,7 +295,11 @@ pub fn server_status() -> ServerStatus {
 }
 
 #[tauri::command(async)]
-pub fn server_configure(app: AppHandle, enabled: bool, port: Option<u16>) -> Result<ServerStatus, String> {
+pub fn server_configure(
+    app: AppHandle,
+    enabled: bool,
+    port: Option<u16>,
+) -> Result<ServerStatus, String> {
     let port = port.unwrap_or(DEFAULT_PORT);
     if port < 1024 {
         return Err("Use a port from 1024 to 65535.".into());
@@ -306,7 +329,9 @@ pub fn server_pair(
     profile: SharedProfile,
     seed: HashMap<String, String>,
 ) -> Result<PairLink, String> {
-    let address = status().address.ok_or("Server mode isn't running, or this computer has no network.")?;
+    let address = status()
+        .address
+        .ok_or("Server mode isn't running, or this computer has no network.")?;
     let key = new_key()?;
     let cfg = with_config(|c| {
         match c.pairings.iter_mut().find(|p| p.profile.id == profile.id) {
@@ -314,13 +339,24 @@ pub fn server_pair(
                 p.profile = profile.clone();
                 p.seed = seed.clone();
             }
-            None => c.pairings.push(Pairing { key, profile: profile.clone(), seed: seed.clone() }),
+            None => c.pairings.push(Pairing {
+                key,
+                profile: profile.clone(),
+                seed: seed.clone(),
+            }),
         }
         c.clone()
     });
     save_config(&app, &cfg)?;
-    let key = cfg.pairings.iter().find(|p| p.profile.id == profile.id).map(|p| p.key.clone()).unwrap_or_default();
-    Ok(PairLink { url: format!("{address}/?key={key}") })
+    let key = cfg
+        .pairings
+        .iter()
+        .find(|p| p.profile.id == profile.id)
+        .map(|p| p.key.clone())
+        .unwrap_or_default();
+    Ok(PairLink {
+        url: format!("{address}/?key={key}"),
+    })
 }
 
 /// The window's profile list (and each one's prefs seed), for unpaired devices to pick from.
@@ -334,14 +370,23 @@ fn ensure_pairing(profile: SharedProfile, seed: HashMap<String, String>) -> Resu
     let new = new_key()?;
     let cfg = with_config(|c| {
         if !c.pairings.iter().any(|p| p.profile.id == profile.id) {
-            c.pairings.push(Pairing { key: new, profile: profile.clone(), seed });
+            c.pairings.push(Pairing {
+                key: new,
+                profile: profile.clone(),
+                seed,
+            });
         }
         c.clone()
     });
     if let Some(app) = APP.get() {
         save_config(app, &cfg)?;
     }
-    Ok(cfg.pairings.iter().find(|p| p.profile.id == profile.id).map(|p| p.key.clone()).unwrap_or_default())
+    Ok(cfg
+        .pairings
+        .iter()
+        .find(|p| p.profile.id == profile.id)
+        .map(|p| p.key.clone())
+        .unwrap_or_default())
 }
 
 /// Revoke every device paired to this profile (the next link gets a new key).
@@ -439,7 +484,12 @@ fn handle(mut req: Request) {
 
 fn read_json(req: &mut Request) -> Result<Value, Reply> {
     let mut body = Vec::new();
-    if req.as_reader().take(MAX_BODY).read_to_end(&mut body).is_err() {
+    if req
+        .as_reader()
+        .take(MAX_BODY)
+        .read_to_end(&mut body)
+        .is_err()
+    {
         return Err(Reply::error(400, "bad body"));
     }
     if body.is_empty() {
@@ -470,23 +520,48 @@ fn claim(req: &mut Request) -> Reply {
     let (Some(id), Some(token)) = (args["profileId"].as_i64(), args["token"].as_str()) else {
         return Reply::error(400, "needs profileId and token");
     };
-    let Some(host) = PROFILES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.id == id).cloned() else {
+    let Some(host) = PROFILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+    else {
         return Reply::error(404, "That profile isn't on this Toki anymore.");
     };
     if host.local || id <= 0 {
-        return Reply::error(403, format!("{} is a local profile, so it only opens on the computer.", host.name));
+        return Reply::error(
+            403,
+            format!(
+                "{} is a local profile, so it only opens on the computer.",
+                host.name
+            ),
+        );
     }
     match anilist_viewer_id(token) {
         Ok(v) if v == id => {}
         Ok(_) => {
-            return Reply::error(403, format!("That's a different AniList account than {}'s.", host.name));
+            return Reply::error(
+                403,
+                format!("That's a different AniList account than {}'s.", host.name),
+            );
         }
         Err(e) => return Reply::error(502, e),
     }
     if profile_token(id as u64).is_none() {
-        return Reply::error(409, format!("{} is signed out on your computer. Sign in there first.", host.name));
+        return Reply::error(
+            409,
+            format!(
+                "{} is signed out on your computer. Sign in there first.",
+                host.name
+            ),
+        );
     }
-    let profile = SharedProfile { id: id as u64, name: host.name, avatar: host.avatar };
+    let profile = SharedProfile {
+        id: id as u64,
+        name: host.name,
+        avatar: host.avatar,
+    };
     match ensure_pairing(profile, host.seed) {
         Ok(key) => Reply::json(200, &json!({ "key": key })),
         Err(e) => Reply::error(500, e),
@@ -502,11 +577,18 @@ fn anilist_viewer_id(token: &str) -> Result<i64, String> {
         .send_string(r#"{"query":"{ Viewer { id } }"}"#);
     match res {
         Ok(r) => {
-            let body = r.into_string().map_err(|e| format!("AniList answered oddly: {e}"))?;
-            let v: Value = serde_json::from_str(&body).map_err(|e| format!("AniList answered oddly: {e}"))?;
-            v["data"]["Viewer"]["id"].as_i64().ok_or_else(|| "AniList didn't accept that sign-in.".into())
+            let body = r
+                .into_string()
+                .map_err(|e| format!("AniList answered oddly: {e}"))?;
+            let v: Value =
+                serde_json::from_str(&body).map_err(|e| format!("AniList answered oddly: {e}"))?;
+            v["data"]["Viewer"]["id"]
+                .as_i64()
+                .ok_or_else(|| "AniList didn't accept that sign-in.".into())
         }
-        Err(ureq::Error::Status(400 | 401 | 403, _)) => Err("AniList didn't accept that sign-in. Try again?".into()),
+        Err(ureq::Error::Status(400 | 401 | 403, _)) => {
+            Err("AniList didn't accept that sign-in. Try again?".into())
+        }
         Err(e) => Err(format!("Your computer couldn't reach AniList: {e}")),
     }
 }
@@ -518,7 +600,10 @@ fn api(req: &mut Request, path: &str, host: &str, pairing: &Pairing) -> Reply {
                 200,
                 &json!({ "profile": pairing.profile, "token": token, "seed": pairing.seed }),
             ),
-            None => Reply::error(409, "This profile is signed out on your computer. Sign in there, then reload."),
+            None => Reply::error(
+                409,
+                "This profile is signed out on your computer. Sign in there, then reload.",
+            ),
         };
     }
     let Some(cmd) = path.strip_prefix("/api/invoke/") else {
@@ -547,10 +632,19 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
     }
     let to_json = |v: Result<Value, serde_json::Error>| v.map_err(|e| e.to_string());
     match cmd {
-        "player_probe" => to_json(serde_json::to_value(player::player_probe(arg(&args, "aniCliPath")?))),
-        "player_resolve" => to_json(serde_json::to_value(player::player_resolve(arg(&args, "args")?)?)),
-        "player_search" => to_json(serde_json::to_value(player::player_search(arg(&args, "args")?)?)),
-        "player_listing" => to_json(serde_json::to_value(player::player_listing(arg(&args, "args")?)?)),
+        "player_probe" => to_json(serde_json::to_value(player::player_probe(arg(
+            &args,
+            "aniCliPath",
+        )?))),
+        "player_resolve" => to_json(serde_json::to_value(player::player_resolve(arg(
+            &args, "args",
+        )?)?)),
+        "player_search" => to_json(serde_json::to_value(player::player_search(arg(
+            &args, "args",
+        )?)?)),
+        "player_listing" => to_json(serde_json::to_value(player::player_listing(arg(
+            &args, "args",
+        )?)?)),
         "player_play_embedded" => {
             let mut v = serde_json::to_value(player::player_play_embedded(arg(&args, "args")?)?)
                 .map_err(|e| e.to_string())?;
@@ -598,7 +692,9 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
                 return Ok(Value::Object(serde_json::Map::new()));
             }
             let store = player_store()?;
-            Ok(resume_many_from(profile_id, &media_ids, |key| store.get(key)))
+            Ok(resume_many_from(profile_id, &media_ids, |key| {
+                store.get(key)
+            }))
         }
         "resume_set" => {
             let key = resume_key(profile_id, arg(&args, "mediaId")?);
@@ -617,8 +713,9 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
 }
 
 fn is_map_key(key: &str) -> bool {
-    key.strip_prefix("map:")
-        .is_some_and(|id| !id.is_empty() && id.len() <= 12 && id.bytes().all(|b| b.is_ascii_digit()))
+    key.strip_prefix("map:").is_some_and(|id| {
+        !id.is_empty() && id.len() <= 12 && id.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// Same key lib/player/resume.ts uses on the computer.
@@ -647,7 +744,10 @@ where
 }
 
 fn player_store() -> Result<Arc<tauri_plugin_store::Store<tauri::Wry>>, String> {
-    APP.get().ok_or("app not ready")?.store(PLAYER_STORE).map_err(|e| e.to_string())
+    APP.get()
+        .ok_or("app not ready")?
+        .store(PLAYER_STORE)
+        .map_err(|e| e.to_string())
 }
 
 /// The profile's AniList token, read where lib/anilist/auth.ts keeps it.
@@ -656,7 +756,11 @@ fn profile_token(id: u64) -> Option<String> {
     if let Ok(Some(t)) = secrets::secret_get(key.clone()) {
         return Some(t);
     }
-    APP.get()?.store(AUTH_STORE).ok()?.get(&key).and_then(|v| v.as_str().map(String::from))
+    APP.get()?
+        .store(AUTH_STORE)
+        .ok()?
+        .get(&key)
+        .and_then(|v| v.as_str().map(String::from))
 }
 
 /// Install metadata. A valid key goes into `start_url`, so the home-screen
@@ -697,12 +801,18 @@ fn asset(path: &str) -> Reply {
     };
     // Dev builds read dist/ straight off disk and don't drop `..` (release
     // assets are embedded, so this only bites there — but it's on the LAN).
-    if path.split(['/', '\\']).any(|seg| seg == ".." || seg.contains('%')) {
+    if path
+        .split(['/', '\\'])
+        .any(|seg| seg == ".." || seg.contains('%'))
+    {
         return Reply::error(400, "bad path");
     }
     // App routes (/library, /media/1, and `/` itself) are the SPA's index.html.
     // Release builds fall back to it on their own; dev builds don't.
-    let is_file = path.rsplit('/').next().is_some_and(|last| last.contains('.'));
+    let is_file = path
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.contains('.'));
     let path = if is_file { path } else { "/index.html" };
     let Some(a) = app.asset_resolver().get(path.to_string()) else {
         return Reply::error(
@@ -713,12 +823,29 @@ fn asset(path: &str) -> Reply {
     let mime = a.mime_type().to_string();
     if mime.starts_with("text/html") {
         // Marks this as the browser-on-another-device build (lib/remote.ts).
-        let html = String::from_utf8_lossy(a.bytes())
-            .replacen("<head>", "<head><script>window.__TOKI_REMOTE__=1</script>", 1);
-        return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache" };
+        let html = String::from_utf8_lossy(a.bytes()).replacen(
+            "<head>",
+            "<head><script>window.__TOKI_REMOTE__=1</script>",
+            1,
+        );
+        return Reply {
+            status: 200,
+            content_type: mime,
+            body: html.into_bytes(),
+            cache: "no-cache",
+        };
     }
-    let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache }
+    let cache = if path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    Reply {
+        status: 200,
+        content_type: mime,
+        body: a.bytes().to_vec(),
+        cache,
+    }
 }
 
 #[cfg(test)]
@@ -752,10 +879,19 @@ mod tests {
     #[test]
     fn resume_many_deduplicates_isolates_profile_and_skips_missing() {
         let store: HashMap<String, Value> = HashMap::from([
-            (resume_key(7, 10), json!({ "episode": 2, "at": 420, "duration": 1440, "updatedAt": 1 })),
+            (
+                resume_key(7, 10),
+                json!({ "episode": 2, "at": 420, "duration": 1440, "updatedAt": 1 }),
+            ),
             (resume_key(7, 20), Value::Null),
-            (resume_key(8, 10), json!({ "episode": 9, "at": 900, "duration": 1440, "updatedAt": 2 })),
-            (resume_key(8, 30), json!({ "episode": 4, "at": 300, "duration": 1440, "updatedAt": 3 })),
+            (
+                resume_key(8, 10),
+                json!({ "episode": 9, "at": 900, "duration": 1440, "updatedAt": 2 }),
+            ),
+            (
+                resume_key(8, 30),
+                json!({ "episode": 4, "at": 300, "duration": 1440, "updatedAt": 3 }),
+            ),
         ]);
         let mut requested_keys = Vec::new();
         let out = resume_many_from(7, &[10, 20, 10, 30, 40, 20], |k| {
@@ -786,17 +922,27 @@ mod tests {
     /// played through `/p` with playlist URIs rewritten to the LAN address.
     #[test]
     fn serves_paired_devices() {
-        let _serial = stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = stream_proxy::TEST_STREAM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *CONFIG.lock().unwrap() = Some(Config {
             enabled: true,
             port: 0,
             pairings: vec![Pairing {
                 key: "k".repeat(22),
-                profile: SharedProfile { id: 999_999_999, name: "Test".into(), avatar: None },
+                profile: SharedProfile {
+                    id: 999_999_999,
+                    name: "Test".into(),
+                    avatar: None,
+                },
                 seed: HashMap::new(),
             }],
         });
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         start(port).expect("start");
         let base = format!("http://127.0.0.1:{port}");
         let key = "k".repeat(22);
@@ -806,10 +952,27 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
 
-        assert_eq!(status(ureq::get(&format!("{base}/api/session")).call()), 401);
-        assert_eq!(status(ureq::get(&format!("{base}/api/session")).set("X-Toki-Key", "nope").call()), 401);
+        assert_eq!(
+            status(ureq::get(&format!("{base}/api/session")).call()),
+            401
+        );
+        assert_eq!(
+            status(
+                ureq::get(&format!("{base}/api/session"))
+                    .set("X-Toki-Key", "nope")
+                    .call()
+            ),
+            401
+        );
         // Paired, but no token stored for this profile on "the computer".
-        assert_eq!(status(ureq::get(&format!("{base}/api/session")).set("X-Toki-Key", &key).call()), 409);
+        assert_eq!(
+            status(
+                ureq::get(&format!("{base}/api/session"))
+                    .set("X-Toki-Key", &key)
+                    .call()
+            ),
+            409
+        );
         let get_json = |url: &str| -> Value {
             serde_json::from_str(&ureq::get(url).call().unwrap().into_string().unwrap()).unwrap()
         };
@@ -824,12 +987,19 @@ mod tests {
         .unwrap();
         assert_eq!(active, Value::Bool(false));
         assert_eq!(
-            status(ureq::post(&format!("{base}/api/invoke/secret_get")).set("X-Toki-Key", &key).send_string("{}")),
+            status(
+                ureq::post(&format!("{base}/api/invoke/secret_get"))
+                    .set("X-Toki-Key", &key)
+                    .send_string("{}")
+            ),
             500,
             "only allowlisted commands"
         );
         assert_eq!(
-            status(ureq::post(&format!("{base}/api/invoke/resume_get_many")).send_string(r#"{"mediaIds":[1,2]}"#)),
+            status(
+                ureq::post(&format!("{base}/api/invoke/resume_get_many"))
+                    .send_string(r#"{"mediaIds":[1,2]}"#)
+            ),
             401,
             "resume_get_many requires pairing key"
         );
@@ -855,13 +1025,30 @@ mod tests {
 
         // Unpaired devices see the profile list, but can't claim a local profile or an unknown one.
         server_set_profiles(vec![
-            HostProfile { id: -5, name: "Couch".into(), avatar: None, local: true, seed: HashMap::new() },
-            HostProfile { id: 999_999_999, name: "Test".into(), avatar: None, local: false, seed: HashMap::new() },
+            HostProfile {
+                id: -5,
+                name: "Couch".into(),
+                avatar: None,
+                local: true,
+                seed: HashMap::new(),
+            },
+            HostProfile {
+                id: 999_999_999,
+                name: "Test".into(),
+                avatar: None,
+                local: false,
+                seed: HashMap::new(),
+            },
         ]);
         let listed = get_json(&format!("{base}/api/profiles"));
         assert_eq!(listed.as_array().map(Vec::len), Some(2));
-        assert!(listed[0].get("seed").is_none(), "seeds stay on the computer");
-        let claim = |body: Value| status(ureq::post(&format!("{base}/api/claim")).send_string(&body.to_string()));
+        assert!(
+            listed[0].get("seed").is_none(),
+            "seeds stay on the computer"
+        );
+        let claim = |body: Value| {
+            status(ureq::post(&format!("{base}/api/claim")).send_string(&body.to_string()))
+        };
         assert_eq!(claim(json!({ "profileId": -5, "token": "t" })), 403);
         assert_eq!(claim(json!({ "profileId": 42, "token": "t" })), 404);
         assert_eq!(claim(json!({})), 400);
@@ -877,7 +1064,11 @@ mod tests {
         let cdn_port = cdn.server_addr().to_ip().unwrap().port();
         thread::spawn(move || {
             for req in cdn.incoming_requests() {
-                let body = if req.url().ends_with(".m3u8") { "#EXTM3U\n#EXTINF:4,\nseg0.ts\n" } else { "SEGMENT" };
+                let body = if req.url().ends_with(".m3u8") {
+                    "#EXTM3U\n#EXTINF:4,\nseg0.ts\n"
+                } else {
+                    "SEGMENT"
+                };
                 let _ = req.respond(Response::from_string(body));
             }
         });
@@ -893,11 +1084,20 @@ mod tests {
         let playlist = embedded["playlistUrl"].as_str().unwrap();
         assert!(playlist.starts_with(&format!("{base}/p/")), "{playlist}");
         let body = ureq::get(playlist).call().unwrap().into_string().unwrap();
-        let seg = body.lines().find(|l| l.starts_with("http")).expect("segment line");
+        let seg = body
+            .lines()
+            .find(|l| l.starts_with("http"))
+            .expect("segment line");
         assert!(seg.starts_with(&format!("{base}/p/")), "{body}");
-        assert_eq!(ureq::get(seg).call().unwrap().into_string().unwrap(), "SEGMENT");
+        assert_eq!(
+            ureq::get(seg).call().unwrap().into_string().unwrap(),
+            "SEGMENT"
+        );
         // Without the stream token the proxy is not an open relay.
-        assert_eq!(status(ureq::get(&format!("{base}/p/x/v/aHR0cDovL2V4YW1wbGUuY29t")).call()), 404);
+        assert_eq!(
+            status(ureq::get(&format!("{base}/p/x/v/aHR0cDovL2V4YW1wbGUuY29t")).call()),
+            404
+        );
 
         stream_proxy::stop_proxy();
         stop();

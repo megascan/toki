@@ -23,7 +23,8 @@ pub fn export_save(app: AppHandle, file_name: String, contents: String) -> Resul
         .map_err(|e| format!("Couldn't find your Downloads folder: {e}"))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't open {}: {e}", dir.display()))?;
     let path = unique_path(&dir, &name);
-    std::fs::write(&path, contents).map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
+    std::fs::write(&path, contents)
+        .map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -32,12 +33,25 @@ fn sanitize(name: &str) -> Result<String, String> {
     let cleaned: String = name
         .trim()
         .chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ') { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let cleaned = cleaned.trim_start_matches('.').to_string();
-    let ext = Path::new(&cleaned).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let ext = Path::new(&cleaned)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     match ext {
-        Some(ext) if ALLOWED_EXT.contains(&ext.as_str()) && cleaned.len() > ext.len() + 1 && cleaned.len() <= 120 => {
+        Some(ext)
+            if ALLOWED_EXT.contains(&ext.as_str())
+                && cleaned.len() > ext.len() + 1
+                && cleaned.len() <= 120 =>
+        {
             Ok(cleaned)
         }
         _ => Err(format!("Can't save a file called {name:?}.")),
@@ -64,9 +78,15 @@ mod tests {
 
     #[test]
     fn sanitizes_names() {
-        assert_eq!(sanitize("toki-list-2026-10-12.json").unwrap(), "toki-list-2026-10-12.json");
+        assert_eq!(
+            sanitize("toki-list-2026-10-12.json").unwrap(),
+            "toki-list-2026-10-12.json"
+        );
         assert_eq!(sanitize("My List.XML").unwrap(), "My List.XML");
-        assert_eq!(sanitize("../../etc/passwd.json").unwrap(), "_.._etc_passwd.json");
+        assert_eq!(
+            sanitize("../../etc/passwd.json").unwrap(),
+            "_.._etc_passwd.json"
+        );
         assert_eq!(sanitize(".hidden.json").unwrap(), "hidden.json");
         assert!(sanitize("run.sh").is_err());
         assert!(sanitize("noext").is_err());

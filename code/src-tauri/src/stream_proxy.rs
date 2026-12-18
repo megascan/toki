@@ -106,12 +106,18 @@ fn ass_text(raw: &str) -> String {
             _ => out.push(c),
         }
     }
-    out.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+    out.replace("\\N", "\n")
+        .replace("\\n", "\n")
+        .replace("\\h", " ")
 }
 
 fn ass_is_typesetting(raw: &str) -> bool {
-    ["\\pos(", "\\move(", "\\clip(", "\\iclip(", "\\org("].iter().any(|t| raw.contains(t))
-        || raw.match_indices("\\p").any(|(i, _)| raw[i + 2..].starts_with(|c: char| ('1'..='9').contains(&c)))
+    ["\\pos(", "\\move(", "\\clip(", "\\iclip(", "\\org("]
+        .iter()
+        .any(|t| raw.contains(t))
+        || raw
+            .match_indices("\\p")
+            .any(|(i, _)| raw[i + 2..].starts_with(|c: char| ('1'..='9').contains(&c)))
 }
 
 fn ass_to_vtt(ass: &str) -> String {
@@ -129,20 +135,34 @@ fn ass_to_vtt(ass: &str) -> String {
             continue;
         }
         if let Some(f) = line.strip_prefix("Format:") {
-            fields = f.split(',').map(|x| x.trim().to_ascii_lowercase()).collect();
+            fields = f
+                .split(',')
+                .map(|x| x.trim().to_ascii_lowercase())
+                .collect();
             continue;
         }
-        let Some(rest) = line.strip_prefix("Dialogue:") else { continue };
+        let Some(rest) = line.strip_prefix("Dialogue:") else {
+            continue;
+        };
         if fields.is_empty() {
             continue;
         }
         let cols: Vec<&str> = rest.trim_start().splitn(fields.len(), ',').collect();
-        let col = |name: &str| fields.iter().position(|f| f == name).and_then(|i| cols.get(i).copied());
-        let (Some(start), Some(end), Some(text)) = (col("start"), col("end"), col("text")) else { continue };
+        let col = |name: &str| {
+            fields
+                .iter()
+                .position(|f| f == name)
+                .and_then(|i| cols.get(i).copied())
+        };
+        let (Some(start), Some(end), Some(text)) = (col("start"), col("end"), col("text")) else {
+            continue;
+        };
         if ass_is_typesetting(text) {
             continue;
         }
-        let (Some(start), Some(end)) = (ass_time(start), ass_time(end)) else { continue };
+        let (Some(start), Some(end)) = (ass_time(start), ass_time(end)) else {
+            continue;
+        };
         let text = ass_text(text);
         let text = text.trim();
         if text.is_empty() {
@@ -168,25 +188,40 @@ fn srt_timestamp(time: &str) -> Option<String> {
     if bytes.len() != 12 || bytes[2] != b':' || bytes[5] != b':' || bytes[8] != b',' {
         return None;
     }
-    if !bytes.iter().enumerate().all(|(i, byte)| matches!(i, 2 | 5 | 8) || byte.is_ascii_digit()) {
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, byte)| matches!(i, 2 | 5 | 8) || byte.is_ascii_digit())
+    {
         return None;
     }
     Some(time.replace(',', "."))
 }
 
 fn srt_to_vtt(srt: &str) -> Option<String> {
-    let srt = srt.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let srt = srt
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let lines: Vec<_> = srt.lines().collect();
     let mut out = String::from("WEBVTT\n\n");
     let header_len = out.len();
     for cue in lines.split(|line| line.trim().is_empty()) {
-        let [number, timing, text @ ..] = cue else { continue };
+        let [number, timing, text @ ..] = cue else {
+            continue;
+        };
         if number.trim().parse::<u32>().is_err() || text.is_empty() {
             continue;
         }
-        let Some((start, end)) = timing.split_once("-->") else { continue };
-        let Some(start) = srt_timestamp(start.trim()) else { continue };
-        let Some(end) = end.split_ascii_whitespace().next().and_then(srt_timestamp) else { continue };
+        let Some((start, end)) = timing.split_once("-->") else {
+            continue;
+        };
+        let Some(start) = srt_timestamp(start.trim()) else {
+            continue;
+        };
+        let Some(end) = end.split_ascii_whitespace().next().and_then(srt_timestamp) else {
+            continue;
+        };
         out.push_str(&format!("{start} --> {end}\n"));
         for line in text {
             out.push_str(line);
@@ -277,22 +312,16 @@ fn rewrite_hash_line(line: &str, base: &Url, origin: &str) -> Option<String> {
 }
 
 fn fetch_upstream(target: &str, referrer: &str) -> Result<(String, Vec<u8>), String> {
-    let mut req = crate::dns::stream_agent().get(target)
+    let mut req = crate::dns::stream_agent()
+        .get(target)
         .set("User-Agent", UA)
-        .set(
-            "Accept",
-            "*/*",
-        )
+        .set("Accept", "*/*")
         .timeout(Duration::from_secs(30));
     if !referrer.is_empty() {
         req = req.set("Referer", referrer);
         // Some CDNs also check Origin
         if let Ok(u) = Url::parse(referrer) {
-            let origin = format!(
-                "{}://{}",
-                u.scheme(),
-                u.host_str().unwrap_or_default()
-            );
+            let origin = format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default());
             req = req.set("Origin", &origin);
         }
     }
@@ -319,14 +348,21 @@ pub(crate) fn master_with_audio(url: &str, referrer: Option<&str>) -> Option<Str
     let path = master.path().to_string();
     let (dir, file) = path.rsplit_once('/')?;
     let (parent, quality) = dir.rsplit_once('/')?;
-    if !file.ends_with(".m3u8") || quality.is_empty() || !quality.bytes().all(|b| b.is_ascii_digit()) {
+    if !file.ends_with(".m3u8")
+        || quality.is_empty()
+        || !quality.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     master.set_path(&format!("{parent}/master.m3u8"));
     let (_, body) = fetch_upstream(master.as_str(), referrer.unwrap_or("")).ok()?;
     let text = String::from_utf8_lossy(&body);
-    let separate_audio = text.lines().any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
-    let variants_use_it = text.lines().any(|l| l.starts_with("#EXT-X-STREAM-INF") && l.contains("AUDIO="));
+    let separate_audio = text
+        .lines()
+        .any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
+    let variants_use_it = text
+        .lines()
+        .any(|l| l.starts_with("#EXT-X-STREAM-INF") && l.contains("AUDIO="));
     (text.starts_with("#EXTM3U") && separate_audio && variants_use_it).then(|| master.to_string())
 }
 
@@ -350,18 +386,33 @@ pub struct Reply {
 
 impl Reply {
     fn text(status: u16, body: impl Into<String>) -> Self {
-        Reply { status, content_type: None, body: body.into().into_bytes() }
+        Reply {
+            status,
+            content_type: None,
+            body: body.into().into_bytes(),
+        }
     }
 
     fn vtt(body: Vec<u8>) -> Self {
-        Reply { status: 200, content_type: Some("text/vtt; charset=utf-8".into()), body }
+        Reply {
+            status: 200,
+            content_type: Some("text/vtt; charset=utf-8".into()),
+            body,
+        }
     }
 }
 
 fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
     let text = String::from_utf8_lossy(&body);
-    let signature = text.trim_start_matches('\u{feff}').lines().next().unwrap_or_default();
-    if signature == "WEBVTT" || signature.starts_with("WEBVTT ") || signature.starts_with("WEBVTT\t") {
+    let signature = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .unwrap_or_default();
+    if signature == "WEBVTT"
+        || signature.starts_with("WEBVTT ")
+        || signature.starts_with("WEBVTT\t")
+    {
         return Reply::vtt(body);
     }
     if is_ass(&body) {
@@ -370,7 +421,11 @@ fn subtitle_reply(content_type: String, body: Vec<u8>) -> Reply {
     if let Some(vtt) = srt_to_vtt(&text) {
         return Reply::vtt(vtt.into_bytes());
     }
-    Reply { status: 200, content_type: Some(content_type), body }
+    Reply {
+        status: 200,
+        content_type: Some(content_type),
+        body,
+    }
 }
 
 /// Answer one proxied GET. Media uses `/<token>/v/<target>`, subtitles use
@@ -417,9 +472,19 @@ fn reply(path: &str, token: &str, referrer: &str, base: &str) -> Reply {
                 body: rewritten.into_bytes(),
             }
         }
-        Ok((_, body)) if is_ass(&body) => Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes()),
-        Ok((_, body)) if is_mpeg_ts(&body) => Reply { status: 200, content_type: Some("video/mp2t".into()), body },
-        Ok((ct, body)) => Reply { status: 200, content_type: Some(ct), body },
+        Ok((_, body)) if is_ass(&body) => {
+            Reply::vtt(ass_to_vtt(&String::from_utf8_lossy(&body)).into_bytes())
+        }
+        Ok((_, body)) if is_mpeg_ts(&body) => Reply {
+            status: 200,
+            content_type: Some("video/mp2t".into()),
+            body,
+        },
+        Ok((ct, body)) => Reply {
+            status: 200,
+            content_type: Some(ct),
+            body,
+        },
         Err(e) => Reply::text(502, e),
     }
 }
@@ -435,7 +500,13 @@ fn respond(request: tiny_http::Request, r: Reply) {
     let _ = request.respond(response);
 }
 
-fn handle_one(request: tiny_http::Request, token: &str, referrer: &str, base: &str, stop: &AtomicBool) {
+fn handle_one(
+    request: tiny_http::Request,
+    token: &str,
+    referrer: &str,
+    base: &str,
+    stop: &AtomicBool,
+) {
     let url_path = request.url().to_string();
     if url_path.starts_with("/__toki_stop") {
         let _ = request.respond(Response::from_string("bye").with_status_code(StatusCode(200)));
@@ -530,7 +601,9 @@ pub fn start_proxy(
         })
         .map_err(|e| format!("spawn proxy thread: {e}"))?;
 
-    let audio_url = audio_url.map(str::trim).filter(|a| a.starts_with("http://") || a.starts_with("https://"));
+    let audio_url = audio_url
+        .map(str::trim)
+        .filter(|a| a.starts_with("http://") || a.starts_with("https://"));
     let playlist_url = match audio_url {
         Some(a) => format!("{origin}{}", master_path_for(stream_url, a)),
         None => format!("{origin}{}", proxy_path_for(stream_url)),
@@ -566,11 +639,7 @@ pub fn stop_proxy() {
 }
 
 pub fn proxy_active() -> bool {
-    PROXY
-        .lock()
-        .ok()
-        .map(|g| g.is_some())
-        .unwrap_or(false)
+    PROXY.lock().ok().map(|g| g.is_some()).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -609,7 +678,10 @@ mod tests {
         let srt = "\u{feff}1\r\n00:00:01,123 --> 00:00:02,456\r\n<i>First</i>\r\nSecond line\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000 X1:100 X2:200\r\nLast";
         let expected = b"WEBVTT\n\n00:00:01.123 --> 00:00:02.456\n<i>First</i>\nSecond line\n\n00:00:03.000 --> 00:00:04.000\nLast\n\n";
         let converted = subtitle_reply("application/x-subrip".into(), srt.as_bytes().to_vec());
-        assert_eq!(converted.content_type.as_deref(), Some("text/vtt; charset=utf-8"));
+        assert_eq!(
+            converted.content_type.as_deref(),
+            Some("text/vtt; charset=utf-8")
+        );
         assert_eq!(converted.body, expected);
 
         let supplied = subtitle_reply("application/octet-stream".into(), expected.to_vec());
@@ -621,15 +693,33 @@ mod tests {
     fn synth_master_routes_both_tracks_through_proxy() {
         let token = "tok";
         let base = "http://127.0.0.1:9";
-        let path = format!("/{token}{}", master_path_for("https://cdn.x/v.m3u8", "https://cdn.x/a.m3u8"));
+        let path = format!(
+            "/{token}{}",
+            master_path_for("https://cdn.x/v.m3u8", "https://cdn.x/a.m3u8")
+        );
         let r = reply(&path, token, "", base);
         assert_eq!(r.status, 200);
         let body = String::from_utf8(r.body).unwrap();
-        let audio = format!("URI=\"{base}/{token}{}\"", proxy_path_for("https://cdn.x/a.m3u8"));
+        let audio = format!(
+            "URI=\"{base}/{token}{}\"",
+            proxy_path_for("https://cdn.x/a.m3u8")
+        );
         assert!(body.contains(&audio), "{body}");
-        assert!(body.contains(&format!("{base}/{token}{}", proxy_path_for("https://cdn.x/v.m3u8"))));
+        assert!(body.contains(&format!(
+            "{base}/{token}{}",
+            proxy_path_for("https://cdn.x/v.m3u8")
+        )));
         assert!(body.contains("AUDIO=\"aud\""));
-        assert_eq!(reply(&format!("/other{}", master_path_for("https://a/", "https://b/")), token, "", base).status, 404);
+        assert_eq!(
+            reply(
+                &format!("/other{}", master_path_for("https://a/", "https://b/")),
+                token,
+                "",
+                base
+            )
+            .status,
+            404
+        );
     }
 
     #[test]
@@ -638,7 +728,9 @@ mod tests {
         let b = session_token().unwrap();
         assert_ne!(a, b);
         assert!(a.len() >= 22);
-        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     }
 
     #[test]
@@ -648,10 +740,7 @@ mod tests {
         let (playlist, _, port) = start_proxy(target, None, None, None).expect("start");
         let tokenless = format!("http://127.0.0.1:{port}{}", proxy_path_for(target));
         assert_ne!(playlist, tokenless, "playlist URL must carry the token");
-        match ureq::get(&tokenless)
-            .timeout(Duration::from_secs(5))
-            .call()
-        {
+        match ureq::get(&tokenless).timeout(Duration::from_secs(5)).call() {
             Err(ureq::Error::Status(code, _)) => assert_eq!(code, 404),
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
@@ -666,9 +755,18 @@ mod master_tests {
     #[test]
     fn only_quality_variant_paths_are_considered() {
         // Not ".../<digits>/<name>.m3u8": returns None without any network request.
-        assert_eq!(master_with_audio("https://cdn.example/a/index.m3u8", None), None);
-        assert_eq!(master_with_audio("https://cdn.example/a/hd/index.m3u8", None), None);
-        assert_eq!(master_with_audio("https://cdn.example/a/1080/video.mp4", None), None);
+        assert_eq!(
+            master_with_audio("https://cdn.example/a/index.m3u8", None),
+            None
+        );
+        assert_eq!(
+            master_with_audio("https://cdn.example/a/hd/index.m3u8", None),
+            None
+        );
+        assert_eq!(
+            master_with_audio("https://cdn.example/a/1080/video.mp4", None),
+            None
+        );
         assert_eq!(master_with_audio("not a url", None), None);
     }
 
@@ -691,8 +789,13 @@ mod master_tests {
         let url = std::env::var("TOKI_TEST_VARIANT").expect("TOKI_TEST_VARIANT");
         let referrer = std::env::var("TOKI_TEST_REF").ok();
         let master = master_with_audio(&url, referrer.as_deref()).expect("master");
-        let (playlist, _, _) = start_proxy(&master, None, referrer.as_deref(), None).expect("start");
-        let body = ureq::get(&playlist).call().expect("master via proxy").into_string().unwrap();
+        let (playlist, _, _) =
+            start_proxy(&master, None, referrer.as_deref(), None).expect("start");
+        let body = ureq::get(&playlist)
+            .call()
+            .expect("master via proxy")
+            .into_string()
+            .unwrap();
         let audio = body
             .lines()
             .find(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO"))
@@ -701,9 +804,19 @@ mod master_tests {
             .expect("audio rendition URI")
             .to_string();
         eprintln!("audio uri = {audio}");
-        assert!(audio.starts_with("http://127.0.0.1"), "audio URI not proxied: {audio}");
-        let audio_pl = ureq::get(&audio).call().expect("audio playlist").into_string().unwrap();
-        let seg = audio_pl.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("audio segment");
+        assert!(
+            audio.starts_with("http://127.0.0.1"),
+            "audio URI not proxied: {audio}"
+        );
+        let audio_pl = ureq::get(&audio)
+            .call()
+            .expect("audio playlist")
+            .into_string()
+            .unwrap();
+        let seg = audio_pl
+            .lines()
+            .find(|l| l.starts_with("http://127.0.0.1"))
+            .expect("audio segment");
         let r = ureq::get(seg).call().expect("audio segment via proxy");
         eprintln!("audio segment ct = {:?}", r.header("content-type"));
         stop_proxy();
@@ -732,11 +845,22 @@ mod live_tests {
             .expect("get playlist")
             .into_string()
             .expect("str");
-        eprintln!("body_len={} head={}", body.len(), body.chars().take(80).collect::<String>());
+        eprintln!(
+            "body_len={} head={}",
+            body.len(),
+            body.chars().take(80).collect::<String>()
+        );
         assert!(body.contains("#EXTM3U"), "{body}");
-        assert!(body.contains("127.0.0.1"), "segments should be rewritten: {}", &body[..body.len().min(200)]);
+        assert!(
+            body.contains("127.0.0.1"),
+            "segments should be rewritten: {}",
+            &body[..body.len().min(200)]
+        );
         // fetch first media line
-        let media = body.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("media line");
+        let media = body
+            .lines()
+            .find(|l| l.starts_with("http://127.0.0.1"))
+            .expect("media line");
         let seg = ureq::get(media)
             .timeout(std::time::Duration::from_secs(30))
             .call()
@@ -755,28 +879,61 @@ mod live_tests {
     fn split_audio_live() {
         let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
         let query = std::env::var("TOKI_TEST_QUERY").unwrap_or_else(|_| "Frieren".into());
-        let episode = std::env::var("TOKI_TEST_EPISODE").map_or(1, |value| value.parse::<u32>().expect("episode number"));
+        let episode = std::env::var("TOKI_TEST_EPISODE")
+            .map_or(1, |value| value.parse::<u32>().expect("episode number"));
         let r: crate::player::ResolveArgs = serde_json::from_value(serde_json::json!({
             "query": query, "episode": episode, "quality": "best", "selectNth": 1
         }))
         .unwrap();
         let res = crate::player::player_resolve(r).expect("resolve");
-        eprintln!("audio={:?} sub={:?} ref={:?}", res.audio_url.is_some(), res.subtitle_url.is_some(), res.referrer);
-        let (playlist, sub, _) =
-            start_proxy(&res.url, res.audio_url.as_deref(), res.referrer.as_deref(), res.subtitle_url.as_deref()).expect("start");
-        let master = ureq::get(&playlist).call().expect("master").into_string().unwrap();
+        eprintln!(
+            "audio={:?} sub={:?} ref={:?}",
+            res.audio_url.is_some(),
+            res.subtitle_url.is_some(),
+            res.referrer
+        );
+        let (playlist, sub, _) = start_proxy(
+            &res.url,
+            res.audio_url.as_deref(),
+            res.referrer.as_deref(),
+            res.subtitle_url.as_deref(),
+        )
+        .expect("start");
+        let master = ureq::get(&playlist)
+            .call()
+            .expect("master")
+            .into_string()
+            .unwrap();
         let first_segment = |pl: &str| -> Vec<u8> {
-            let body = ureq::get(pl).call().expect("playlist").into_string().unwrap();
-            let seg = body.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("segment").to_string();
+            let body = ureq::get(pl)
+                .call()
+                .expect("playlist")
+                .into_string()
+                .unwrap();
+            let seg = body
+                .lines()
+                .find(|l| l.starts_with("http://127.0.0.1"))
+                .expect("segment")
+                .to_string();
             let resp = ureq::get(&seg).call().expect("segment fetch");
             eprintln!("segment ct={:?}", resp.header("content-type"));
             let mut buf = Vec::new();
-            resp.into_reader().take(1 << 20).read_to_end(&mut buf).unwrap();
+            resp.into_reader()
+                .take(1 << 20)
+                .read_to_end(&mut buf)
+                .unwrap();
             buf
         };
         if res.audio_url.is_some() {
-            let audio = master.split("URI=\"").nth(1).and_then(|r| r.split('"').next()).expect("audio uri");
-            let video = master.lines().find(|l| l.starts_with("http://127.0.0.1")).expect("video uri");
+            let audio = master
+                .split("URI=\"")
+                .nth(1)
+                .and_then(|r| r.split('"').next())
+                .expect("audio uri");
+            let video = master
+                .lines()
+                .find(|l| l.starts_with("http://127.0.0.1"))
+                .expect("video uri");
             assert!(is_mpeg_ts(&first_segment(audio)));
             assert!(is_mpeg_ts(&first_segment(video)));
         }
@@ -784,7 +941,9 @@ mod live_tests {
         let resp = ureq::get(&sub).call().expect("sub");
         assert!(resp.header("content-type").unwrap_or("").contains("vtt"));
         let body = resp.into_string().unwrap();
-        assert!(body.trim_start_matches('\u{feff}').starts_with("WEBVTT") && body.contains(" --> "));
+        assert!(
+            body.trim_start_matches('\u{feff}').starts_with("WEBVTT") && body.contains(" --> ")
+        );
         stop_proxy();
     }
 }

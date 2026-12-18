@@ -111,7 +111,10 @@ static RUNTIME: Option<Runtime> = Some(Runtime {
 });
 
 #[cfg(not(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
     all(target_os = "macos", target_arch = "aarch64"),
     all(windows, target_arch = "x86_64"),
 )))]
@@ -183,10 +186,20 @@ fn remaining(dir: &Path, rt: &Runtime) -> (u64, Vec<&'static Asset>) {
 pub fn embedder_status(app: AppHandle) -> Result<EmbedderStatus, String> {
     let installing = INSTALLING.load(Ordering::SeqCst);
     let Ok(rt) = runtime() else {
-        return Ok(EmbedderStatus { supported: false, installed: false, download_bytes: 0, installing });
+        return Ok(EmbedderStatus {
+            supported: false,
+            installed: false,
+            download_bytes: 0,
+            installing,
+        });
     };
     let (download_bytes, _) = remaining(&models_dir(&app)?, rt);
-    Ok(EmbedderStatus { supported: true, installed: download_bytes == 0, download_bytes, installing })
+    Ok(EmbedderStatus {
+        supported: true,
+        installed: download_bytes == 0,
+        download_bytes,
+        installing,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -228,7 +241,10 @@ fn download(a: &Asset, dest: &Path, on_bytes: &mut dyn FnMut(u64)) -> Result<(),
     drop(file);
     let result = result.and_then(|()| {
         if written != a.size || hex(&hasher.finalize()) != a.sha256 {
-            Err(format!("{} didn't match the expected file — try again", a.name))
+            Err(format!(
+                "{} didn't match the expected file — try again",
+                a.name
+            ))
         } else {
             fs::rename(&part, dest).map_err(|e| format!("Couldn't save {}: {e}", a.name))
         }
@@ -327,7 +343,8 @@ pub fn embedder_remove(app: AppHandle) -> Result<(), String> {
     let _guard = EMBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = models_dir(&app)?;
     if dir.join(MODEL_DIR).exists() {
-        fs::remove_dir_all(dir.join(MODEL_DIR)).map_err(|e| format!("Couldn't remove the model: {e}"))?;
+        fs::remove_dir_all(dir.join(MODEL_DIR))
+            .map_err(|e| format!("Couldn't remove the model: {e}"))?;
     }
     let _ = fs::remove_file(cache_path(&dir));
     // Windows can't delete a DLL that's loaded; it's tiny, leave it until next launch.
@@ -368,7 +385,12 @@ impl Cache {
         for chunk in bytes[8..].chunks_exact(record) {
             let mut key = [0u8; 16];
             key.copy_from_slice(&chunk[..16]);
-            let vec = chunk[16..].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let vec = chunk[16..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
             cache.insert(key, vec);
         }
         cache
@@ -467,8 +489,15 @@ impl Engine {
                 "audio_features" => none().map_err(err)?,
             })
             .map_err(err)?;
-        let (_, data) = out["sentence_embedding"].try_extract_tensor::<f32>().map_err(err)?;
-        Ok(data.as_chunks::<DIM>().0.iter().map(|c| c.to_vec()).collect())
+        let (_, data) = out["sentence_embedding"]
+            .try_extract_tensor::<f32>()
+            .map_err(err)?;
+        Ok(data
+            .as_chunks::<DIM>()
+            .0
+            .iter()
+            .map(|c| c.to_vec())
+            .collect())
     }
 }
 
@@ -476,7 +505,11 @@ impl Engine {
 /// format). Returns the vectors as little-endian f32s, `DIM` per text, in order;
 /// `on_progress` counts texts that actually needed the model (cache misses).
 #[tauri::command(async)]
-pub fn embedder_embed(app: AppHandle, texts: Vec<String>, on_progress: Channel<Progress>) -> Result<Response, String> {
+pub fn embedder_embed(
+    app: AppHandle,
+    texts: Vec<String>,
+    on_progress: Channel<Progress>,
+) -> Result<Response, String> {
     let dir = models_dir(&app)?;
     let bytes = embed(&dir, &texts, &mut |p| {
         let _ = on_progress.send(p);
@@ -484,7 +517,11 @@ pub fn embedder_embed(app: AppHandle, texts: Vec<String>, on_progress: Channel<P
     Ok(Response::new(bytes))
 }
 
-fn embed(dir: &Path, texts: &[String], on_progress: &mut dyn FnMut(Progress)) -> Result<Vec<u8>, String> {
+fn embed(
+    dir: &Path,
+    texts: &[String],
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Vec<u8>, String> {
     let _guard = EMBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = cache_path(dir);
     let mut cache = Cache::load(&path);
@@ -501,7 +538,12 @@ fn embed(dir: &Path, texts: &[String], on_progress: &mut dyn FnMut(Progress)) ->
         let mut engine = Engine::load(dir)?;
         let mut encoded: Vec<(usize, tokenizers::Encoding)> = misses
             .iter()
-            .map(|&i| engine.tokenizer.encode(texts[i].as_str(), true).map(|e| (i, e)))
+            .map(|&i| {
+                engine
+                    .tokenizer
+                    .encode(texts[i].as_str(), true)
+                    .map(|e| (i, e))
+            })
             .collect::<Result<_, _>>()
             .map_err(|e| format!("Couldn't tokenize: {e}"))?;
         // Similar lengths per batch = less padding = faster.
@@ -542,7 +584,10 @@ mod tests {
         let back = Cache::decode(&cache.encode());
         assert_eq!(back.order.len(), MAX_CACHED);
         assert_eq!(back.map[&back.order[0]][0], 3.0);
-        assert_eq!(back.map[&back.order[MAX_CACHED - 1]][DIM - 1], (MAX_CACHED + 2) as f32);
+        assert_eq!(
+            back.map[&back.order[MAX_CACHED - 1]][DIM - 1],
+            (MAX_CACHED + 2) as f32
+        );
     }
 
     #[test]
@@ -583,24 +628,42 @@ mod tests {
         let bytes = embed(&dir, &texts, &mut |_| {}).unwrap();
         eprintln!("embedded {} texts in {:?}", texts.len(), start.elapsed());
         let v: Vec<Vec<f32>> = bytes
-            .chunks_exact(DIM * 4)
-            .map(|c| c.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+            .as_chunks::<{ DIM * 4 }>()
+            .0
+            .iter()
+            .map(|c| {
+                c.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect()
+            })
             .collect();
         let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
         let (sg, erased, kon) = (dot(&v[3], &v[0]), dot(&v[3], &v[1]), dot(&v[3], &v[2]));
         eprintln!("time travel → Steins;Gate {sg:.3}, ERASED {erased:.3}, K-On! {kon:.3}");
-        assert!((dot(&v[0], &v[0]) - 1.0).abs() < 1e-3, "vectors are normalised");
+        assert!(
+            (dot(&v[0], &v[0]) - 1.0).abs() < 1e-3,
+            "vectors are normalised"
+        );
         assert!(sg > kon && erased > kon);
         // Second call is served from the cache.
         let mut misses = 0;
-        assert_eq!(embed(&dir, &texts, &mut |p| misses = p.total).unwrap(), bytes);
+        assert_eq!(
+            embed(&dir, &texts, &mut |p| misses = p.total).unwrap(),
+            bytes
+        );
         assert_eq!(misses, 0);
     }
 
     #[test]
     fn manifest_is_pinned() {
         for a in MODEL_FILES {
-            assert!(a.url.contains("/resolve/daa72c5"), "{} must be pinned to a revision", a.name);
+            assert!(
+                a.url.contains("/resolve/daa72c5"),
+                "{} must be pinned to a revision",
+                a.name
+            );
             assert_eq!(a.sha256.len(), 64);
         }
     }

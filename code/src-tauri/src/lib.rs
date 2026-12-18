@@ -50,7 +50,12 @@ fn apply_gstreamer_embed_workarounds() {
             } else {
                 std::env::set_var("GST_PLUGIN_PATH", &orig);
             }
-            for k in ["GST_REGISTRY_FORK", "GST_REGISTRY", "GST_REGISTRY_1_0", "TOKI_GST_FALLBACK"] {
+            for k in [
+                "GST_REGISTRY_FORK",
+                "GST_REGISTRY",
+                "GST_REGISTRY_1_0",
+                "TOKI_GST_FALLBACK",
+            ] {
                 std::env::remove_var(k);
             }
         }
@@ -67,8 +72,8 @@ fn apply_gstreamer_embed_workarounds() {
         match out {
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stdout);
-                let is_toki = text.contains("Toki Auto Audio Sink")
-                    || text.contains("tokiautoaudio");
+                let is_toki =
+                    text.contains("Toki Auto Audio Sink") || text.contains("tokiautoaudio");
                 o.status.success()
                     && text.contains("Factory Details")
                     && !is_toki
@@ -130,10 +135,7 @@ fn apply_gstreamer_embed_workarounds() {
     };
 
     // Private registry so a stale user cache cannot hide/block our factory.
-    let reg = std::env::temp_dir().join(format!(
-        "toki-gst-registry-{}-.bin",
-        std::process::id()
-    ));
+    let reg = std::env::temp_dir().join(format!("toki-gst-registry-{}-.bin", std::process::id()));
 
     unsafe {
         std::env::set_var("GST_PLUGIN_PATH", &merged);

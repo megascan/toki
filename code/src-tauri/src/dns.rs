@@ -18,9 +18,17 @@ const DOH_URL: &str = "https://1.1.1.1/dns-query";
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// curl names ani-cli 5.1 tries (`dep_ch_failover`), in its order.
-const CURL_NAMES: [&str; 5] = ["curl_firefox135", "curl_chrome136", "curl_chrome116", "curl_ff117", "curl"];
+const CURL_NAMES: [&str; 5] = [
+    "curl_firefox135",
+    "curl_chrome136",
+    "curl_chrome116",
+    "curl_ff117",
+    "curl",
+];
 
-static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>> = OnceLock::new();
+type DnsCache = HashMap<String, (Instant, Vec<IpAddr>)>;
+
+static CACHE: OnceLock<Mutex<DnsCache>> = OnceLock::new();
 
 fn doh_lookup(host: &str) -> Result<Vec<IpAddr>, String> {
     let cache = CACHE.get_or_init(Default::default);
@@ -29,7 +37,9 @@ fn doh_lookup(host: &str) -> Result<Vec<IpAddr>, String> {
             return Ok(ips);
         }
     }
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
     let mut ips = Vec::new();
     for kind in ["A", "AAAA"] {
         let text = agent
@@ -41,7 +51,8 @@ fn doh_lookup(host: &str) -> Result<Vec<IpAddr>, String> {
             .map_err(|e| format!("DoH: {e}"))?
             .into_string()
             .map_err(|e| format!("DoH: {e}"))?;
-        let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("DoH: {e}"))?;
+        let body: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("DoH: {e}"))?;
         // Answer also carries CNAME records; only addresses parse as IpAddr.
         ips.extend(
             body["Answer"]
@@ -64,9 +75,15 @@ fn doh_lookup(host: &str) -> Result<Vec<IpAddr>, String> {
 fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
     if let Some((host, port)) = netloc.rsplit_once(':') {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
-        if let (Ok(port), false) = (port.parse::<u16>(), bare.parse::<IpAddr>().is_ok() || bare == "localhost") {
+        if let (Ok(port), false) = (
+            port.parse::<u16>(),
+            bare.parse::<IpAddr>().is_ok() || bare == "localhost",
+        ) {
             if let Ok(ips) = doh_lookup(bare) {
-                return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
+                return Ok(ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect());
             }
         }
     }
@@ -88,7 +105,9 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 fn write_shims(dir: &Path) -> io::Result<()> {
     std::fs::create_dir(dir)?;
     for name in CURL_NAMES {
-        let Some(real) = find_on_path(name) else { continue };
+        let Some(real) = find_on_path(name) else {
+            continue;
+        };
         let shim = dir.join(name);
         let body = format!(
             "#!/bin/sh\nexec '{}' --doh-url {DOH_URL} \"$@\"\n",
@@ -127,8 +146,14 @@ mod tests {
 
     #[test]
     fn literals_skip_doh() {
-        assert_eq!(resolve("127.0.0.1:80").unwrap(), vec!["127.0.0.1:80".parse().unwrap()]);
-        assert!(resolve("[::1]:80").unwrap().iter().all(|a| a.ip().is_loopback()));
+        assert_eq!(
+            resolve("127.0.0.1:80").unwrap(),
+            vec!["127.0.0.1:80".parse().unwrap()]
+        );
+        assert!(resolve("[::1]:80")
+            .unwrap()
+            .iter()
+            .all(|a| a.ip().is_loopback()));
     }
 
     #[test]

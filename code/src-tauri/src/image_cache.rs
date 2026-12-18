@@ -40,7 +40,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build())
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .build()
+    })
 }
 
 fn inflight() -> &'static Mutex<HashMap<PathBuf, InFlightSlot>> {
@@ -58,7 +62,10 @@ struct InFlightGuard {
 impl InFlightGuard {
     fn finish(mut self, result: &FetchResult) {
         self.completed = true;
-        inflight().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
         let (lock, cvar) = &*self.slot;
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
         cvar.notify_all();
@@ -68,7 +75,10 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if !self.completed {
-            inflight().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+            inflight()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
             let (lock, cvar) = &*self.slot;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(Err((502, "image fetch panicked".to_string())));
@@ -95,11 +105,17 @@ pub fn init(app: &AppHandle) {
 fn allowed(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     url.scheme() == "https"
-        && (host == "anilist.co" || host.ends_with(".anilist.co") || host == "anili.st" || host.ends_with(".anili.st"))
+        && (host == "anilist.co"
+            || host.ends_with(".anilist.co")
+            || host == "anili.st"
+            || host.ends_with(".anili.st"))
 }
 
 fn path_for(dir: &Path, url: &str) -> PathBuf {
-    let hash: String = Sha256::digest(url.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let hash: String = Sha256::digest(url.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     dir.join(&hash[..2]).join(hash)
 }
 
@@ -120,7 +136,10 @@ fn touch(file: &Path) {
         .map(|t| t.elapsed().unwrap_or_default() > TOUCH_AFTER)
         .unwrap_or(false);
     if stale {
-        let _ = fs::File::options().write(true).open(file).and_then(|f| f.set_modified(SystemTime::now()));
+        let _ = fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_modified(SystemTime::now()));
     }
 }
 
@@ -214,12 +233,18 @@ fn get(raw: &str) -> FetchResult {
     if !allowed(&url) {
         return Err((403, "only AniList images are cached".into()));
     }
-    let dir = DIR.get().ok_or((503, "image cache unavailable".to_string()))?;
+    let dir = DIR
+        .get()
+        .ok_or((503, "image cache unavailable".to_string()))?;
     get_or_fetch(dir, url.as_str(), fetch_remote)
 }
 
 /// `tokiimg://` handler. Disk and network work happen off the webview's thread.
-pub fn handle<R: Runtime>(_ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>, responder: UriSchemeResponder) {
+pub fn handle<R: Runtime>(
+    _ctx: UriSchemeContext<'_, R>,
+    req: Request<Vec<u8>>,
+    responder: UriSchemeResponder,
+) {
     let path = req.uri().path().trim_start_matches('/').to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let raw = percent_decode_str(&path).decode_utf8_lossy().into_owned();
@@ -245,10 +270,17 @@ fn scan(dir: &Path) -> (Vec<(SystemTime, u64, PathBuf)>, Vec<PathBuf>) {
     for shard in fs::read_dir(dir).into_iter().flatten().flatten() {
         for entry in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e.to_string_lossy().starts_with("tmp")) {
+            if path
+                .extension()
+                .is_some_and(|e| e.to_string_lossy().starts_with("tmp"))
+            {
                 temps.push(path);
             } else if let Ok(meta) = entry.metadata() {
-                files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), path));
+                files.push((
+                    meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    meta.len(),
+                    path,
+                ));
             }
         }
     }
@@ -309,7 +341,9 @@ mod tests {
     #[test]
     fn only_anilist_https_hosts() {
         let ok = |s: &str| allowed(&Url::parse(s).unwrap());
-        assert!(ok("https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx1.jpg"));
+        assert!(ok(
+            "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx1.jpg"
+        ));
         assert!(ok("https://img.anili.st/media/1"));
         assert!(!ok("http://s4.anilist.co/x.jpg"));
         assert!(!ok("https://anilist.co.evil.com/x.jpg"));
@@ -354,10 +388,19 @@ mod tests {
             let p = path_for(&dir, &format!("https://s4.anilist.co/{i}"));
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, vec![i; 100]).unwrap();
-            fs::File::options().write(true).open(&p).unwrap().set_modified(now - Duration::from_secs(age)).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
         }
         prune(&dir, 250); // 300 bytes > 250 → down to ≤200: drop the oldest (i=0) only
-        let left: Vec<u8> = scan(&dir).0.iter().map(|f| fs::read(&f.2).unwrap()[0]).collect();
+        let left: Vec<u8> = scan(&dir)
+            .0
+            .iter()
+            .map(|f| fs::read(&f.2).unwrap()[0])
+            .collect();
         assert_eq!(left.len(), 2);
         assert!(!left.contains(&0));
         let _ = fs::remove_dir_all(&dir);
@@ -366,7 +409,8 @@ mod tests {
     fn test_dir(name: &str) -> PathBuf {
         static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("toki-img-{name}-{}-{seq}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("toki-img-{name}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -439,7 +483,10 @@ mod tests {
             assert_eq!(h.join().unwrap(), Err((502, "upstream down".to_string())));
         }
         assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
-        assert!(!path_for(&dir, url).exists(), "failed fetch must not be cached");
+        assert!(
+            !path_for(&dir, url).exists(),
+            "failed fetch must not be cached"
+        );
 
         // Subsequent retry should invoke the fetcher again and cache on success.
         let payload = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
@@ -506,7 +553,9 @@ mod tests {
             let dir = dir.clone();
             let start = Arc::clone(&start);
             handles.push(std::thread::spawn(move || {
-                let url = format!("https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/item-{i}.jpg");
+                let url = format!(
+                    "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/item-{i}.jpg"
+                );
                 let payload = vec![0xFF, 0xD8, 0xFF, i as u8];
                 start.wait();
                 let res = get_or_fetch(&dir, &url, |_| Ok(payload.clone())).unwrap();
