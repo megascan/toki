@@ -497,7 +497,7 @@ export function EmbeddedPlayer({
     ];
     events.forEach(([e, fn]) => v.addEventListener(e, fn));
     return () => events.forEach(([e, fn]) => v.removeEventListener(e, fn));
-    // Volume/mute are pushed in once here; later changes go through setVolumeTo/toggleMute.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- volume/mute are pushed in once here; later changes go through setVolumeTo/toggleMute
   }, []);
 
   // ── Position reports (resume) ─────────────────────────────────────────────

@@ -110,7 +110,7 @@ export function SearchPage() {
     if (text.trim() === (filters.q ?? "")) return;
     const t = setTimeout(() => update({ q: text.trim() || undefined }, true), 300);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- debounce only when local text changes, not on URL filter updates
   }, [text]);
 
   function update(patch: Partial<BrowseFilters>, replace = false) {
@@ -130,20 +130,21 @@ export function SearchPage() {
 
   // Infinite scroll: fetch the next page as the sentinel nears the viewport.
   const sentinel = useRef<HTMLDivElement>(null);
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = browse;
   useEffect(() => {
     const el = sentinel.current;
     if (!el) return;
     const io = new IntersectionObserver(
       (es) => {
-        if (es[0]?.isIntersecting && browse.hasNextPage && !browse.isFetchingNextPage) {
-          void browse.fetchNextPage();
+        if (es[0]?.isIntersecting && hasNextPage && !isFetchingNextPage) {
+          void fetchNextPage();
         }
       },
       { rootMargin: "600px" },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [browse.hasNextPage, browse.isFetchingNextPage, browse.fetchNextPage]);
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
 
   const sort = effectiveSort(filters);
   const activeCat = cats.find((c) => sameFilters(c.filters, filters))?.key;
@@ -546,10 +547,10 @@ function TagPicker({
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const chosen = new Set([...(f.tags ?? []), ...(f.xtags ?? [])]);
-  const visible = tags.filter((t) => f.adult || !t.isAdult);
+  const visible = useMemo(() => tags.filter((t) => f.adult || !t.isAdult), [tags, f.adult]);
   const categories = useMemo(
     () => [...new Set(visible.map((t) => t.category.split("-")[0]))].sort(),
-    [visible.length], // eslint-disable-line react-hooks/exhaustive-deps
+    [visible],
   );
   const q = query.trim().toLowerCase();
   const matches =
