@@ -1,12 +1,15 @@
 import {
+  memo,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
 } from "react";
 import Hls from "hls.js";
 import {
@@ -137,7 +140,7 @@ const SKIPPED_LABEL: Record<SkipKind, string> = {
   recap: "Skipped recap",
 };
 
-function formatTime(sec: number): string {
+export function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) sec = 0;
   const s = Math.floor(sec);
   const h = Math.floor(s / 3600);
@@ -145,6 +148,51 @@ function formatTime(sec: number): string {
   const ss = String(s % 60).padStart(2, "0");
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
 }
+
+export function findActiveSegment(segments: SkipSegment[], time: number): SkipSegment | null {
+  return segments.find((s) => time >= s.start && time < s.end - 0.5) ?? null;
+}
+
+export function computeNearEnd(
+  ended: boolean,
+  time: number,
+  duration: number,
+  credits: SkipSegment | undefined,
+): boolean {
+  return ended || (credits ? time >= credits.start : duration > 300 && duration - time <= UP_NEXT_TAIL);
+}
+
+export function computeSeekPosition(
+  clientX: number,
+  rect: { left: number; width: number } | null,
+  duration: number,
+): { x: number; t: number } {
+  if (!rect || rect.width <= 0 || duration <= 0) return { x: 0, t: 0 };
+  const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+  return { x, t: (x / rect.width) * duration };
+}
+
+export function computeBufferedEnd(buffered: TimeRanges | null | undefined, currentTime: number): number {
+  if (!buffered) return 0;
+  let end = 0;
+  for (let i = 0; i < buffered.length; i++) {
+    if (buffered.start(i) <= currentTime + 0.5) end = Math.max(end, buffered.end(i));
+  }
+  return end;
+}
+
+function timelinePct(t: number, duration: number): string {
+  return duration > 0 ? `${Math.min(100, Math.max(0, (t / duration) * 100))}%` : "0%";
+}
+
+const INITIAL_WIDTH_STYLE: CSSProperties = { width: "0%" };
+const INITIAL_LEFT_STYLE: CSSProperties = { left: "0%" };
+const INITIAL_HIDDEN_STYLE: CSSProperties = { display: "none" };
+
+type TimelineHandle = {
+  sync: (time?: number, durationOverride?: number) => void;
+  reset: () => void;
+};
 
 function storedVolume(): number {
   const v = Number(localStorage.getItem(VOLUME_KEY));
@@ -184,7 +232,8 @@ export function EmbeddedPlayer({
 }: Props) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const seekRef = useRef<HTMLDivElement | null>(null);
+  const timelineRef = useRef<TimelineHandle | null>(null);
+  const timeTextRef = useRef<HTMLSpanElement | null>(null);
   const onEndedRef = useRef(onEnded);
   const onErrorRef = useRef(onError);
   const [ready, setReady] = useState(false);
@@ -193,9 +242,7 @@ export function EmbeddedPlayer({
   const [paused, setPaused] = useState(true);
   const [ended, setEnded] = useState(false);
   const [waiting, setWaiting] = useState(false);
-  const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useState(storedVolume);
   const [muted, setMuted] = useState(() => localStorage.getItem(MUTED_KEY) === "1");
   const [rate, setRate] = useState(1);
@@ -203,8 +250,9 @@ export function EmbeddedPlayer({
   const [fullscreen, setFullscreen] = useState(false);
   const [active, setActive] = useState(true);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [scrub, setScrub] = useState<number | null>(null);
-  const [hover, setHover] = useState<{ x: number; t: number } | null>(null);
+  const [scrubbing, setScrubbing] = useState(false);
+  const [current, setCurrent] = useState<SkipSegment | null>(null);
+  const [nearEnd, setNearEnd] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [upNextDismissed, setUpNextDismissed] = useState(false);
   const [marked, setMarked] = useState(false);
@@ -258,12 +306,14 @@ export function EmbeddedPlayer({
     setErr(null);
     setReady(false);
     setEnded(false);
-    setTime(0);
     setDuration(0);
-    setBufferedEnd(0);
+    setCurrent(null);
+    setNearEnd(false);
+    setScrubbing(false);
     setUpNextDismissed(false);
     setMarked(false);
     autoSkipped.current.clear();
+    timelineRef.current?.reset();
 
     const reportError = (msg: string) => {
       if (cancelled || isAbortMessage(msg)) return;
@@ -423,35 +473,90 @@ export function EmbeddedPlayer({
     };
   }, [playlistUrl]); // only re-init when the stream URL changes
 
+  // ── Skip segments (discrete triggers) ─────────────────────────────────────
+  // Rounded so timeupdate jitter in `duration` doesn't re-pick every tick.
+  const roundedDuration = Math.round(duration);
+  const segments = useMemo(
+    () => pickSegments(skipTimes ?? [], roundedDuration),
+    [skipTimes, roundedDuration],
+  );
+  const credits = useMemo(() => segments.find((s) => s.kind === "credits"), [segments]);
+
+  const segmentsRef = useRef(segments);
+  const creditsRef = useRef(credits);
+  const endedRef = useRef(ended);
+  const durationRef = useRef(duration);
+  const currentRef = useRef<SkipSegment | null>(current);
+  const nearEndRef = useRef(nearEnd);
+  segmentsRef.current = segments;
+  creditsRef.current = credits;
+  endedRef.current = ended;
+  durationRef.current = duration;
+  currentRef.current = current;
+  nearEndRef.current = nearEnd;
+
+  const syncDiscreteTime = useCallback((t: number, d?: number) => {
+    const dur = d ?? durationRef.current;
+    const nextSeg = findActiveSegment(segmentsRef.current, t);
+    const prevSeg = currentRef.current;
+    if (
+      prevSeg?.id !== nextSeg?.id ||
+      prevSeg?.start !== nextSeg?.start ||
+      prevSeg?.end !== nextSeg?.end
+    ) {
+      currentRef.current = nextSeg;
+      setCurrent(nextSeg);
+    }
+    const nextNearEnd = computeNearEnd(endedRef.current, t, dur, creditsRef.current);
+    if (nearEndRef.current !== nextNearEnd) {
+      nearEndRef.current = nextNearEnd;
+      setNearEnd(nextNearEnd);
+    }
+  }, []);
+
+  useEffect(() => {
+    syncDiscreteTime(videoRef.current?.currentTime ?? 0, duration);
+  }, [segments, credits, duration, ended, syncDiscreteTime]);
+
   // ── Element state → React ─────────────────────────────────────────────────
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
     v.volume = volume;
     v.muted = muted;
-    const sync = () => {
+    const syncPaused = () => {
       setPaused(v.paused);
-      setTime(v.currentTime);
-      setDuration(Number.isFinite(v.duration) ? v.duration : 0);
+    };
+    const syncDuration = () => {
+      const nextDur = Number.isFinite(v.duration) ? v.duration : 0;
+      durationRef.current = nextDur;
+      setDuration(nextDur);
+      setPaused(v.paused);
       setRate(v.playbackRate);
-      let end = 0;
-      for (let i = 0; i < v.buffered.length; i++) {
-        if (v.buffered.start(i) <= v.currentTime + 0.5) end = Math.max(end, v.buffered.end(i));
-      }
-      setBufferedEnd(end);
+      syncDiscreteTime(v.currentTime, nextDur);
+    };
+    const syncRate = () => {
+      setRate(v.playbackRate);
+    };
+    const onTimeOrSeek = () => {
+      const nextDur = Number.isFinite(v.duration) ? v.duration : durationRef.current;
+      syncDiscreteTime(v.currentTime, nextDur);
     };
     const onPlay = () => {
+      endedRef.current = false;
       setEnded(false);
-      sync();
+      syncPaused();
     };
     const onWaiting = () => setWaiting(true);
     const onPlaying = () => {
       setWaiting(false);
-      sync();
+      syncPaused();
     };
     const onEnd = () => {
+      endedRef.current = true;
       setEnded(true);
-      sync();
+      setNearEnd(true);
+      syncPaused();
     };
     // Lock screen / notification scrubber interpolates from these, so only discrete changes matter.
     const syncSession = () => {
@@ -475,13 +580,12 @@ export function EmbeddedPlayer({
     const onPresentation = () => setPip((v as PipVideo).webkitPresentationMode === "picture-in-picture");
     const events: [string, () => void][] = [
       ["play", onPlay],
-      ["pause", sync],
-      ["timeupdate", sync],
-      ["durationchange", sync],
-      ["loadedmetadata", sync],
-      ["progress", sync],
-      ["ratechange", sync],
-      ["seeked", sync],
+      ["pause", syncPaused],
+      ["timeupdate", onTimeOrSeek],
+      ["durationchange", syncDuration],
+      ["loadedmetadata", syncDuration],
+      ["ratechange", syncRate],
+      ["seeked", onTimeOrSeek],
       ["waiting", onWaiting],
       ["playing", onPlaying],
       ["canplay", onPlaying],
@@ -498,7 +602,7 @@ export function EmbeddedPlayer({
     events.forEach(([e, fn]) => v.addEventListener(e, fn));
     return () => events.forEach(([e, fn]) => v.removeEventListener(e, fn));
     // Volume/mute are pushed in once here; later changes go through setVolumeTo/toggleMute.
-  }, []);
+  }, [syncDiscreteTime]);
 
   // ── Position reports (resume) ─────────────────────────────────────────────
   const onPositionRef = useRef(onPosition);
@@ -617,23 +721,19 @@ export function EmbeddedPlayer({
     };
   }, [subsOn, subtitleUrl, playlistUrl]);
 
-  // ── Skip segments ─────────────────────────────────────────────────────────
-  // Rounded so timeupdate jitter in `duration` doesn't re-pick every tick.
-  const roundedDuration = Math.round(duration);
-  const segments = useMemo(
-    () => pickSegments(skipTimes ?? [], roundedDuration),
-    [skipTimes, roundedDuration],
+  // ── Seek & auto-skip ──────────────────────────────────────────────────────
+  const seekTo = useCallback(
+    (t: number) => {
+      const v = videoRef.current;
+      if (!v) return;
+      const d = Number.isFinite(v.duration) ? v.duration : 0;
+      const clamped = Math.max(0, d > 0 ? Math.min(t, d - 0.25) : t);
+      v.currentTime = clamped;
+      syncDiscreteTime(clamped, d);
+      timelineRef.current?.sync(clamped, d);
+    },
+    [syncDiscreteTime],
   );
-  const current = segments.find((s) => time >= s.start && time < s.end - 0.5) ?? null;
-  const credits = segments.find((s) => s.kind === "credits");
-
-  const seekTo = useCallback((t: number) => {
-    const v = videoRef.current;
-    if (!v) return;
-    const d = Number.isFinite(v.duration) ? v.duration : 0;
-    v.currentTime = Math.max(0, d > 0 ? Math.min(t, d - 0.25) : t);
-    setTime(v.currentTime);
-  }, []);
 
   const skip = useCallback(
     (s: SkipSegment) => {
@@ -770,10 +870,18 @@ export function EmbeddedPlayer({
     [setWindowFullscreen],
   );
 
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const poke = useCallback(() => {
-    setActive(true);
+    if (!activeRef.current) {
+      activeRef.current = true;
+      setActive(true);
+    }
     window.clearTimeout(idleTimer.current);
-    idleTimer.current = window.setTimeout(() => setActive(false), IDLE_MS);
+    idleTimer.current = window.setTimeout(() => {
+      activeRef.current = false;
+      setActive(false);
+    }, IDLE_MS);
   }, []);
   useEffect(
     () => () => {
@@ -948,24 +1056,8 @@ export function EmbeddedPlayer({
     poke,
   ]);
 
-  // ── Seek bar ──────────────────────────────────────────────────────────────
-  const timeAt = (clientX: number) => {
-    const el = seekRef.current;
-    if (!el || duration <= 0) return { x: 0, t: 0 };
-    const r = el.getBoundingClientRect();
-    const x = Math.max(0, Math.min(r.width, clientX - r.left));
-    return { x, t: (x / r.width) * duration };
-  };
-
-  const shown = scrub ?? time;
-  const pct = (t: number) => (duration > 0 ? `${Math.min(100, (t / duration) * 100)}%` : "0%");
-  const hoverSegment = hover ? segments.find((s) => hover.t >= s.start && hover.t < s.end) : null;
-
   // ── Up next ───────────────────────────────────────────────────────────────
   const canUpNext = Boolean(onMarkWatched || (onNext && nextLabel));
-  const nearEnd =
-    ended ||
-    (credits ? time >= credits.start : duration > 300 && duration - time <= UP_NEXT_TAIL);
   const showUpNext = canUpNext && ready && nearEnd && !upNextDismissed;
   const showSkip = Boolean(current && !autoSkip && !showUpNext);
   const sideOverlay = showSkip || showUpNext;
@@ -975,18 +1067,31 @@ export function EmbeddedPlayer({
     setMarked(true);
   }
 
-  const chromeVisible = active || paused || menuOpen || scrub !== null || !ready || Boolean(err);
-  const at = () => videoRef.current?.currentTime ?? time;
-  const skipStatus =
-    skipTimes === undefined
-      ? "Looking up intro & credits times…"
-      : !skipTimes.length
-        ? "No intro & credits times for this episode on AniSkip yet."
-        : duration > 0 && !segments.length
-          ? "AniSkip has times for this episode, but for a different-length version, so they're not used."
-          : segments.length
-            ? `Skippable: ${segments.map((s) => s.kind).join(", ")} (from AniSkip).`
-            : null;
+  const chromeVisible = active || paused || menuOpen || scrubbing || !ready || Boolean(err);
+  const at = useCallback(() => videoRef.current?.currentTime ?? 0, []);
+  const onQualitySetting = settings?.onQuality;
+  const onDubSetting = settings?.onDub;
+  const handleQuality = useCallback(
+    (q: string) => onQualitySetting?.(q, videoRef.current?.currentTime ?? 0),
+    [onQualitySetting],
+  );
+  const handleDub = useCallback(
+    (d: boolean) => onDubSetting?.(d, videoRef.current?.currentTime ?? 0),
+    [onDubSetting],
+  );
+  const skipStatus = useMemo(
+    () =>
+      skipTimes === undefined
+        ? "Looking up intro & credits times…"
+        : !skipTimes.length
+          ? "No intro & credits times for this episode on AniSkip yet."
+          : duration > 0 && !segments.length
+            ? "AniSkip has times for this episode, but for a different-length version, so they're not used."
+            : segments.length
+              ? `Skippable: ${segments.map((s) => s.kind).join(", ")} (from AniSkip).`
+              : null,
+    [skipTimes, duration, segments],
+  );
   const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
   return (
@@ -1086,7 +1191,7 @@ export function EmbeddedPlayer({
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-[12%]">
           <button
             type="button"
-            onClick={() => seekTo(time - TAP_SEEK)}
+            onClick={() => seekTo((videoRef.current?.currentTime ?? 0) - TAP_SEEK)}
             className={cn(
               "pointer-events-auto flex size-12 items-center justify-center rounded-full bg-black/45 text-text backdrop-blur-sm active:bg-black/70",
               // Skip / up-next sit on the right; keep play centred but don't stack buttons under them.
@@ -1115,7 +1220,7 @@ export function EmbeddedPlayer({
           )}
           <button
             type="button"
-            onClick={() => seekTo(time + TAP_SEEK)}
+            onClick={() => seekTo((videoRef.current?.currentTime ?? 0) + TAP_SEEK)}
             className={cn(
               "pointer-events-auto flex size-12 items-center justify-center rounded-full bg-black/45 text-text backdrop-blur-sm active:bg-black/70",
               sideOverlay && "invisible",
@@ -1252,93 +1357,19 @@ export function EmbeddedPlayer({
         )}
       >
         {/* Seek bar */}
-        <div
-          ref={seekRef}
-          role="slider"
-          tabIndex={0}
-          aria-label="Seek"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(duration)}
-          aria-valuenow={Math.round(shown)}
-          aria-valuetext={`${formatTime(shown)} of ${formatTime(duration)}`}
-          // touch-none: dragging the bar scrubs instead of scrolling the page.
-          className={cn("group/seek relative flex cursor-pointer touch-none items-center", touchUI ? "h-8" : "h-4")}
-          onPointerDown={(e) => {
-            if (duration <= 0) return;
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setScrub(timeAt(e.clientX).t);
-          }}
-          onPointerMove={(e) => {
-            const h = timeAt(e.clientX);
-            setHover(h);
-            if (scrub !== null) setScrub(h.t);
-          }}
-          onPointerUp={(e) => {
-            // Touch has no hover: the time bubble is only for the duration of the drag.
-            if (e.pointerType !== "mouse") setHover(null);
-            if (scrub === null) return;
-            seekTo(timeAt(e.clientX).t);
-            setScrub(null);
-          }}
-          onPointerCancel={() => {
-            setScrub(null);
-            setHover(null);
-          }}
-          onPointerLeave={() => setHover(null)}
-        >
-          <div
-            className={cn(
-              "relative w-full overflow-hidden rounded-full bg-white/20 transition-[height] duration-150",
-              touchUI ? "h-1.5" : "h-1 group-hover/seek:h-1.5",
-            )}
-          >
-            <div className="absolute inset-y-0 left-0 bg-white/30" style={{ width: pct(bufferedEnd) }} />
-            <div className="absolute inset-y-0 left-0 bg-accent" style={{ width: pct(shown) }} />
-            {/* Skippable ranges sit on top so they stay visible once played. */}
-            {segments.map((s) => (
-              <div
-                key={s.id}
-                className="absolute inset-y-0 border-x border-black/70 bg-info/75"
-                style={{ left: pct(s.start), width: `calc(${pct(s.end)} - ${pct(s.start)})` }}
-              />
-            ))}
-          </div>
-          {segments.map((s) =>
-            duration > 0 && (s.end - s.start) / duration > 0.035 ? (
-              <span
-                key={s.id}
-                className="pointer-events-none absolute bottom-full mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-info"
-                // Right-half segments (credits) hang off their end so the label isn't clipped.
-                style={
-                  s.start > duration / 2
-                    ? { right: `calc(100% - ${pct(s.end)})` }
-                    : { left: pct(s.start) }
-                }
-              >
-                {s.kind}
-              </span>
-            ) : null,
-          )}
-          <div
-            className={cn(
-              "pointer-events-none absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent shadow transition-transform duration-150",
-              scrub !== null || touchUI ? "scale-100" : "scale-0 group-hover/seek:scale-100",
-              touchUI && (scrub !== null ? "size-5" : "size-3.5"),
-            )}
-            style={{ left: pct(shown) }}
-          />
-          {hover && duration > 0 ? (
-            <div
-              className="pointer-events-none absolute bottom-5 -translate-x-1/2 whitespace-nowrap rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums text-text"
-              style={{ left: hover.x }}
-            >
-              {formatTime(scrub ?? hover.t)}
-              {hoverSegment ? (
-                <span className="text-info"> · {SKIPPABLE_LABEL[hoverSegment.kind]}</span>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
+        <PlayerSeekBar
+          timelineRef={timelineRef}
+          videoRef={videoRef}
+          timeTextRef={timeTextRef}
+          duration={duration}
+          segments={segments}
+          chromeVisible={chromeVisible}
+          touchUI={touchUI}
+          scrubbing={scrubbing}
+          playlistUrl={playlistUrl}
+          onSeek={seekTo}
+          onScrubbingChange={setScrubbing}
+        />
 
         <div className="mt-1.5 flex items-center gap-1 text-text">
           {/* Touch gets play/pause and ±10s in the middle of the picture instead. */}
@@ -1353,10 +1384,10 @@ export function EmbeddedPlayer({
           ) : null}
           {!touchUI && !compact ? (
             <>
-              <CtrlButton label="Back 10s (j)" onClick={() => seekTo(time - 10)}>
+              <CtrlButton label="Back 10s (j)" onClick={() => seekTo((videoRef.current?.currentTime ?? 0) - 10)}>
                 <RotateCcw className="size-[18px]" aria-hidden />
               </CtrlButton>
-              <CtrlButton label="Forward 10s (l)" onClick={() => seekTo(time + 10)}>
+              <CtrlButton label="Forward 10s (l)" onClick={() => seekTo((videoRef.current?.currentTime ?? 0) + 10)}>
                 <RotateCw className="size-[18px]" aria-hidden />
               </CtrlButton>
             </>
@@ -1383,7 +1414,7 @@ export function EmbeddedPlayer({
           </div>
 
           <span className={cn("text-xs tabular-nums text-text-secondary", compact ? "ml-1" : "ml-2")}>
-            {formatTime(shown)} <span className="text-text-muted">/ {formatTime(duration)}</span>
+            <span ref={timeTextRef} /> <span className="text-text-muted">/ {formatTime(duration)}</span>
           </span>
 
           <div className="flex-1" />
@@ -1393,9 +1424,9 @@ export function EmbeddedPlayer({
               variant="icon"
               quality={settings.quality}
               qualityLabel={settings.qualityLabel}
-              onQuality={(q) => settings.onQuality(q, at())}
+              onQuality={handleQuality}
               dub={settings.dub}
-              onDub={(d) => settings.onDub(d, at())}
+              onDub={handleDub}
               autoSkip={settings.autoSkip}
               onAutoSkip={settings.onAutoSkip}
               speed={rate}
@@ -1440,6 +1471,313 @@ export function EmbeddedPlayer({
     </div>
   );
 }
+
+type PlayerSeekBarProps = {
+  timelineRef: RefObject<TimelineHandle | null>;
+  videoRef: RefObject<HTMLVideoElement | null>;
+  timeTextRef: RefObject<HTMLSpanElement | null>;
+  duration: number;
+  segments: SkipSegment[];
+  chromeVisible: boolean;
+  touchUI: boolean;
+  scrubbing: boolean;
+  playlistUrl: string;
+  onSeek: (t: number) => void;
+  onScrubbingChange: (scrubbing: boolean) => void;
+};
+
+/**
+ * Isolated seek bar and timeline updater: writes high-frequency playback
+ * progress, buffered range, hover preview, ARIA slider attributes, and the
+ * time readout directly to DOM refs so steady-state playback and pointer
+ * sweeps trigger zero React re-renders.
+ */
+const PlayerSeekBar = memo(function PlayerSeekBar({
+  timelineRef,
+  videoRef,
+  timeTextRef,
+  duration,
+  segments,
+  chromeVisible,
+  touchUI,
+  scrubbing,
+  playlistUrl,
+  onSeek,
+  onScrubbingChange,
+}: PlayerSeekBarProps) {
+  const seekRef = useRef<HTMLDivElement | null>(null);
+  const bufferedBarRef = useRef<HTMLDivElement | null>(null);
+  const playedBarRef = useRef<HTMLDivElement | null>(null);
+  const thumbRef = useRef<HTMLDivElement | null>(null);
+  const hoverBubbleRef = useRef<HTMLDivElement | null>(null);
+  const hoverTimeRef = useRef<HTMLSpanElement | null>(null);
+  const hoverSegRef = useRef<HTMLSpanElement | null>(null);
+  const rectRef = useRef<{ left: number; width: number } | null>(null);
+  const scrubTimeRef = useRef<number | null>(null);
+
+  const chromeVisibleRef = useRef(chromeVisible);
+  const durationRef = useRef(duration);
+  const segmentsRef = useRef(segments);
+  chromeVisibleRef.current = chromeVisible;
+  durationRef.current = duration;
+  segmentsRef.current = segments;
+
+  const writePlayed = useCallback(
+    (shown: number, dur: number) => {
+      const p = timelinePct(shown, dur);
+      if (playedBarRef.current) playedBarRef.current.style.width = p;
+      if (thumbRef.current) thumbRef.current.style.left = p;
+      const formatted = formatTime(shown);
+      if (timeTextRef.current) timeTextRef.current.textContent = formatted;
+      if (seekRef.current) {
+        seekRef.current.setAttribute("aria-valuenow", String(Math.round(shown)));
+        seekRef.current.setAttribute("aria-valuetext", `${formatted} of ${formatTime(dur)}`);
+      }
+    },
+    [timeTextRef],
+  );
+
+  const writeBuffered = useCallback((bufferedEnd: number, dur: number) => {
+    if (bufferedBarRef.current) bufferedBarRef.current.style.width = timelinePct(bufferedEnd, dur);
+  }, []);
+
+  const hideHover = useCallback(() => {
+    if (hoverBubbleRef.current) hoverBubbleRef.current.style.display = "none";
+  }, []);
+
+  const writeHover = useCallback((x: number, t: number) => {
+    const bubble = hoverBubbleRef.current;
+    if (!bubble) return;
+    if (durationRef.current <= 0) {
+      bubble.style.display = "none";
+      return;
+    }
+    bubble.style.display = "";
+    bubble.style.left = `${x}px`;
+    const displayT = scrubTimeRef.current ?? t;
+    if (hoverTimeRef.current) hoverTimeRef.current.textContent = formatTime(displayT);
+    const seg = segmentsRef.current.find((s) => t >= s.start && t < s.end) ?? null;
+    if (hoverSegRef.current) {
+      if (seg) {
+        hoverSegRef.current.textContent = ` · ${SKIPPABLE_LABEL[seg.kind]}`;
+        hoverSegRef.current.style.display = "";
+      } else {
+        hoverSegRef.current.textContent = "";
+        hoverSegRef.current.style.display = "none";
+      }
+    }
+  }, []);
+
+  const flushFromVideo = useCallback(
+    (timeOverride?: number, durationOverride?: number) => {
+      const v = videoRef.current;
+      const dur = durationOverride ?? durationRef.current;
+      const currentT = dur > 0 ? (timeOverride ?? v?.currentTime ?? 0) : 0;
+      const shown = scrubTimeRef.current ?? currentT;
+      writePlayed(shown, dur);
+      writeBuffered(dur > 0 ? computeBufferedEnd(v?.buffered, currentT) : 0, dur);
+    },
+    [videoRef, writePlayed, writeBuffered],
+  );
+
+  useImperativeHandle(
+    timelineRef,
+    () => ({
+      sync: flushFromVideo,
+      reset: () => {
+        scrubTimeRef.current = null;
+        hideHover();
+        writePlayed(0, 0);
+        writeBuffered(0, 0);
+      },
+    }),
+    [flushFromVideo, hideHover, writePlayed, writeBuffered],
+  );
+
+  const refreshRect = useCallback(() => {
+    const el = seekRef.current;
+    if (!el) {
+      rectRef.current = null;
+      return null;
+    }
+    const r = el.getBoundingClientRect();
+    const cached = { left: r.left, width: r.width };
+    rectRef.current = cached;
+    return cached;
+  }, []);
+
+  useEffect(() => {
+    const el = seekRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      refreshRect();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [refreshRect]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const onTimeUpdate = () => {
+      if (!chromeVisibleRef.current) return;
+      const dur = Number.isFinite(v.duration) ? v.duration : durationRef.current;
+      if (scrubTimeRef.current === null) {
+        writePlayed(v.currentTime, dur);
+      }
+      writeBuffered(computeBufferedEnd(v.buffered, v.currentTime), dur);
+    };
+    const onProgress = () => {
+      if (!chromeVisibleRef.current) return;
+      const dur = Number.isFinite(v.duration) ? v.duration : durationRef.current;
+      writeBuffered(computeBufferedEnd(v.buffered, v.currentTime), dur);
+    };
+    const onDiscrete = () => {
+      if (!chromeVisibleRef.current) return;
+      flushFromVideo();
+    };
+    v.addEventListener("timeupdate", onTimeUpdate);
+    v.addEventListener("progress", onProgress);
+    v.addEventListener("seeked", onDiscrete);
+    v.addEventListener("durationchange", onDiscrete);
+    v.addEventListener("loadedmetadata", onDiscrete);
+    return () => {
+      v.removeEventListener("timeupdate", onTimeUpdate);
+      v.removeEventListener("progress", onProgress);
+      v.removeEventListener("seeked", onDiscrete);
+      v.removeEventListener("durationchange", onDiscrete);
+      v.removeEventListener("loadedmetadata", onDiscrete);
+    };
+  }, [videoRef, writePlayed, writeBuffered, flushFromVideo]);
+
+  useLayoutEffect(() => {
+    if (chromeVisible) flushFromVideo();
+  }, [chromeVisible, duration, flushFromVideo]);
+
+  useLayoutEffect(() => {
+    scrubTimeRef.current = null;
+    hideHover();
+    writePlayed(0, 0);
+    writeBuffered(0, 0);
+  }, [playlistUrl, hideHover, writePlayed, writeBuffered]);
+
+  const pct = (t: number) => timelinePct(t, duration);
+
+  return (
+    <div
+      ref={seekRef}
+      role="slider"
+      tabIndex={0}
+      aria-label="Seek"
+      aria-valuemin={0}
+      aria-valuemax={Math.round(duration)}
+      // touch-none: dragging the bar scrubs instead of scrolling the page.
+      className={cn("group/seek relative flex cursor-pointer touch-none items-center", touchUI ? "h-8" : "h-4")}
+      onPointerEnter={() => {
+        refreshRect();
+      }}
+      onPointerDown={(e) => {
+        if (duration <= 0) return;
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        const rect = refreshRect();
+        const h = computeSeekPosition(e.clientX, rect, duration);
+        scrubTimeRef.current = h.t;
+        onScrubbingChange(true);
+        writePlayed(h.t, duration);
+        writeHover(h.x, h.t);
+      }}
+      onPointerMove={(e) => {
+        const rect = rectRef.current ?? refreshRect();
+        const h = computeSeekPosition(e.clientX, rect, duration);
+        if (scrubTimeRef.current !== null) {
+          scrubTimeRef.current = h.t;
+          writePlayed(h.t, duration);
+        }
+        writeHover(h.x, h.t);
+      }}
+      onPointerUp={(e) => {
+        // Touch has no hover: the time bubble is only for the duration of the drag.
+        if (e.pointerType !== "mouse") hideHover();
+        if (scrubTimeRef.current === null) return;
+        const rect = rectRef.current ?? refreshRect();
+        const target = computeSeekPosition(e.clientX, rect, duration).t;
+        scrubTimeRef.current = null;
+        onScrubbingChange(false);
+        onSeek(target);
+      }}
+      onPointerCancel={() => {
+        hideHover();
+        if (scrubTimeRef.current !== null) {
+          scrubTimeRef.current = null;
+          onScrubbingChange(false);
+          flushFromVideo();
+        }
+      }}
+      onPointerLeave={hideHover}
+    >
+      <div
+        className={cn(
+          "relative w-full overflow-hidden rounded-full bg-white/20 transition-[height] duration-150",
+          touchUI ? "h-1.5" : "h-1 group-hover/seek:h-1.5",
+        )}
+      >
+        <div
+          ref={bufferedBarRef}
+          data-timeline-buffered
+          className="absolute inset-y-0 left-0 bg-white/30"
+          style={INITIAL_WIDTH_STYLE}
+        />
+        <div
+          ref={playedBarRef}
+          data-timeline-played
+          className="absolute inset-y-0 left-0 bg-accent"
+          style={INITIAL_WIDTH_STYLE}
+        />
+        {/* Skippable ranges sit on top so they stay visible once played. */}
+        {segments.map((s) => (
+          <div
+            key={s.id}
+            className="absolute inset-y-0 border-x border-black/70 bg-info/75"
+            style={{ left: pct(s.start), width: `calc(${pct(s.end)} - ${pct(s.start)})` }}
+          />
+        ))}
+      </div>
+      {segments.map((s) =>
+        duration > 0 && (s.end - s.start) / duration > 0.035 ? (
+          <span
+            key={s.id}
+            className="pointer-events-none absolute bottom-full mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-info"
+            // Right-half segments (credits) hang off their end so the label isn't clipped.
+            style={
+              s.start > duration / 2 ? { right: `calc(100% - ${pct(s.end)})` } : { left: pct(s.start) }
+            }
+          >
+            {s.kind}
+          </span>
+        ) : null,
+      )}
+      <div
+        ref={thumbRef}
+        data-timeline-thumb
+        className={cn(
+          "pointer-events-none absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent shadow transition-transform duration-150",
+          scrubbing || touchUI ? "scale-100" : "scale-0 group-hover/seek:scale-100",
+          touchUI && (scrubbing ? "size-5" : "size-3.5"),
+        )}
+        style={INITIAL_LEFT_STYLE}
+      />
+      <div
+        ref={hoverBubbleRef}
+        data-timeline-hover
+        className="pointer-events-none absolute bottom-5 -translate-x-1/2 whitespace-nowrap rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums text-text"
+        style={INITIAL_HIDDEN_STYLE}
+      >
+        <span ref={hoverTimeRef} />
+        <span ref={hoverSegRef} className="text-info" style={INITIAL_HIDDEN_STYLE} />
+      </div>
+    </div>
+  );
+});
 
 /** Notches and home indicators, once the player owns the whole screen. */
 const SAFE_AREA_TOP =
