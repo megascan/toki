@@ -192,6 +192,7 @@ UI Play
 
 - `player_play` (`code/src-tauri/src/player.rs`) spawns `mpv` directly with `--input-ipc-server=<tmp>/toki-mpv-<pid>.sock`.
 - `ipc_send` and `player_ipc` (`code/src-tauri/src/player.rs`) exchange newline-delimited JSON commands over the Unix domain socket (2s read/write timeout).
+- `player_ipc` and `ipc_send` reject all commands except `["cycle", "pause"]`, `["get_property", "time-pos"]`, `["get_property", "duration"]`, and `["get_property", "pause"]`. Each command must contain exactly two case-sensitive JSON strings.
 - Frontend wrappers in `code/src/lib/player/api.ts` (`playerIpc`, `playerGetTimePos`, `playerGetDuration`) expose `mpv` JSON IPC queries to the UI.
 - `MediaPage` polls `playerGetTimePos()` and `playerGetDuration()` every 15s (`MPV_POLL_MS`) while an external `mpv` session is active, and performs one final read inside `onStop()` before stopping the session, saving or clearing the resume point.
 - **Non-Unix fallback:** On non-Unix platforms (Windows), `ipc_send` returns an error (`"mpv IPC on Windows is not wired yet"`), so IPC polling gracefully yields `null` until Windows named-pipe IPC is implemented.
@@ -237,6 +238,8 @@ If the source lacks the tier, ani-cli falls back (often to best). Surface a toas
 - Do not write stream URLs to SQLite, analytics, or crash reports.
 - Redact URLs from verbose logs in release builds.
 - Shell-out with argv array (no `shell: true` string concat of query).
+- Before launching ani-cli, Toki validates the title query and quality. Quality accepts `best`, `worst`, or a numeric resolution with an optional `p` suffix.
+- The second-instance argument log strips URL credentials, queries and fragments. The original deep link still reaches the app.
 - Watch together still does not share stream URLs between peers.
 
 ## Platform notes
