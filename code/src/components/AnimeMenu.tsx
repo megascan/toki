@@ -29,6 +29,7 @@ import { openExternal } from "@/lib/anilist/auth";
 import { useBumpProgress, useDeleteListEntry, useSaveListEntry } from "@/lib/anilist/hooks";
 import type { Media, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
 import { useListedMap } from "@/lib/discover/hooks";
+import { useStickyScrollPadding } from "@/lib/sticky-scroll-padding";
 import { toast } from "@/lib/toast";
 import { cn, statusLabel } from "@/lib/utils";
 
@@ -177,9 +178,12 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
   const { bump } = useBumpProgress();
   const navigate = useNavigate();
   const ref = useRef<HTMLDivElement>(null);
+  const footerRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: opened.x, top: opened.y, ready: sheet });
   const title = mediaDisplayTitle(media);
   const total = media.episodes ?? null;
+
+  useStickyScrollPadding(ref, footerRef, "bottom", { enabled: sheet });
 
   // Keep the menu on screen: flip left/up when it would overflow.
   useLayoutEffect(() => {
@@ -388,11 +392,11 @@ function AnimeMenu({ opened, onClose }: { opened: Opened; onClose: (refocus?: bo
           ref={ref}
           role="menu"
           aria-label={title}
-          className="toki-step-in absolute inset-x-0 bottom-0 max-h-[85vh] overflow-y-auto rounded-t-xl border-t border-border bg-surface pb-[calc(env(safe-area-inset-bottom)+0.5rem)] pt-2"
+          className="toki-step-in toki-scroll-pad-bottom absolute inset-x-0 bottom-0 max-h-[85vh] overflow-y-auto rounded-t-xl border-t border-border bg-surface pb-[calc(env(safe-area-inset-bottom)+0.5rem)] pt-2"
         >
           <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-border" aria-hidden />
           {body}
-          <div className="sticky bottom-0 bg-surface px-3 pb-1 pt-2">
+          <div ref={footerRef} className="sticky bottom-0 bg-surface px-3 pb-1 pt-2">
             <button
               type="button"
               onClick={() => onClose(true)}
