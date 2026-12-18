@@ -11,7 +11,7 @@ import {
   Users,
   type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import tokiMark from "@/assets/toki.svg";
 import { Cover, NewBadge, ProgressBar } from "@/components/anime";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
@@ -44,21 +44,109 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const narrow = useMediaQuery("(max-width: 1023px)");
   const phone = useMediaQuery("(max-width: 639px)");
+  const overlay = narrow && !phone;
   const [pinnedCollapsed, setPinnedCollapsed] = useStoredFlag("toki.sidebar.collapsed");
-  const collapsed = narrow || pinnedCollapsed;
-  const toggleSidebar = useCallback(() => setPinnedCollapsed((v) => !v), [setPinnedCollapsed]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const asideRef = useRef<HTMLElement>(null);
+  const toggleButtonRef = useRef<HTMLButtonElement>(null);
+
+  const collapsed = overlay ? !drawerOpen : pinnedCollapsed;
+
+  const closeDrawer = useCallback((restoreFocus = false) => {
+    setDrawerOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => toggleButtonRef.current?.focus());
+    }
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    if (phone) return;
+    if (overlay) {
+      setDrawerOpen((open) => {
+        const next = !open;
+        if (!next) {
+          window.requestAnimationFrame(() => toggleButtonRef.current?.focus());
+        }
+        return next;
+      });
+      return;
+    }
+    setPinnedCollapsed((v) => !v);
+  }, [overlay, phone, setPinnedCollapsed]);
+
+  // Reset the temporary narrow drawer when leaving the narrow breakpoint or navigating.
+  useEffect(() => {
+    if (!overlay) setDrawerOpen(false);
+  }, [overlay]);
+
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [pathname]);
+
+  // Narrow overlay drawer: move focus into the drawer on open, dismiss on Escape or focus leaving.
+  useEffect(() => {
+    if (!overlay || !drawerOpen) return;
+    asideRef.current?.focus();
+
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        e.preventDefault();
+        closeDrawer(true);
+      }
+    }
+
+    function onFocusIn(e: FocusEvent) {
+      const target = e.target as Node | null;
+      if (target && asideRef.current && !asideRef.current.contains(target)) {
+        setDrawerOpen(false);
+      }
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("focusin", onFocusIn);
+    };
+  }, [overlay, drawerOpen, closeDrawer]);
 
   useShortcuts(toggleSidebar);
   useAutoScan();
 
   return (
-    <div className="flex h-full min-h-0 bg-nav text-text">
-      {phone ? null : <Sidebar collapsed={collapsed} />}
+    <div className="relative flex h-full min-h-0 bg-nav text-text">
+      <a
+        href="#main-content"
+        onClick={(e) => {
+          e.preventDefault();
+          document.getElementById("main-content")?.focus();
+        }}
+        className="sr-only focus-visible:not-sr-only focus-visible:fixed focus-visible:left-3 focus-visible:top-2.5 focus-visible:z-[80] focus-visible:inline-flex focus-visible:items-center focus-visible:rounded-full focus-visible:border focus-visible:border-border focus-visible:bg-surface focus-visible:px-3.5 focus-visible:py-1.5 focus-visible:text-xs focus-visible:font-semibold focus-visible:tracking-tight focus-visible:text-text focus-visible:shadow-[0_0_14px_rgba(248,73,130,0.45),0_8px_20px_rgba(0,0,0,0.55)] hover:bg-surface-hover"
+      >
+        Skip to main content
+      </a>
+      {overlay ? <div className="w-16 shrink-0" aria-hidden /> : null}
+      {overlay && drawerOpen ? (
+        <div
+          aria-hidden="true"
+          onClick={() => closeDrawer(true)}
+          className="fixed inset-0 z-30 bg-black/50 transition-opacity duration-200 motion-reduce:transition-none"
+        />
+      ) : null}
+      {phone ? null : <Sidebar collapsed={collapsed} overlay={overlay} asideRef={asideRef} />}
       <div className={cn("flex min-w-0 flex-1 flex-col", phone ? "pt-[env(safe-area-inset-top)]" : "pb-2 pr-2")}>
-        <Toolbar canToggle={!narrow} collapsed={collapsed} onToggle={toggleSidebar} compact={phone} />
+        <Toolbar
+          canToggle={!phone}
+          collapsed={collapsed}
+          onToggle={toggleSidebar}
+          toggleRef={toggleButtonRef}
+          compact={phone}
+        />
         <main
+          id="main-content"
+          tabIndex={-1}
           className={cn(
-            "@container flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-border bg-bg",
+            "@container flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-border bg-bg focus:outline-none",
             phone ? "border-t" : "rounded-lg border",
           )}
         >
@@ -116,11 +204,13 @@ function Toolbar({
   canToggle,
   collapsed,
   onToggle,
+  toggleRef,
   compact,
 }: {
   canToggle: boolean;
   collapsed: boolean;
   onToggle: () => void;
+  toggleRef?: Ref<HTMLButtonElement>;
   /** Phone: just Back and the search field. */
   compact?: boolean;
 }) {
@@ -140,6 +230,10 @@ function Toolbar({
             label={collapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)"}
             onClick={onToggle}
             icon={PanelLeft}
+            ariaExpanded={!collapsed}
+            ariaControls="app-sidebar"
+            active={!collapsed}
+            buttonRef={toggleRef}
           />
         ) : null}
         <ToolbarButton
@@ -165,20 +259,34 @@ function ToolbarButton({
   icon: Icon,
   onClick,
   disabled,
+  ariaExpanded,
+  ariaControls,
+  active,
+  buttonRef,
 }: {
   label: string;
   icon: LucideIcon;
   onClick: () => void;
   disabled?: boolean;
+  ariaExpanded?: boolean;
+  ariaControls?: string;
+  active?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onClick}
       disabled={disabled}
       title={label}
       aria-label={label}
-      className="flex size-8 items-center justify-center rounded-md text-text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-text disabled:pointer-events-none disabled:opacity-35 pointer-coarse:size-11"
+      aria-expanded={ariaExpanded}
+      aria-controls={ariaControls}
+      className={cn(
+        "flex size-8 items-center justify-center rounded-md transition-colors duration-150 hover:bg-surface-hover hover:text-text disabled:pointer-events-none disabled:opacity-35 pointer-coarse:size-11",
+        active ? "bg-surface-hover text-text ring-1 ring-border" : "text-text-muted",
+      )}
     >
       <Icon className="size-[18px]" aria-hidden />
     </button>
@@ -202,28 +310,35 @@ function TabBar() {
       aria-label="Main"
       className="toki-chrome grid shrink-0 grid-cols-5 border-t border-border bg-nav pb-[env(safe-area-inset-bottom)]"
     >
-      {TAB_NAV.map(({ to, label, icon: Icon, exact }) => (
-        <Link
-          key={to}
-          to={to}
-          activeOptions={{ exact, includeSearch: false }}
-          className="flex h-14 flex-col items-center justify-center gap-1"
-        >
-          {({ isActive }) => (
-            <>
-              <span className="relative">
-                <Icon className={cn("size-5", isActive ? "text-accent" : "text-text-muted")} aria-hidden />
-                {to === "/for-you" && newPicks > 0 ? (
-                  <span className="absolute -right-1.5 -top-1 size-2.5 rounded-full border-2 border-nav bg-accent" aria-label={`${newPicks} new`} />
-                ) : null}
-              </span>
-              <span className={cn("text-[11px] font-medium", isActive ? "text-accent" : "text-text-secondary")}>
-                {label}
-              </span>
-            </>
-          )}
-        </Link>
-      ))}
+      {TAB_NAV.map(({ to, label, icon: Icon, exact }) => {
+        const hasNew = to === "/for-you" && newPicks > 0;
+        return (
+          <Link
+            key={to}
+            to={to}
+            activeOptions={{ exact, includeSearch: false }}
+            aria-label={hasNew ? `${label}, ${newPicks} new` : undefined}
+            className="flex h-14 flex-col items-center justify-center gap-1"
+          >
+            {({ isActive }) => (
+              <>
+                <span className="relative">
+                  <Icon className={cn("size-5", isActive ? "text-accent" : "text-text-muted")} aria-hidden />
+                  {hasNew ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -right-1.5 -top-1 size-2.5 rounded-full border-2 border-nav bg-accent"
+                    />
+                  ) : null}
+                </span>
+                <span className={cn("text-[11px] font-medium", isActive ? "text-accent" : "text-text-secondary")}>
+                  {label}
+                </span>
+              </>
+            )}
+          </Link>
+        );
+      })}
     </nav>
   );
 }
@@ -248,7 +363,15 @@ function labelCls(collapsed: boolean) {
   );
 }
 
-function Sidebar({ collapsed }: { collapsed: boolean }) {
+function Sidebar({
+  collapsed,
+  overlay,
+  asideRef,
+}: {
+  collapsed: boolean;
+  overlay: boolean;
+  asideRef?: Ref<HTMLElement>;
+}) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const newPicks = useVisiblePicks().newCount;
   const activeIndex = PRIMARY_NAV.findIndex((n) =>
@@ -257,9 +380,14 @@ function Sidebar({ collapsed }: { collapsed: boolean }) {
 
   return (
     <aside
+      id="app-sidebar"
+      ref={asideRef}
+      tabIndex={overlay && !collapsed ? -1 : undefined}
       className={cn(
-        "toki-chrome flex shrink-0 flex-col overflow-hidden px-3 pb-3 transition-[width] duration-200 ease-[var(--ease-fluid)]",
+        "toki-chrome flex shrink-0 flex-col overflow-hidden bg-nav px-3 pb-3 transition-[width] duration-200 ease-[var(--ease-fluid)] focus:outline-none motion-reduce:transition-none",
         collapsed ? "w-16" : "w-60",
+        overlay && "fixed inset-y-0 left-0 z-40",
+        overlay && !collapsed && "border-r border-border shadow-[12px_0_32px_rgba(0,0,0,0.55),2px_0_8px_rgba(0,0,0,0.35)]",
       )}
       aria-label="Main"
     >
@@ -391,6 +519,7 @@ function WatchingList({ collapsed }: { collapsed: boolean }) {
           to="/library"
           search={{ status: "CURRENT" }}
           tabIndex={collapsed ? -1 : undefined}
+          aria-hidden={collapsed || undefined}
           className={cn("text-[11px] font-medium text-text-muted transition-colors hover:text-text", labelCls(collapsed))}
         >
           See all
@@ -408,11 +537,12 @@ function WatchingList({ collapsed }: { collapsed: boolean }) {
           <WatchingItem key={entry.id} entry={entry} collapsed={collapsed} />
         ))}
         {more > 0 ? (
-          <li className={labelCls(collapsed)}>
+          <li className={labelCls(collapsed)} aria-hidden={collapsed || undefined}>
             <Link
               to="/library"
               search={{ status: "CURRENT" }}
               tabIndex={collapsed ? -1 : undefined}
+              aria-hidden={collapsed || undefined}
               className="flex h-8 items-center rounded-md px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text"
             >
               +{more} more in your library
@@ -503,6 +633,7 @@ function UserRow({ collapsed }: { collapsed: boolean }) {
       <Link
         to="/profiles"
         tabIndex={collapsed ? -1 : undefined}
+        aria-hidden={collapsed || undefined}
         className={cn(
           "flex size-8 shrink-0 items-center justify-center rounded-md text-text-muted transition-[color,background-color,opacity] duration-150 hover:bg-surface-hover hover:text-text",
           collapsed && "pointer-events-none opacity-0",
