@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { MoveToAniListPanel } from "@/components/ListTransfer";
-import { beginOAuthLogin } from "@/lib/anilist/auth";
+import { beginOAuthLogin, clearPendingOAuthLogin } from "@/lib/anilist/auth";
 import { useAuth } from "@/lib/auth-context";
 import { setProfilePin } from "@/lib/profiles";
 import { inTauri } from "@/lib/secrets";
@@ -138,6 +138,7 @@ export function OnboardingPage({
 
   /** Swap the sign-in step for the local-profile step (or back), then go there. */
   function chooseGate(gate: "signin" | "local") {
+    if (gate === "local") clearPendingOAuthLogin();
     const other = gate === "local" ? "signin" : "local";
     const nextOrder = order.map((s) => (s === other ? gate : s));
     setOrder(nextOrder);
@@ -175,9 +176,17 @@ export function OnboardingPage({
 
   async function onPaste(raw: string) {
     setSignInError(null);
-    const ok = await ingestOAuthCallback(raw);
+    const ok = await ingestOAuthCallback(raw, { source: "manual" });
     if (!ok) throw new Error("That doesn't look like an AniList sign-in link. Try copying it again?");
   }
+
+  const cancelOnboarding =
+    "onCancel" in mode
+      ? () => {
+          clearPendingOAuthLogin();
+          mode.onCancel();
+        }
+      : undefined;
 
   const steps = numbered(order);
   const numberedIndex = steps.indexOf(step);
@@ -189,11 +198,14 @@ export function OnboardingPage({
     : numberedIndex > 0 || firstRun
       ? (() => {
           const prev = order[order.indexOf(step) - 1];
-          return prev ? () => setStep(prev) : undefined;
+          return prev
+            ? () => {
+                if (step === "signin") clearPendingOAuthLogin();
+                setStep(prev);
+              }
+            : undefined;
         })()
-      : "onCancel" in mode
-        ? mode.onCancel
-        : undefined;
+      : cancelOnboarding;
   const next = () => setStep(order[order.indexOf(step) + 1]);
 
   let content;
@@ -230,7 +242,7 @@ export function OnboardingPage({
           addingProfile={mode.kind === "add-profile"}
           movingName={mode.kind === "upgrade" ? mode.name : undefined}
           onUseLocal={mode.kind === "first-run" || mode.kind === "add-profile" ? () => chooseGate("local") : undefined}
-          onCancel={mode.kind === "reauth" || mode.kind === "upgrade" ? mode.onCancel : undefined}
+          onCancel={mode.kind === "reauth" || mode.kind === "upgrade" ? cancelOnboarding : undefined}
           autoReturn={autoReturn}
           error={signInError}
           onSignIn={onSignIn}
