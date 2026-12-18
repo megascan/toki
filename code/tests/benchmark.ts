@@ -269,7 +269,7 @@ async function baselineRunScan(entries: MediaListEntry[]) {
   return { pickIds: top.map((t) => t.media.id), exploreIds: explore.map((e) => e.media.id) };
 }
 
-async function baselineDeepDive4Steps(profile: Array<{ tagName: string; weight: number }>) {
+async function baselineDeepDive4Steps(profile: Array<{ tagName: string; weight: number; count: number }>) {
   const tags = profile.map((t) => t.tagName);
   const shown = new Set<number>();
   const shownSeries = new Set<string>();
@@ -361,8 +361,8 @@ async function main() {
 
   // 3. 4-step Keep digging (useDeepDive) scroll batch
   const deepProfile = [
-    { tagName: "Mecha", weight: 10 },
-    { tagName: "Space", weight: 8 },
+    { tagName: "Mecha", weight: 10, count: 5 },
+    { tagName: "Space", weight: 8, count: 4 },
   ];
   const beforeDeep = await measure(() => baselineDeepDive4Steps(deepProfile));
   const afterDeep = await measure(async () => {

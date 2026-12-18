@@ -471,8 +471,8 @@ describe("collectStatus and loadDeepDiveBatch without artificial sleeps", () => 
     }) as typeof setTimeout;
 
     const profile = [
-      { tagName: "Mecha", weight: 10 },
-      { tagName: "Sci-Fi", weight: 8 },
+      { tagName: "Mecha", weight: 10, count: 5 },
+      { tagName: "Sci-Fi", weight: 8, count: 4 },
     ];
 
     let inFlight = 0;
@@ -560,7 +560,7 @@ describe("collectStatus and loadDeepDiveBatch without artificial sleeps", () => 
   });
 
   it("single-tag profile never fetches two pages of the same tag:lane in the same concurrent batch", async () => {
-    const profile = [{ tagName: "Mecha", weight: 10 }];
+    const profile = [{ tagName: "Mecha", weight: 10, count: 5 }];
     const activeKeys = new Set<string>();
     let duplicateInFlight = false;
     const batchesObserved: string[][] = [];
