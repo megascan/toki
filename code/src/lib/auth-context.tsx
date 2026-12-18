@@ -19,7 +19,7 @@ import {
   setStoredToken,
   tokenUserId,
 } from "@/lib/anilist/auth";
-import { AniListError } from "@/lib/anilist/client";
+import { isAuthFailure, onAniListUnauthorized } from "@/lib/anilist/client";
 import { clearListCache } from "@/lib/anilist/list-cache";
 import { fetchViewer } from "@/lib/anilist/api";
 import type { Viewer } from "@/lib/anilist/types";
@@ -71,18 +71,7 @@ type Session = { id: number; token: string | null };
 
 const AuthContext = createContext<AuthState | null>(null);
 
-function isAuthFailure(err: unknown): boolean {
-  if (err instanceof AniListError) {
-    if (err.status === 401 || err.status === 403) return true;
-    const m = err.message.toLowerCase();
-    return m.includes("unauthorized") || m.includes("invalid token") || m.includes("not logged in");
-  }
-  if (err instanceof Error) {
-    const m = err.message.toLowerCase();
-    return m.includes("unauthorized") || m.includes("401");
-  }
-  return false;
-}
+export { isAuthFailure };
 
 /**
  * Pre-profiles installs had one unscoped token: make it the first profile.
@@ -171,7 +160,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     queryKey: ["anilist", "viewer", token],
     queryFn: () => fetchViewer(token!),
     enabled: Boolean(token),
-    retry: 1,
+    retry: (failureCount, error) => !isAuthFailure(error) && failureCount < 1,
     staleTime: 60_000,
   });
 
@@ -200,16 +189,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [session?.id, setSession, queryClient],
   );
 
+  const handleUnauthorized = useCallback(
+    (rejectedToken: string) => {
+      if (!session?.token || session.token !== rejectedToken) return;
+      if (droppedToken.current === rejectedToken) return;
+      droppedToken.current = rejectedToken;
+      markSignedOut(session.id);
+      setSession(null);
+      void clearStoredToken(session.id, rejectedToken);
+    },
+    [session, setSession],
+  );
+
+  // Mid-session HTTP 401 from any authenticated AniList request.
+  useEffect(() => {
+    return onAniListUnauthorized(({ token: rejectedToken }) => {
+      handleUnauthorized(rejectedToken);
+    });
+  }, [handleUnauthorized]);
+
   // Expired or revoked token: keep the profile, just ask that person to sign in again.
   useEffect(() => {
-    if (!session || !viewerQuery.isError) return;
+    if (!session?.token || !viewerQuery.isError) return;
     if (!isAuthFailure(viewerQuery.error)) return;
-    if (droppedToken.current === session.token) return;
-    droppedToken.current = session.token;
-    markSignedOut(session.id);
-    setSession(null);
-    void clearStoredToken(session.id);
-  }, [session, viewerQuery.isError, viewerQuery.error, setSession]);
+    handleUnauthorized(session.token);
+  }, [session, viewerQuery.isError, viewerQuery.error, handleUnauthorized]);
 
   const ingestOAuthCallback = useCallback(
     async (raw: string) => {

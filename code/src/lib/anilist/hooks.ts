@@ -16,6 +16,7 @@ import {
   saveMediaListEntry,
   type SaveListInput,
 } from "@/lib/anilist/api";
+import { AniListError } from "@/lib/anilist/client";
 import {
   GENRE_TILES,
   THEME_TILES,
@@ -119,6 +120,38 @@ function removeCollectionEntry(
   };
 }
 
+export async function fetchAnimeListsWithFallback(
+  token: string,
+  userId: number,
+  deps: {
+    fetchCollection?: typeof fetchAnimeListCollection;
+    readCache?: typeof getListCache;
+    writeCache?: typeof setListCache;
+  } = {},
+): Promise<AnimeListsData> {
+  const fetchCollection = deps.fetchCollection ?? fetchAnimeListCollection;
+  const readCache = deps.readCache ?? getListCache;
+  const writeCache = deps.writeCache ?? setListCache;
+  try {
+    const collection = await fetchCollection(token, userId);
+    await writeCache(userId, collection);
+    return { collection, fromCache: false, cachedAt: null };
+  } catch (err) {
+    if (err instanceof AniListError && err.status === 401) {
+      throw err;
+    }
+    const snap = await readCache(userId);
+    if (snap) {
+      return {
+        collection: snap.collection,
+        fromCache: true,
+        cachedAt: snap.cachedAt,
+      };
+    }
+    throw err;
+  }
+}
+
 export function useAnimeLists() {
   const { token, viewer, isLocal } = useAuth();
   const userId = viewer?.id;
@@ -165,23 +198,10 @@ export function useAnimeLists() {
       if (isLocal) {
         return { collection: await getLocalCollection(userId!, viewer!.name), fromCache: false, cachedAt: null };
       }
-      try {
-        const collection = await fetchAnimeListCollection(token!, userId!);
-        await setListCache(userId!, collection);
-        return { collection, fromCache: false, cachedAt: null };
-      } catch (err) {
-        const snap = await getListCache(userId!);
-        if (snap) {
-          return {
-            collection: snap.collection,
-            fromCache: true,
-            cachedAt: snap.cachedAt,
-          };
-        }
-        throw err;
-      }
+      return fetchAnimeListsWithFallback(token!, userId!);
     },
     enabled: Boolean((token || isLocal) && userId),
+    retry: (failureCount, error) => !(error instanceof AniListError && error.status === 401) && failureCount < 3,
     staleTime: 30_000,
     placeholderData: cachePlaceholder,
   });

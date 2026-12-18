@@ -5,91 +5,256 @@ import { inTauri, keyringDelete, keyringGet, keyringSet, type SecretKey } from "
 const LEGACY_KEY = "anilist_access_token";
 const STORE_FILE = "toki-auth.json";
 
-const memory = new Map<string, string>();
+export type TokenMeta = {
+  source: "keyring" | "fallback";
+  updatedAt: number;
+};
+
+export type KeyValueStore = {
+  get<T>(key: string): Promise<T | undefined>;
+  set(key: string, value: unknown): Promise<void>;
+  has(key: string): Promise<boolean>;
+  delete(key: string): Promise<boolean>;
+  save(): Promise<void>;
+};
+
+export type TokenStorageDeps = {
+  inTauri: () => boolean;
+  inRemote: () => boolean;
+  keyringGet: (key: SecretKey) => Promise<string | null>;
+  keyringSet: (key: SecretKey, value: string) => Promise<void>;
+  keyringDelete: (key: SecretKey) => Promise<void>;
+  loadStore: () => Promise<KeyValueStore>;
+  getLocalStorage: () => Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;
+  now: () => number;
+};
+
+function metaKey(key: SecretKey): string {
+  return `meta:${key}`;
+}
 
 /** Each profile's token has its own entry (lib/profiles). */
 function tokenKey(profileId: number): SecretKey {
   return `anilist_access_token:${profileId}`;
 }
 
-async function getStore(): Promise<Store | null> {
-  if (!inTauri()) return null;
-  return Store.load(STORE_FILE);
-}
-
 // The token is (almost) full-account scope, so on desktop it lives in the OS
 // credential store (lib/secrets). plugin-store is only a fallback when no
 // keyring is usable (e.g. no Secret Service daemon).
 
-async function readToken(key: SecretKey): Promise<string | null> {
-  const store = await getStore();
-  if (!store) return memory.get(key) ?? localStorage.getItem(key);
-  try {
-    const fromKeyring = await keyringGet(key);
-    if (fromKeyring) return fromKeyring;
-  } catch (e) {
-    console.warn("toki: keyring unavailable, using plaintext store", e);
-  }
-  // Plaintext fallback, or a pre-keyring token (re-saved to the keyring by setStoredToken).
-  return (await store.get<string>(key)) ?? null;
-}
+export function createTokenStorage(deps: TokenStorageDeps) {
+  const memory = new Map<string, string>();
 
-async function deleteToken(key: SecretKey): Promise<void> {
-  const store = await getStore();
-  if (!store) {
-    memory.delete(key);
-    localStorage.removeItem(key);
-    return;
+  async function getStoreSafe(): Promise<KeyValueStore | null> {
+    try {
+      return await deps.loadStore();
+    } catch (e) {
+      console.warn("toki: auth fallback store unavailable", e);
+      return null;
+    }
   }
-  try {
-    await keyringDelete(key);
-  } catch (e) {
-    console.warn("toki: keyring delete failed", e);
-  }
-  if (await store.has(key)) {
-    await store.delete(key);
-    await store.save();
-  }
-}
 
-export function getStoredToken(profileId: number): Promise<string | null> {
-  return readToken(tokenKey(profileId));
-}
-
-export async function setStoredToken(profileId: number, token: string): Promise<void> {
-  const key = tokenKey(profileId);
-  const store = await getStore();
-  if (!store) {
-    memory.set(key, token);
-    // A paired phone gets the token fresh from the computer each launch.
-    if (!inRemote()) localStorage.setItem(key, token);
-    return;
+  async function readFallback(
+    store: KeyValueStore | null,
+    key: SecretKey,
+  ): Promise<{ fallbackToken: string | null; meta: TokenMeta | null }> {
+    if (!store) return { fallbackToken: null, meta: null };
+    try {
+      const [token, meta] = await Promise.all([
+        store.get<string>(key),
+        store.get<TokenMeta>(metaKey(key)),
+      ]);
+      return {
+        fallbackToken: typeof token === "string" && token ? token : null,
+        meta: meta && (meta.source === "keyring" || meta.source === "fallback") ? meta : null,
+      };
+    } catch (e) {
+      console.warn("toki: failed to read auth fallback store", e);
+      return { fallbackToken: null, meta: null };
+    }
   }
-  try {
-    await keyringSet(key, token);
-    // Never leave a stale plaintext copy behind once the keyring has it.
-    if (await store.has(key)) {
-      await store.delete(key);
+
+  async function promoteToKeyring(
+    key: SecretKey,
+    token: string,
+    store: KeyValueStore | null,
+  ): Promise<void> {
+    try {
+      await deps.keyringSet(key, token);
+      if (store) {
+        try {
+          if (await store.has(key)) await store.delete(key);
+          await store.set(metaKey(key), { source: "keyring", updatedAt: deps.now() } satisfies TokenMeta);
+          await store.save();
+        } catch (e) {
+          console.warn("toki: failed to clear promoted fallback token", e);
+        }
+      }
+    } catch (e) {
+      console.warn("toki: keyring unavailable during fallback promotion", e);
+    }
+  }
+
+  async function readToken(key: SecretKey): Promise<string | null> {
+    if (!deps.inTauri()) {
+      return memory.get(key) ?? deps.getLocalStorage()?.getItem(key) ?? null;
+    }
+
+    const store = await getStoreSafe();
+    const { fallbackToken, meta } = await readFallback(store, key);
+
+    if (fallbackToken && meta?.source === "fallback") {
+      await promoteToKeyring(key, fallbackToken, store);
+      return fallbackToken;
+    }
+
+    try {
+      const fromKeyring = await deps.keyringGet(key);
+      if (fromKeyring) return fromKeyring;
+      if (fallbackToken) {
+        // Keyring is healthy (returned null) and a pre-metadata fallback token exists.
+        await promoteToKeyring(key, fallbackToken, store);
+        return fallbackToken;
+      }
+      return null;
+    } catch (e) {
+      console.warn("toki: keyring unavailable, using plaintext store", e);
+      return fallbackToken;
+    }
+  }
+
+  async function writeToken(key: SecretKey, token: string): Promise<void> {
+    if (!deps.inTauri()) {
+      memory.set(key, token);
+      // A paired phone gets the token fresh from the computer each launch.
+      if (!deps.inRemote()) deps.getLocalStorage()?.setItem(key, token);
+      return;
+    }
+
+    try {
+      await deps.keyringSet(key, token);
+      // Never leave a stale plaintext copy behind once the keyring has it.
+      const store = await getStoreSafe();
+      if (store) {
+        try {
+          if (await store.has(key)) await store.delete(key);
+          await store.set(metaKey(key), { source: "keyring", updatedAt: deps.now() } satisfies TokenMeta);
+          await store.save();
+        } catch (e) {
+          console.warn("toki: failed to update auth metadata after keyring write", e);
+        }
+      }
+    } catch (e) {
+      console.warn("toki: keyring unavailable, storing token in plaintext store", e);
+      const store = await deps.loadStore();
+      await store.set(key, token);
+      await store.set(metaKey(key), { source: "fallback", updatedAt: deps.now() } satisfies TokenMeta);
       await store.save();
     }
-  } catch (e) {
-    console.warn("toki: keyring unavailable, storing token in plaintext store", e);
-    await store.set(key, token);
-    await store.save();
   }
+
+  async function deleteToken(key: SecretKey, expectedToken?: string): Promise<void> {
+    if (!deps.inTauri()) {
+      const ls = deps.getLocalStorage();
+      if (expectedToken === undefined) {
+        memory.delete(key);
+        ls?.removeItem(key);
+      } else {
+        if (memory.get(key) === expectedToken) memory.delete(key);
+        if (ls?.getItem(key) === expectedToken) ls.removeItem(key);
+      }
+      return;
+    }
+
+    let deletedFromKeyring = false;
+    try {
+      if (expectedToken === undefined) {
+        await deps.keyringDelete(key);
+        deletedFromKeyring = true;
+      } else {
+        const current = await deps.keyringGet(key);
+        if (current === expectedToken) {
+          await deps.keyringDelete(key);
+          deletedFromKeyring = true;
+        }
+      }
+    } catch (e) {
+      console.warn("toki: keyring delete failed", e);
+    }
+
+    const store = await getStoreSafe();
+    if (!store) return;
+    try {
+      let dirty = false;
+      if (expectedToken === undefined) {
+        if (await store.has(key)) {
+          await store.delete(key);
+          dirty = true;
+        }
+        if (await store.has(metaKey(key))) {
+          await store.delete(metaKey(key));
+          dirty = true;
+        }
+      } else {
+        const currentFallback = await store.get<string>(key);
+        const meta = await store.get<TokenMeta>(metaKey(key));
+        if (currentFallback === expectedToken) {
+          await store.delete(key);
+          dirty = true;
+          if (meta?.source === "fallback") {
+            await store.delete(metaKey(key));
+          }
+        } else if (!currentFallback && deletedFromKeyring && meta?.source === "keyring") {
+          await store.delete(metaKey(key));
+          dirty = true;
+        }
+      }
+      if (dirty) await store.save();
+    } catch (e) {
+      console.warn("toki: fallback store delete failed", e);
+    }
+  }
+
+  return {
+    getStoredToken: (profileId: number) => readToken(tokenKey(profileId)),
+    setStoredToken: (profileId: number, token: string) => writeToken(tokenKey(profileId), token),
+    clearStoredToken: (profileId: number, expectedToken?: string) =>
+      deleteToken(tokenKey(profileId), expectedToken),
+    getLegacyToken: () => readToken(LEGACY_KEY),
+    clearLegacyToken: (expectedToken?: string) => deleteToken(LEGACY_KEY, expectedToken),
+  };
 }
 
-export function clearStoredToken(profileId: number): Promise<void> {
-  return deleteToken(tokenKey(profileId));
+const defaultStorage = createTokenStorage({
+  inTauri,
+  inRemote,
+  keyringGet,
+  keyringSet,
+  keyringDelete,
+  loadStore: () => Store.load(STORE_FILE),
+  getLocalStorage: () => (typeof localStorage !== "undefined" ? localStorage : null),
+  now: () => Date.now(),
+});
+
+export function getStoredToken(profileId: number): Promise<string | null> {
+  return defaultStorage.getStoredToken(profileId);
+}
+
+export function setStoredToken(profileId: number, token: string): Promise<void> {
+  return defaultStorage.setStoredToken(profileId, token);
+}
+
+export function clearStoredToken(profileId: number, expectedToken?: string): Promise<void> {
+  return defaultStorage.clearStoredToken(profileId, expectedToken);
 }
 
 /** The single token from before profiles existed (migrated into the first profile). */
 export function getLegacyToken(): Promise<string | null> {
-  return readToken(LEGACY_KEY);
+  return defaultStorage.getLegacyToken();
 }
 
-export function clearLegacyToken(): Promise<void> {
-  return deleteToken(LEGACY_KEY);
+export function clearLegacyToken(expectedToken?: string): Promise<void> {
+  return defaultStorage.clearLegacyToken(expectedToken);
 }
 
 /**

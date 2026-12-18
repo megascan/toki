@@ -141,24 +141,184 @@ export async function updateDiscover(
 
 const LS_WEBHOOK = "toki:discord-webhook";
 
-export async function getWebhookUrl(profileId: number | null): Promise<string | null> {
-  if (!inTauri()) return localStorage.getItem(lsWebhook(profileId));
-  return keyringGet(webhookKey(profileId));
-}
+type WebhookMeta = {
+  source: "keyring" | "fallback";
+  updatedAt: number;
+};
 
-export async function setWebhookUrl(profileId: number | null, url: string | null): Promise<void> {
-  if (!inTauri()) {
-    if (url) localStorage.setItem(lsWebhook(profileId), url);
-    else localStorage.removeItem(lsWebhook(profileId));
-    return;
-  }
-  if (url) await keyringSet(webhookKey(profileId), url);
-  else await keyringDelete(webhookKey(profileId));
-}
+type WebhookStore = {
+  get<T>(key: string): Promise<T | undefined>;
+  set(key: string, value: unknown): Promise<void>;
+  has(key: string): Promise<boolean>;
+  delete(key: string): Promise<boolean>;
+  save(): Promise<void>;
+};
+
+export type WebhookStorageDeps = {
+  inTauri: () => boolean;
+  keyringGet: (key: SecretKey) => Promise<string | null>;
+  keyringSet: (key: SecretKey, value: string) => Promise<void>;
+  keyringDelete: (key: SecretKey) => Promise<void>;
+  loadStore: () => Promise<WebhookStore>;
+  getLocalStorage: () => {
+    getItem(key: string): string | null;
+    setItem(key: string, value: string): void;
+    removeItem(key: string): void;
+  } | null;
+  now: () => number;
+};
 
 const lsWebhook = (profileId: number | null) => (profileId == null ? LS_WEBHOOK : `${LS_WEBHOOK}:${profileId}`);
 const webhookKey = (profileId: number | null): SecretKey =>
   profileId == null ? "discord_webhook_url" : `discord_webhook_url:${profileId}`;
+const webhookMetaKey = (key: SecretKey) => `meta:${key}`;
+
+export function createWebhookStorage(deps: WebhookStorageDeps) {
+  async function getStoreSafe(): Promise<WebhookStore | null> {
+    try {
+      return await deps.loadStore();
+    } catch (e) {
+      console.warn("toki: discover fallback store unavailable", e);
+      return null;
+    }
+  }
+
+  async function readFallback(
+    s: WebhookStore | null,
+    key: SecretKey,
+  ): Promise<{ fallbackUrl: string | null; meta: WebhookMeta | null }> {
+    if (!s) return { fallbackUrl: null, meta: null };
+    try {
+      const [url, meta] = await Promise.all([
+        s.get<string>(key),
+        s.get<WebhookMeta>(webhookMetaKey(key)),
+      ]);
+      return {
+        fallbackUrl: typeof url === "string" && url ? url : null,
+        meta: meta && (meta.source === "keyring" || meta.source === "fallback") ? meta : null,
+      };
+    } catch (e) {
+      console.warn("toki: failed to read webhook fallback store", e);
+      return { fallbackUrl: null, meta: null };
+    }
+  }
+
+  async function promoteToKeyring(key: SecretKey, url: string, s: WebhookStore | null): Promise<void> {
+    try {
+      await deps.keyringSet(key, url);
+      if (s) {
+        try {
+          if (await s.has(key)) await s.delete(key);
+          await s.set(webhookMetaKey(key), { source: "keyring", updatedAt: deps.now() } satisfies WebhookMeta);
+          await s.save();
+        } catch (e) {
+          console.warn("toki: failed to clear promoted webhook fallback", e);
+        }
+      }
+    } catch (e) {
+      console.warn("toki: keyring unavailable during webhook promotion", e);
+    }
+  }
+
+  async function getWebhookUrl(profileId: number | null): Promise<string | null> {
+    if (!deps.inTauri()) return deps.getLocalStorage()?.getItem(lsWebhook(profileId)) ?? null;
+    const key = webhookKey(profileId);
+    const s = await getStoreSafe();
+    const { fallbackUrl, meta } = await readFallback(s, key);
+
+    if (fallbackUrl && meta?.source === "fallback") {
+      await promoteToKeyring(key, fallbackUrl, s);
+      return fallbackUrl;
+    }
+
+    try {
+      const fromKeyring = await deps.keyringGet(key);
+      if (fromKeyring) return fromKeyring;
+      if (fallbackUrl) {
+        await promoteToKeyring(key, fallbackUrl, s);
+        return fallbackUrl;
+      }
+      return null;
+    } catch (e) {
+      console.warn("toki: keyring unavailable for webhook, using plaintext store", e);
+      return fallbackUrl;
+    }
+  }
+
+  async function setWebhookUrl(profileId: number | null, url: string | null): Promise<void> {
+    if (!deps.inTauri()) {
+      const ls = deps.getLocalStorage();
+      if (url) ls?.setItem(lsWebhook(profileId), url);
+      else ls?.removeItem(lsWebhook(profileId));
+      return;
+    }
+    const key = webhookKey(profileId);
+    if (url) {
+      try {
+        await deps.keyringSet(key, url);
+        const s = await getStoreSafe();
+        if (s) {
+          try {
+            if (await s.has(key)) await s.delete(key);
+            await s.set(webhookMetaKey(key), { source: "keyring", updatedAt: deps.now() } satisfies WebhookMeta);
+            await s.save();
+          } catch (e) {
+            console.warn("toki: failed to clear webhook fallback after keyring write", e);
+          }
+        }
+      } catch (e) {
+        console.warn("toki: keyring unavailable, storing webhook in plaintext store", e);
+        const s = await deps.loadStore();
+        await s.set(key, url);
+        await s.set(webhookMetaKey(key), { source: "fallback", updatedAt: deps.now() } satisfies WebhookMeta);
+        await s.save();
+      }
+    } else {
+      try {
+        await deps.keyringDelete(key);
+      } catch (e) {
+        console.warn("toki: keyring delete failed for webhook", e);
+      }
+      const s = await getStoreSafe();
+      if (s) {
+        try {
+          let dirty = false;
+          if (await s.has(key)) {
+            await s.delete(key);
+            dirty = true;
+          }
+          if (await s.has(webhookMetaKey(key))) {
+            await s.delete(webhookMetaKey(key));
+            dirty = true;
+          }
+          if (dirty) await s.save();
+        } catch (e) {
+          console.warn("toki: failed to clear webhook fallback", e);
+        }
+      }
+    }
+  }
+
+  return { getWebhookUrl, setWebhookUrl };
+}
+
+const defaultWebhookStorage = createWebhookStorage({
+  inTauri,
+  keyringGet,
+  keyringSet,
+  keyringDelete,
+  loadStore: () => Store.load(STORE_FILE),
+  getLocalStorage: () => (typeof localStorage !== "undefined" ? localStorage : null),
+  now: () => Date.now(),
+});
+
+export function getWebhookUrl(profileId: number | null): Promise<string | null> {
+  return defaultWebhookStorage.getWebhookUrl(profileId);
+}
+
+export function setWebhookUrl(profileId: number | null, url: string | null): Promise<void> {
+  return defaultWebhookStorage.setWebhookUrl(profileId, url);
+}
 
 // ─── Profiles ───────────────────────────────────────────────────────────────
 
