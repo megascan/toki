@@ -7,6 +7,7 @@ export default defineConfig((env) =>
     defineConfig({
       test: {
         environment: "node",
+        include: ["src/**/*.test.ts"],
       },
     }),
   ),
