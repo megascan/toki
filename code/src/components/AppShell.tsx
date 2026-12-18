@@ -87,7 +87,7 @@ function useStoredFlag(key: string) {
 
 /**
  * Ctrl/⌘+B toggles the sidebar; Alt+←/→ walk history like any desktop app.
- * (`/` and Ctrl/⌘+K belong to the toolbar search — QuickSearch.)
+ * (Ctrl/⌘+K belongs to the toolbar search — QuickSearch.)
  */
 function useShortcuts(toggleSidebar: () => void) {
   const router = useRouter();

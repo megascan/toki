@@ -7,7 +7,7 @@
  * results panel attaches straight underneath it. An empty field offers recent
  * searches and a few places to jump to.
  *
- * `/` or Ctrl/⌘+K focuses it from anywhere; ↑/↓ move, Enter opens, Esc clears then closes.
+ * Ctrl/⌘+K focuses it from anywhere; ↑/↓ move, Enter opens, Esc clears then closes.
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
@@ -118,25 +118,24 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
   const navigate = useNavigate();
   const { all } = useAllEntries();
   const listed = useListedMap();
+  const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listId = useId();
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [recent, setRecent] = useState(readRecent);
+  const [statusNote, setStatusNote] = useState("");
 
   const query = q.trim();
   const lower = query.toLowerCase();
   const debounced = useDebounced(query, 250);
 
-  // `/` and Ctrl/⌘+K focus the field from anywhere (not while typing elsewhere).
+  // Ctrl/⌘+K focuses the field from anywhere.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const k = (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k";
-      const slash = e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey;
-      if (!k && !slash) return;
-      const t = e.target as HTMLElement | null;
-      if (slash && t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (!k) return;
       e.preventDefault();
       inputRef.current?.focus();
       inputRef.current?.select();
@@ -144,6 +143,18 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Outside-click fallback for browsers (e.g. Safari/WebKitGTK) where blur relatedTarget can be null.
+  useEffect(() => {
+    if (!open) return;
+    function onPointerDown(e: PointerEvent) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node | null)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [open]);
 
   const local = useMemo(() => {
     if (!lower) return [];
@@ -262,7 +273,15 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
 
   function close() {
     setOpen(false);
+    setStatusNote("");
     inputRef.current?.blur();
+  }
+
+  function clearRecent() {
+    setRecent([]);
+    saveRecent([]);
+    setStatusNote("Recent searches cleared.");
+    inputRef.current?.focus();
   }
 
   function choose(item: Item | undefined) {
@@ -312,49 +331,69 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
   const showPanel = open && items.length > 0;
   const optionId = (i: number) => `${listId}-opt-${i}`;
   const searching = remote.isFetching && debounced.length >= 2;
+  const firstRemote = items.findIndex((it) => it.kind === "anilist");
+  const showRecentBar = !query && recent.length > 0;
+  const recentHeadingId = `${listId}-group-recent`;
 
-  // Section labels render before the first item of each group.
-  const firstOf = (kind: Item["kind"]) => items.findIndex((it) => it.kind === kind);
-  const labels: Record<number, ReactNode> = {};
-  if (firstOf("recent") >= 0) {
-    labels[firstOf("recent")] = (
-      <SectionLabel
-        action={
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              setRecent([]);
-              saveRecent([]);
-            }}
-            className="text-[11px] font-medium normal-case tracking-normal text-text-muted transition-colors hover:text-text"
-          >
-            Clear
-          </button>
-        }
-      >
-        Recent
-      </SectionLabel>
-    );
-  }
-  const firstIn = (section: string) => items.findIndex((it) => it.kind === "goto" && it.section === section);
-  if (firstIn("jump") >= 0) labels[firstIn("jump")] = <SectionLabel>Jump to</SectionLabel>;
-  if (firstOf("list") >= 0) labels[firstOf("list")] = <SectionLabel>On your list</SectionLabel>;
-  if (firstIn("filter") >= 0) labels[firstIn("filter")] = <SectionLabel>Categories &amp; filters</SectionLabel>;
-  if (firstIn("page") >= 0) labels[firstIn("page")] = <SectionLabel>Go to</SectionLabel>;
-  const firstRemote = firstOf("anilist");
-  if (firstRemote >= 0) labels[firstRemote] = <SectionLabel>From AniList</SectionLabel>;
+  const showSearchingNotice = Boolean(query && firstRemote < 0 && searching);
+  const showErrorNotice = Boolean(query && firstRemote < 0 && !searching && remote.isError);
+  const liveMessage =
+    showPanel && showSearchingNotice
+      ? "Searching AniList…"
+      : showPanel && showErrorNotice
+        ? "Couldn't reach AniList — showing your list only."
+        : statusNote;
+
+  // Group contiguous items by section so role="listbox" owns only role="group" and role="option".
+  type ItemGroup =
+    | { groupId: string; label: string; externalLabelId?: string; entries: { item: Item; index: number }[] }
+    | { groupId: null; entries: { item: Item; index: number }[] };
+
+  const groups = useMemo((): ItemGroup[] => {
+    const out: ItemGroup[] = [];
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
+      let meta: { groupId: string; label: string; externalLabelId?: string } | null = null;
+      if (item.kind === "recent") meta = { groupId: "recent", label: "Recent", externalLabelId: recentHeadingId };
+      else if (item.kind === "goto" && item.section === "jump") meta = { groupId: "jump", label: "Jump to" };
+      else if (item.kind === "list") meta = { groupId: "list", label: "On your list" };
+      else if (item.kind === "goto" && item.section === "filter") meta = { groupId: "filter", label: "Categories & filters" };
+      else if (item.kind === "goto" && item.section === "page") meta = { groupId: "page", label: "Go to" };
+      else if (item.kind === "anilist") meta = { groupId: "anilist", label: "From AniList" };
+
+      const prev = out[out.length - 1];
+      if (!meta) {
+        if (prev && prev.groupId === null) prev.entries.push({ item, index });
+        else out.push({ groupId: null, entries: [{ item, index }] });
+      } else if (prev && prev.groupId === meta.groupId) {
+        prev.entries.push({ item, index });
+      } else {
+        out.push({ ...meta, entries: [{ item, index }] });
+      }
+    }
+    return out;
+  }, [items, recentHeadingId]);
 
   const attached = showPanel && !compact;
 
   return (
     // Widens while focused, so the open palette has room; the toolbar column keeps it centred.
     <div
+      ref={containerRef}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setOpen(false);
+          setStatusNote("");
+        }
+      }}
       className={cn(
         "relative mx-auto w-full min-w-0 transition-[max-width] duration-200 ease-[var(--ease-fluid)]",
         compact ? "" : "max-w-[26rem] focus-within:max-w-[36rem]",
       )}
     >
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {liveMessage}
+      </div>
       <label className="relative block">
         <span className="sr-only">Search anime</span>
         <Search
@@ -369,10 +408,10 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
           value={q}
           onChange={(e) => {
             setQ(e.target.value);
+            setStatusNote("");
             setOpen(true);
           }}
           onFocus={() => setOpen(true)}
-          onBlur={() => setOpen(false)}
           onKeyDown={onKeyDown}
           placeholder="Search anime"
           role="combobox"
@@ -384,7 +423,7 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
           autoComplete="off"
           className={cn(
             "h-9 w-full border border-border-control bg-surface pl-9 text-[13px] pointer-coarse:h-11 text-text transition-[background-color,border-color,border-radius] duration-150 placeholder:text-text-muted",
-            "hover:bg-surface-hover focus:bg-surface focus:outline-none focus-visible:outline-none",
+            "hover:bg-surface-hover focus:bg-surface",
             attached ? "rounded-t-lg rounded-b-none border-border-control" : "rounded-lg focus:border-text-muted",
             compact ? "pr-9" : "pr-20",
           )}
@@ -395,7 +434,11 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setQ("")}
+              onClick={() => {
+                setQ("");
+                setStatusNote("");
+                inputRef.current?.focus();
+              }}
               className="flex size-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-active hover:text-text pointer-coarse:size-9"
               aria-label="Clear search"
             >
@@ -413,7 +456,11 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
 
       {showPanel ? (
         <div
-          onMouseDown={(e) => e.preventDefault()}
+          onMouseDown={(e) => {
+            if (!(e.target instanceof Element && e.target.closest("button"))) {
+              e.preventDefault();
+            }
+          }}
           className={cn(
             "z-50 overflow-hidden border border-border bg-surface shadow-2xl shadow-black/50",
             // Phone: a full-screen overlay between the toolbar and the tab bar
@@ -423,35 +470,78 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
               : "absolute inset-x-0 top-full -mt-px rounded-b-lg border-t-border/60 border-x-text-muted/30 border-b-text-muted/30",
           )}
         >
-          <ul
+          {showRecentBar ? (
+            <div className="flex items-center justify-between border-b border-border/60 px-4 py-2">
+              <span id={recentHeadingId} className="toki-section-title">
+                Recent
+              </span>
+              <button
+                type="button"
+                onClick={clearRecent}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setOpen(false);
+                    inputRef.current?.focus();
+                  }
+                }}
+                aria-label="Clear recent searches"
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text"
+              >
+                Clear
+              </button>
+            </div>
+          ) : null}
+          <div
             id={listId}
             role="listbox"
             aria-label="Search results"
             className={cn("overflow-y-auto overscroll-contain p-1.5", compact ? "min-h-0 flex-1" : "max-h-[min(32rem,70vh)]")}
           >
-            {items.map((item, i) => (
-              <li key={itemKey(item)}>
-                {labels[i]}
-                <Option
-                  id={optionId(i)}
-                  item={item}
-                  query={query}
-                  active={i === activeIndex}
-                  onHover={() => setActive(i)}
-                  onChoose={() => choose(item)}
-                />
-              </li>
-            ))}
-            {query && firstRemote < 0 && searching ? (
-              <li className="flex items-center gap-2 px-2.5 py-2.5 text-xs text-text-muted">
-                <Loader2 className="size-3.5 animate-spin" aria-hidden />
-                Searching AniList…
-              </li>
-            ) : null}
-            {query && firstRemote < 0 && !searching && remote.isError ? (
-              <li className="px-2.5 py-2.5 text-xs text-text-muted">Couldn't reach AniList — showing your list only.</li>
-            ) : null}
-          </ul>
+            {groups.map((group) => {
+              if (group.groupId === null) {
+                return group.entries.map(({ item, index }) => (
+                  <Option
+                    key={itemKey(item)}
+                    id={optionId(index)}
+                    item={item}
+                    query={query}
+                    active={index === activeIndex}
+                    onHover={() => setActive(index)}
+                    onChoose={() => choose(item)}
+                  />
+                ));
+              }
+              const headingId = group.externalLabelId ?? `${listId}-group-${group.groupId}`;
+              return (
+                <div key={group.groupId} role="group" aria-labelledby={headingId}>
+                  {group.externalLabelId ? null : <SectionLabel id={headingId}>{group.label}</SectionLabel>}
+                  {group.entries.map(({ item, index }) => (
+                    <Option
+                      key={itemKey(item)}
+                      id={optionId(index)}
+                      item={item}
+                      query={query}
+                      active={index === activeIndex}
+                      onHover={() => setActive(index)}
+                      onChoose={() => choose(item)}
+                    />
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+          {showSearchingNotice ? (
+            <div aria-hidden="true" className="flex items-center gap-2 border-t border-border/60 px-4 py-2.5 text-xs text-text-secondary">
+              <Loader2 className="size-3.5 animate-spin" aria-hidden />
+              Searching AniList…
+            </div>
+          ) : null}
+          {showErrorNotice ? (
+            <div aria-hidden="true" className="border-t border-border/60 px-4 py-2.5 text-xs text-text-secondary">
+              Couldn't reach AniList — showing your list only.
+            </div>
+          ) : null}
           {compact ? null : (
             <div className="flex items-center gap-4 border-t border-border bg-bg/40 px-3 py-2 text-[11px] text-text-muted">
               <span className="flex items-center gap-1.5">
@@ -486,11 +576,10 @@ function Key({ children }: { children: ReactNode }) {
   );
 }
 
-function SectionLabel({ children, action }: { children: ReactNode; action?: ReactNode }) {
+function SectionLabel({ id, children }: { id: string; children: ReactNode }) {
   return (
-    <div className="flex items-center justify-between px-2.5 pb-1 pt-2.5" role="presentation">
+    <div id={id} className="flex items-center justify-between px-2.5 pb-1 pt-2.5" role="presentation">
       <span className="toki-section-title">{children}</span>
-      {action}
     </div>
   );
 }
@@ -554,11 +643,16 @@ function Option({
               <span className="block truncate text-text">
                 {item.section === "jump" ? item.label : <Highlight text={item.label} query={query} />}
               </span>
-              {item.description ? <span className="mt-0.5 block truncate text-xs text-text-muted">{item.description}</span> : null}
+              {item.description ? (
+                <span className={cn("mt-0.5 block truncate text-xs", active ? "text-text-secondary" : "text-text-muted")}>
+                  {item.description}
+                </span>
+              ) : null}
             </span>
             <span
               className={cn(
-                "shrink-0 text-[11px] text-text-muted",
+                "shrink-0 text-[11px]",
+                active ? "text-text-secondary" : "text-text-muted",
                 item.section !== "jump" && "rounded-md border border-border px-1.5 py-0.5",
               )}
             >
@@ -593,7 +687,9 @@ function Option({
         <div className="truncate text-[13px] font-medium text-text">
           <Highlight text={mediaDisplayTitle(m)} query={query} />
         </div>
-        <div className="mt-0.5 truncate text-xs text-text-muted">{meta.join(" · ") || "Anime"}</div>
+        <div className={cn("mt-0.5 truncate text-xs", active ? "text-text-secondary" : "text-text-muted")}>
+          {meta.join(" · ") || "Anime"}
+        </div>
       </div>
       {e ? (
         <span className="shrink-0 rounded-md bg-bg/60 px-2 py-1 text-[11px]">
