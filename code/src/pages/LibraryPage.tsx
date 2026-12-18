@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
@@ -22,6 +22,7 @@ import {
 } from "@/components/anime";
 import { MarkWatchedButton, canMarkNext } from "@/components/MarkWatched";
 import { OfflineNotice } from "@/components/OfflineNotice";
+import { Rise } from "@/components/Rise";
 import { SectionHeading, Shelf } from "@/components/Shelf";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
@@ -211,7 +212,7 @@ export function LibraryPage() {
         ) : view === "list" ? (
           <div className="space-y-8">
             {sections.map((sec, i) => (
-              <Rise key={sec.status} i={i}>
+              <Rise key={sec.status} i={i} cap={6}>
                 <section className="space-y-3" aria-label={statusLabel(sec.status)}>
                   {!status ? <SectionHeading title={statusLabel(sec.status)} count={sec.entries.length} /> : null}
                   <ListView
@@ -229,7 +230,7 @@ export function LibraryPage() {
         ) : (
           <div className="space-y-10">
             {gridGroups.map((g, i) => (
-              <Rise key={g.key} i={i}>
+              <Rise key={g.key} i={i} cap={6}>
                 <section className="space-y-4" aria-label={g.title}>
                   {gridGroups.length > 1 || !status ? (
                     <SectionHeading title={g.title} count={g.entries.length} subtitle={g.subtitle} />
@@ -241,14 +242,6 @@ export function LibraryPage() {
           </div>
         )}
       </div>
-    </div>
-  );
-}
-
-function Rise({ i, children }: { i: number; children: ReactNode }) {
-  return (
-    <div className="toki-rise" style={{ "--i": Math.min(i, 6) } as CSSProperties}>
-      {children}
     </div>
   );
 }
@@ -306,7 +299,7 @@ function LibraryHeader({
             disabled={syncing}
             aria-label="Sync with AniList"
             title="Sync with AniList"
-            className="flex size-8 pointer-coarse:size-11 items-center justify-center rounded-md border border-border text-text-secondary transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-60"
+            className="flex size-8 pointer-coarse:size-11 items-center justify-center rounded-md border border-border-control text-text-secondary transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-60"
           >
             <RefreshCw className={cn("size-3.5", syncing && "animate-spin")} aria-hidden />
           </button>
@@ -367,7 +360,7 @@ function Toolbar({
               onChange={(e) => onFilter(e.target.value)}
               onKeyDown={(e) => e.key === "Escape" && onFilter("")}
               placeholder="Filter your library"
-              className="h-8 w-full rounded-md border border-border bg-surface pl-8 pr-7 text-[13px] text-text placeholder:text-text-muted pointer-coarse:h-11 sm:w-52"
+              className="h-8 w-full rounded-md border border-border-control bg-surface pl-8 pr-7 text-[13px] text-text placeholder:text-text-muted pointer-coarse:h-11 sm:w-52"
             />
             {filter ? (
               <button
@@ -386,7 +379,7 @@ function Toolbar({
             <select
               value={sort}
               onChange={(e) => onSort(e.target.value as SortKey)}
-              className="h-8 w-full appearance-none rounded-md border border-border bg-surface pl-2.5 pr-7 text-[13px] text-text pointer-coarse:h-11"
+              className="h-8 w-full appearance-none rounded-md border border-border-control bg-surface pl-2.5 pr-7 text-[13px] text-text pointer-coarse:h-11"
             >
               {SORTS.map((s) => (
                 <option key={s.key} value={s.key}>
@@ -397,7 +390,7 @@ function Toolbar({
             <ChevronDown className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-text-muted" aria-hidden />
           </label>
 
-          <div className="flex rounded-md border border-border bg-surface p-0.5" role="radiogroup" aria-label="View">
+          <div className="flex rounded-md border border-border-control bg-surface p-0.5" role="radiogroup" aria-label="View">
             {(
               [
                 ["grid", LayoutGrid, "Grid"],
@@ -453,7 +446,7 @@ function StatusTab({
       )}
     >
       {label}
-      <span className={cn("text-xs tabular-nums", active ? "text-accent/80" : "text-text-muted")}>{count}</span>
+      <span className={cn("text-xs tabular-nums", active ? "text-accent" : "text-text-muted")}>{count}</span>
     </button>
   );
 }
@@ -487,7 +480,7 @@ function Overview({
   return (
     <div className="space-y-10">
       {sections.map((sec, i) => (
-        <Rise key={sec.status} i={i}>
+        <Rise key={sec.status} i={i} cap={6}>
           <Shelf
             title={statusLabel(sec.status)}
             count={sec.entries.length}

@@ -11,6 +11,15 @@ npm run dev          # browser-only preview at http://localhost:1420 (no player,
 npm run build        # typecheck + production frontend build
 ```
 
+Check the frontend from `code/`:
+
+```bash
+bunx tsc --noEmit
+bun run test
+```
+
+The test command runs Node's test runner with a shared loader for `@/` imports and `import.meta.env`. TypeScript checks both `src/` and `tests/`.
+
 Rust tests (from `src-tauri/`):
 
 ```bash
