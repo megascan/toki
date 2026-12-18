@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import ts from "typescript";
 
 const SRC_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
 
@@ -45,6 +46,23 @@ export async function resolve(specifier, context, nextResolve) {
 }
 
 export async function load(url, context, nextLoad) {
+  if (url.startsWith("file:") && url.endsWith(".tsx")) {
+    const filePath = fileURLToPath(url);
+    const raw = (await readFile(filePath, "utf8")).replaceAll("import.meta.env", "(import.meta.env ?? {})");
+    const transpiled = ts.transpileModule(raw, {
+      fileName: filePath,
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+      },
+    });
+    return {
+      format: "module",
+      source: transpiled.outputText,
+      shortCircuit: true,
+    };
+  }
   if (url.startsWith("file:") && (url.endsWith(".ts") || url.endsWith(".mts"))) {
     const raw = await readFile(fileURLToPath(url), "utf8");
     const patched = raw.replaceAll("import.meta.env", "(import.meta.env ?? {})");

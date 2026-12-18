@@ -98,6 +98,8 @@ export async function runScan(input: {
   onPhase?: (phase: ScanPhase) => void;
   /** Shows embedded so far while the taste model reads new synopses. */
   onProgress?: (p: Progress) => void;
+  /** Optional override for taste-model ranking (used in tests/benchmarks). */
+  rankModel?: typeof rankByTasteModel;
 }): Promise<ScanRecord> {
   const startedAt = Math.floor(Date.now() / 1000);
   const { settings, pickedIds } = await loadDiscover(input.userId);
@@ -126,6 +128,15 @@ export async function runScan(input: {
 
   try {
     input.onPhase?.("taste");
+    // Candidates depend only on settings, so start them alongside taste fetching.
+    const candidatesPromise = fetchCandidates(input.token, {
+      includeAdult: settings.includeAdult,
+      lookbackDays: settings.lookbackDays,
+    });
+    // Attach a rejection handler so an early return on empty profile (or taste failure)
+    // never triggers an unhandled promise rejection.
+    candidatesPromise.catch(() => {});
+
     const taste = input.localEntries
       ? await localTasteList(input.localEntries)
       : await fetchTasteList(input.token!, input.userId);
@@ -148,17 +159,23 @@ export async function runScan(input: {
       });
     }
 
-    input.onPhase?.("candidates");
-    const candidates = await fetchCandidates(input.token, {
+    // Genre standouts only depend on `taste` and `settings.includeAdult`, so start
+    // fetching them as soon as `taste` resolves to overlap with ranking.
+    const exploreGenres = pickExploreGenres(genreShares(taste), { includeAdult: settings.includeAdult });
+    const standoutsPromise = fetchGenreStandouts(input.token, exploreGenres, {
       includeAdult: settings.includeAdult,
-      lookbackDays: settings.lookbackDays,
     });
+    standoutsPromise.catch(() => {});
+
+    input.onPhase?.("candidates");
+    const candidates = await candidatesPromise;
 
     // Only formats the user watches (Settings → Watching preferences).
     const wanted = candidates.filter((m) => formatAllowed(m.format));
     const rankOptions = { minTagRank: settings.minTagRank, excludeIds };
     input.onPhase?.("learning");
-    const blended = await rankByTasteModel(taste, wanted, profile, rankOptions, (p) => input.onProgress?.(p));
+    const ranker = input.rankModel ?? rankByTasteModel;
+    const blended = await ranker(taste, wanted, profile, rankOptions, (p) => input.onProgress?.(p));
     input.onPhase?.("ranking");
     const top: Array<Scored<CandidateMedia> & { because?: Because | null }> =
       blended ?? rankCandidates(wanted, profile, rankOptions);
@@ -176,10 +193,7 @@ export async function runScan(input: {
 
     // Outside your usual: the scan's pool plus standouts from a few genres you
     // rarely watch, minus anything listed or just picked.
-    const exploreGenres = pickExploreGenres(genreShares(taste), { includeAdult: settings.includeAdult });
-    const standouts = await fetchGenreStandouts(input.token, exploreGenres, {
-      includeAdult: settings.includeAdult,
-    });
+    const standouts = await standoutsPromise;
     const pool = new Map<number, CandidateMedia>();
     for (const m of [...wanted, ...standouts.filter((s) => formatAllowed(s.format))]) pool.set(m.id, m);
     const explore: ExplorePick[] = exploreCandidates([...pool.values()], taste, {

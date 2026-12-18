@@ -357,17 +357,18 @@ export async function importMediaListEntry(token: string, input: ImportListInput
  */
 export async function fetchMediaSummaries(ids: number[], by: "anilist" | "mal" = "anilist"): Promise<Media[]> {
   const unique = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
-  const out: Media[] = [];
-  for (let i = 0; i < unique.length; i += 50) {
-    const chunk = unique.slice(i, i + 50);
-    const data = await anilistRequest<{ Page: { media: Media[] } }>(
-      MEDIA_BY_IDS_QUERY,
-      by === "mal" ? { malIds: chunk } : { ids: chunk },
-      null,
-    );
-    out.push(...(data.Page.media ?? []));
-  }
-  return out;
+  const chunks: number[][] = [];
+  for (let i = 0; i < unique.length; i += 50) chunks.push(unique.slice(i, i + 50));
+  const pages = await Promise.all(
+    chunks.map((chunk) =>
+      anilistRequest<{ Page: { media: Media[] } }>(
+        MEDIA_BY_IDS_QUERY,
+        by === "mal" ? { malIds: chunk } : { ids: chunk },
+        null,
+      ),
+    ),
+  );
+  return pages.flatMap((data) => data.Page.media ?? []);
 }
 
 /** Only allow canonical https://anilist.co URLs (no credentials, non-default ports, or foreign origins). */
