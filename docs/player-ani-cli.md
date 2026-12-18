@@ -238,6 +238,8 @@ If the source lacks the tier, ani-cli falls back (often to best). Surface a toas
 - Do not write stream URLs to SQLite, analytics, or crash reports.
 - Redact URLs from verbose logs in release builds.
 - Shell-out with argv array (no `shell: true` string concat of query).
+- Before launching ani-cli, Toki validates the title query and quality. Quality accepts `best`, `worst`, or a numeric resolution with an optional `p` suffix.
+- The second-instance argument log strips URL credentials, queries and fragments. The original deep link still reaches the app.
 - Watch together still does not share stream URLs between peers.
 
 ## Platform notes
