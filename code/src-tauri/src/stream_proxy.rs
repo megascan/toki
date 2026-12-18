@@ -8,27 +8,36 @@
 //! http(s) host, with permissive CORS) while a stream is playing.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use url::Url;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+/// Maximum concurrent proxy sessions across desktop and paired LAN devices.
+pub(crate) const MAX_SESSIONS: usize = 16;
+/// Idle sessions without any playlist/segment requests are evicted after this TTL.
+pub(crate) const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionOwner {
+    Desktop,
+    Profile(u64),
+}
 
 #[derive(Debug)]
-pub struct ProxySession {
-    pub port: u16,
-    token: String,
-    referrer: String,
+struct LoopbackServer {
+    port: u16,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
-impl Drop for ProxySession {
+impl Drop for LoopbackServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         // Wake the server with a local request so accept unblocks promptly.
@@ -41,9 +50,49 @@ impl Drop for ProxySession {
     }
 }
 
-static PROXY: Mutex<Option<ProxySession>> = Mutex::new(None);
+#[derive(Debug)]
+pub struct ProxySession {
+    owner: SessionOwner,
+    token: String,
+    referrer: String,
+    last_activity: Arc<Mutex<Instant>>,
+    _listener: Option<LoopbackServer>,
+}
 
-/// Tests that start a stream share PROXY; they take this to run one at a time.
+impl ProxySession {
+    fn touch(&self, now: Instant) {
+        if let Ok(mut ts) = self.last_activity.lock() {
+            *ts = now;
+        }
+    }
+
+    fn last_used(&self) -> Instant {
+        self.last_activity
+            .lock()
+            .map(|ts| *ts)
+            .unwrap_or_else(|e| *e.into_inner())
+    }
+}
+
+static SESSIONS: Mutex<Option<HashMap<String, ProxySession>>> = Mutex::new(None);
+
+fn evict_idle_locked(
+    sessions: &mut HashMap<String, ProxySession>,
+    now: Instant,
+    ttl: Duration,
+) -> Vec<ProxySession> {
+    let expired: Vec<String> = sessions
+        .iter()
+        .filter(|(_, s)| now.saturating_duration_since(s.last_used()) >= ttl)
+        .map(|(k, _)| k.clone())
+        .collect();
+    expired
+        .into_iter()
+        .filter_map(|k| sessions.remove(&k))
+        .collect()
+}
+
+/// Tests that start a stream share SESSIONS; they take this to run one at a time.
 #[cfg(test)]
 pub static TEST_STREAM: Mutex<()> = Mutex::new(());
 
@@ -457,13 +506,33 @@ fn handle_one(request: tiny_http::Request, token: &str, referrer: &str, base: &s
     respond(request, reply(&url_path, token, referrer, base));
 }
 
-/// The current stream, served through the LAN server (server.rs) instead of
-/// the loopback port. `path` is what followed the server's `/p` prefix.
+/// Serve a proxied stream through the LAN server (server.rs) instead of the
+/// loopback port. `path` is what followed the server's `/p` prefix, starting
+/// with `/<token>/...`.
 pub fn lan_reply(path: &str, base: &str) -> Reply {
-    let session = PROXY
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| (s.token.clone(), s.referrer.clone())));
+    let token_seg = path
+        .strip_prefix('/')
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    if token_seg.is_empty() {
+        return Reply::text(404, "no stream playing");
+    }
+
+    let now = Instant::now();
+    let (session, evicted) = {
+        let Ok(mut guard) = SESSIONS.lock() else {
+            return Reply::text(500, "proxy lock poisoned");
+        };
+        let sessions = guard.get_or_insert_with(HashMap::new);
+        let evicted = evict_idle_locked(sessions, now, SESSION_IDLE_TTL);
+        let found = sessions.get(token_seg).map(|s| {
+            s.touch(now);
+            (s.token.clone(), s.referrer.clone())
+        });
+        (found, evicted)
+    };
+    drop(evicted);
+
     match session {
         Some((token, referrer)) => reply(path, &token, &referrer, base),
         None => Reply::text(404, "no stream playing"),
@@ -485,8 +554,27 @@ fn add_cors<R: std::io::Read>(response: &mut Response<R>) {
     }
 }
 
-/// Start (or replace) the proxy for this stream. Returns playlist URL on localhost.
+/// Start (or replace) the desktop loopback proxy for this stream.
 pub fn start_proxy(
+    stream_url: &str,
+    audio_url: Option<&str>,
+    referrer: Option<&str>,
+    subtitle_url: Option<&str>,
+) -> Result<(String, Option<String>, u16), String> {
+    start_proxy_for(
+        SessionOwner::Desktop,
+        stream_url,
+        audio_url,
+        referrer,
+        subtitle_url,
+    )
+}
+
+/// Start (or replace) a proxy session scoped to `owner`. Desktop sessions bind
+/// an ephemeral loopback listener; LAN profile sessions are served through
+/// `lan_reply` on the LAN server without opening an extra loopback listener.
+pub fn start_proxy_for(
+    owner: SessionOwner,
     stream_url: &str,
     audio_url: Option<&str>,
     referrer: Option<&str>,
@@ -497,40 +585,63 @@ pub fn start_proxy(
         return Err("Invalid stream URL".into());
     }
     let referrer = referrer.unwrap_or("").trim().to_string();
-
-    // Bind ephemeral port on loopback only.
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .map_err(|e| format!("bind proxy: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("proxy addr: {e}"))?
-        .port();
-    // tiny_http needs ownership of the listener via from_listener
-    let server = Server::from_listener(listener, None).map_err(|e| format!("proxy server: {e}"))?;
-
     let token = session_token()?;
+    let now = Instant::now();
+    let last_activity = Arc::new(Mutex::new(now));
+
+    let (port, listener) = if owner == SessionOwner::Desktop {
+        // Bind ephemeral port on loopback only.
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map_err(|e| format!("bind proxy: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("proxy addr: {e}"))?
+            .port();
+        // tiny_http needs ownership of the listener via from_listener
+        let server =
+            Server::from_listener(listener, None).map_err(|e| format!("proxy server: {e}"))?;
+
+        let base = format!("http://127.0.0.1:{port}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let referrer_t = referrer.clone();
+        let token_t = token.clone();
+        let activity_t = Arc::clone(&last_activity);
+
+        let join = thread::Builder::new()
+            .name("toki-stream-proxy".into())
+            .spawn(move || {
+                // tiny_http recv blocks; check stop between requests.
+                while !stop_t.load(Ordering::SeqCst) {
+                    // recv_timeout yields Ok(None) on timeout; errors are transient.
+                    if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(500)) {
+                        if let Ok(mut ts) = activity_t.lock() {
+                            *ts = Instant::now();
+                        }
+                        handle_one(req, &token_t, &referrer_t, &base, &stop_t);
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn proxy thread: {e}"))?;
+
+        (
+            port,
+            Some(LoopbackServer {
+                port,
+                stop,
+                join: Some(join),
+            }),
+        )
+    } else {
+        (0, None)
+    };
+
     let base = format!("http://127.0.0.1:{port}");
     let origin = format!("{base}/{token}");
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_t = Arc::clone(&stop);
-    let referrer_t = referrer.clone();
-    let token_t = token.clone();
-
-    let join = thread::Builder::new()
-        .name("toki-stream-proxy".into())
-        .spawn(move || {
-            // tiny_http recv blocks; check stop between requests.
-            while !stop_t.load(Ordering::SeqCst) {
-                // recv_timeout yields Ok(None) on timeout; errors are transient.
-                if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(500)) {
-                    handle_one(req, &token_t, &referrer_t, &base, &stop_t);
-                }
-            }
-        })
-        .map_err(|e| format!("spawn proxy thread: {e}"))?;
-
-    let audio_url = audio_url.map(str::trim).filter(|a| a.starts_with("http://") || a.starts_with("https://"));
+    let audio_url = audio_url
+        .map(str::trim)
+        .filter(|a| a.starts_with("http://") || a.starts_with("https://"));
     let playlist_url = match audio_url {
         Some(a) => format!("{origin}{}", master_path_for(stream_url, a)),
         None => format!("{origin}{}", proxy_path_for(stream_url)),
@@ -545,32 +656,94 @@ pub fn start_proxy(
     });
 
     let session = ProxySession {
-        port,
-        token,
+        owner,
+        token: token.clone(),
         referrer,
-        stop,
-        join: Some(join),
+        last_activity,
+        _listener: listener,
     };
 
-    let mut slot = PROXY.lock().map_err(|_| "proxy lock poisoned")?;
-    // Drop previous session (stops thread).
-    *slot = Some(session);
+    let removed = {
+        let mut guard = SESSIONS.lock().map_err(|_| "proxy lock poisoned")?;
+        let sessions = guard.get_or_insert_with(HashMap::new);
+        let mut removed = evict_idle_locked(sessions, now, SESSION_IDLE_TTL);
+
+        // Replace only this owner's prior session; never disturb other owners.
+        let same_owner: Vec<String> = sessions
+            .iter()
+            .filter(|(_, s)| s.owner == owner)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in same_owner {
+            if let Some(old) = sessions.remove(&k) {
+                removed.push(old);
+            }
+        }
+
+        // Enforce concurrent session cap by evicting least-recently-used sessions.
+        while sessions.len() >= MAX_SESSIONS {
+            let oldest_key = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.last_used())
+                .map(|(k, _)| k.clone());
+            let Some(k) = oldest_key else { break };
+            if let Some(old) = sessions.remove(&k) {
+                removed.push(old);
+            }
+        }
+
+        sessions.insert(token, session);
+        removed
+    };
+    // Drop replaced/evicted sessions outside the mutex lock.
+    drop(removed);
 
     Ok((playlist_url, subtitle_path, port))
 }
 
 pub fn stop_proxy() {
-    if let Ok(mut slot) = PROXY.lock() {
-        *slot = None;
-    }
+    stop_proxy_for(SessionOwner::Desktop);
+}
+
+pub fn stop_proxy_for(owner: SessionOwner) {
+    let removed = {
+        let Ok(mut guard) = SESSIONS.lock() else {
+            return;
+        };
+        let Some(sessions) = guard.as_mut() else {
+            return;
+        };
+        let keys: Vec<String> = sessions
+            .iter()
+            .filter(|(_, s)| s.owner == owner)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| sessions.remove(&k))
+            .collect::<Vec<_>>()
+    };
+    drop(removed);
 }
 
 pub fn proxy_active() -> bool {
-    PROXY
-        .lock()
-        .ok()
-        .map(|g| g.is_some())
-        .unwrap_or(false)
+    proxy_active_for(SessionOwner::Desktop)
+}
+
+pub fn proxy_active_for(owner: SessionOwner) -> bool {
+    let now = Instant::now();
+    let (active, evicted) = {
+        let Ok(mut guard) = SESSIONS.lock() else {
+            return false;
+        };
+        let Some(sessions) = guard.as_mut() else {
+            return false;
+        };
+        let evicted = evict_idle_locked(sessions, now, SESSION_IDLE_TTL);
+        let active = sessions.values().any(|s| s.owner == owner);
+        (active, evicted)
+    };
+    drop(evicted);
+    active
 }
 
 #[cfg(test)]
@@ -656,6 +829,113 @@ mod tests {
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
         stop_proxy();
+    }
+
+    #[test]
+    fn isolates_sessions_per_owner_and_token() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut guard) = SESSIONS.lock() {
+            if let Some(m) = guard.as_mut() {
+                m.clear();
+            }
+        }
+
+        let cdn = Server::http("127.0.0.1:0").unwrap();
+        let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        thread::spawn(move || {
+            for req in cdn.incoming_requests() {
+                let body = if req.url().contains("a.m3u8") {
+                    "#EXTM3U\n#EXTINF:4,\nseg_a.ts\n"
+                } else if req.url().contains("b.m3u8") {
+                    "#EXTM3U\n#EXTINF:4,\nseg_b.ts\n"
+                } else {
+                    "OK"
+                };
+                let _ = req.respond(Response::from_string(body));
+            }
+        });
+
+        let (pl_a, _, _) = start_proxy_for(
+            SessionOwner::Profile(1),
+            &format!("http://127.0.0.1:{cdn_port}/a.m3u8"),
+            None,
+            None,
+            None,
+        )
+        .expect("start A");
+        let (pl_b, _, _) = start_proxy_for(
+            SessionOwner::Profile(2),
+            &format!("http://127.0.0.1:{cdn_port}/b.m3u8"),
+            None,
+            None,
+            None,
+        )
+        .expect("start B");
+
+        assert!(proxy_active_for(SessionOwner::Profile(1)));
+        assert!(proxy_active_for(SessionOwner::Profile(2)));
+        assert!(!proxy_active_for(SessionOwner::Desktop));
+
+        let path_a = pl_a.strip_prefix("http://127.0.0.1:0").unwrap();
+        let path_b = pl_b.strip_prefix("http://127.0.0.1:0").unwrap();
+        assert_eq!(lan_reply(path_a, "http://host/p").status, 200);
+        assert_eq!(lan_reply(path_b, "http://host/p").status, 200);
+
+        stop_proxy_for(SessionOwner::Profile(1));
+        assert!(!proxy_active_for(SessionOwner::Profile(1)));
+        assert!(proxy_active_for(SessionOwner::Profile(2)));
+        assert_eq!(lan_reply(path_a, "http://host/p").status, 404);
+        assert_eq!(lan_reply(path_b, "http://host/p").status, 200);
+
+        stop_proxy_for(SessionOwner::Profile(2));
+    }
+
+    #[test]
+    fn evicts_idle_sessions_and_enforces_session_cap() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut guard) = SESSIONS.lock() {
+            if let Some(m) = guard.as_mut() {
+                m.clear();
+            }
+        }
+
+        // Start more sessions than MAX_SESSIONS across distinct profile owners.
+        for id in 1..=(MAX_SESSIONS as u64 + 3) {
+            let _ = start_proxy_for(
+                SessionOwner::Profile(id),
+                &format!("https://example.invalid/p/{id}/index.m3u8"),
+                None,
+                None,
+                None,
+            )
+            .expect("start");
+        }
+        {
+            let guard = SESSIONS.lock().unwrap();
+            let count = guard.as_ref().map(HashMap::len).unwrap_or(0);
+            assert!(count <= MAX_SESSIONS, "session count {count} exceeded cap {MAX_SESSIONS}");
+        }
+
+        // Simulate an idle session past SESSION_IDLE_TTL and verify eviction.
+        let target_owner = SessionOwner::Profile(MAX_SESSIONS as u64 + 3);
+        assert!(proxy_active_for(target_owner));
+        {
+            let guard = SESSIONS.lock().unwrap();
+            let sessions = guard.as_ref().unwrap();
+            let expired_ts = Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(5);
+            for s in sessions.values() {
+                if s.owner == target_owner {
+                    s.touch(expired_ts);
+                }
+            }
+        }
+        assert!(!proxy_active_for(target_owner), "idle session should be evicted");
+
+        if let Ok(mut guard) = SESSIONS.lock() {
+            if let Some(m) = guard.as_mut() {
+                m.clear();
+            }
+        }
     }
 }
 

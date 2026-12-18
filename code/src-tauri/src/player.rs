@@ -1505,6 +1505,32 @@ pub fn player_play_embedded(args: PlayArgs) -> Result<EmbeddedPlaySession, Strin
     })
 }
 
+/// Play from a paired LAN device: starts an isolated proxy session for `owner`
+/// without locking desktop `SESSION` or terminating desktop `mpv`.
+pub fn player_play_embedded_remote(
+    args: PlayArgs,
+    owner: crate::stream_proxy::SessionOwner,
+) -> Result<EmbeddedPlaySession, String> {
+    let url = args.url.trim();
+    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Invalid stream URL".into());
+    }
+
+    let (playlist_url, subtitle_url, port) = crate::stream_proxy::start_proxy_for(
+        owner,
+        url,
+        args.audio_url.as_deref(),
+        args.referrer.as_deref(),
+        args.subtitle_url.as_deref(),
+    )?;
+
+    Ok(EmbeddedPlaySession {
+        playlist_url,
+        subtitle_url,
+        port,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcArgs {
@@ -1606,6 +1632,45 @@ pub fn player_session_active() -> bool {
             }
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn test_install_dummy_mpv_session() {
+    let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    kill_session_locked(&mut slot);
+    #[cfg(unix)]
+    let child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dummy desktop session");
+    #[cfg(not(unix))]
+    let child = Command::new("cmd")
+        .args(["/C", "ping -n 60 127.0.0.1 >nul"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dummy desktop session");
+    let ipc_path = std::env::temp_dir().join(format!("toki-test-mpv-{}.sock", std::process::id()));
+    *slot = Some(LiveSession { child, ipc_path });
+}
+
+#[cfg(test)]
+pub(crate) fn test_mpv_session_alive() -> bool {
+    let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_mut() {
+        Some(s) => matches!(s.child.try_wait(), Ok(None)),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_mpv_session() {
+    let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    kill_session_locked(&mut slot);
 }
 
 #[cfg(test)]
