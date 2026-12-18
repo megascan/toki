@@ -2270,7 +2270,10 @@ https://ic.example/a/sub.jpeg
     #[test]
     fn validate_query_rejects_leading_dash_and_control_chars() {
         assert_eq!(validate_query("naruto").unwrap(), "naruto");
-        assert_eq!(validate_query("  Re:ZERO -Starting Life-  ").unwrap(), "Re:ZERO -Starting Life-");
+        assert_eq!(
+            validate_query("  Re:ZERO -Starting Life-  ").unwrap(),
+            "Re:ZERO -Starting Life-"
+        );
         assert_eq!(validate_query("86").unwrap(), "86");
 
         assert!(validate_query("").is_err());
@@ -2308,10 +2311,8 @@ https://ic.example/a/sub.jpeg
 
     #[test]
     fn player_resolve_blocks_cli_flag_injection_before_spawning() {
-        let dir = std::env::temp_dir().join(format!(
-            "toki-flag-injection-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("toki-flag-injection-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
