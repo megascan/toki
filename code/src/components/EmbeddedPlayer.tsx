@@ -29,6 +29,12 @@ import {
   X,
 } from "lucide-react";
 import { pickSegments, type SkipKind, type SkipSegment, type SkipTime } from "@/lib/player/aniskip";
+import {
+  createJassubRenderer,
+  isAssSubtitle,
+  rawSubtitleUrl,
+  type JassubHandle,
+} from "@/lib/player/subtitles";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
 import { PlaybackMenu, type PlaybackSettings } from "@/components/PlaybackMenu";
 import { webviewCanPlayStreams } from "@/lib/codecs";
@@ -214,6 +220,9 @@ export function EmbeddedPlayer({
   const touchUI = useMediaQuery(TOUCH_QUERY);
   const [compact, setCompact] = useState(false);
   const [pip, setPip] = useState(false);
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const [subtitleMode, setSubtitleMode] = useState<"none" | "loading" | "ass" | "vtt">("none");
+  const jassubRef = useRef<JassubHandle | null>(null);
   const { pauseOnBlur } = usePrefs();
   const [seekFlash, setSeekFlash] = useState<{ side: "left" | "right"; amount: number; key: number } | null>(
     null,
@@ -472,7 +481,16 @@ export function EmbeddedPlayer({
     };
     const onPipIn = () => setPip(true);
     const onPipOut = () => setPip(false);
-    const onPresentation = () => setPip((v as PipVideo).webkitPresentationMode === "picture-in-picture");
+    const onWebkitFsIn = () => setNativeFullscreen(true);
+    const onWebkitFsOut = () => {
+      setNativeFullscreen(false);
+      setFullscreen(false);
+    };
+    const onPresentation = () => {
+      const mode = (v as PipVideo).webkitPresentationMode;
+      setPip(mode === "picture-in-picture");
+      setNativeFullscreen(mode === "fullscreen");
+    };
     const events: [string, () => void][] = [
       ["play", onPlay],
       ["pause", sync],
@@ -493,6 +511,8 @@ export function EmbeddedPlayer({
       ["durationchange", syncSession],
       ["enterpictureinpicture", onPipIn],
       ["leavepictureinpicture", onPipOut],
+      ["webkitbeginfullscreen", onWebkitFsIn],
+      ["webkitendfullscreen", onWebkitFsOut],
       ["webkitpresentationmodechanged", onPresentation],
     ];
     events.forEach(([e, fn]) => v.addEventListener(e, fn));
@@ -584,12 +604,75 @@ export function EmbeddedPlayer({
     };
   }, [pauseOnBlur, pip]);
 
-  // ── Subtitles via <track> ─────────────────────────────────────────────────
+  // ── Subtitles: JASSUB (libass WASM) for ASS, native <track> WebVTT fallback ──
+  useEffect(() => {
+    const video = videoRef.current;
+    jassubRef.current?.destroy();
+    jassubRef.current = null;
+
+    if (!video || !subtitleUrl) {
+      setSubtitleMode("none");
+      return;
+    }
+
+    let cancelled = false;
+    const ac = new AbortController();
+    setSubtitleMode("loading");
+
+    void (async () => {
+      try {
+        const res = await fetch(rawSubtitleUrl(subtitleUrl), { signal: ac.signal });
+        if (!res.ok) throw new Error(`subtitle HTTP ${res.status}`);
+        const text = await res.text();
+        if (cancelled) return;
+        if (!isAssSubtitle(text)) {
+          setSubtitleMode("vtt");
+          return;
+        }
+        const handle = createJassubRenderer(video, text, () => {
+          if (cancelled) return;
+          if (jassubRef.current === handle) jassubRef.current = null;
+          setSubtitleMode("vtt");
+        });
+        jassubRef.current = handle;
+        await handle.ready;
+        if (cancelled) {
+          handle.destroy();
+          if (jassubRef.current === handle) jassubRef.current = null;
+          return;
+        }
+        if (jassubRef.current === handle) {
+          setSubtitleMode("ass");
+        }
+      } catch {
+        if (cancelled) return;
+        jassubRef.current?.destroy();
+        jassubRef.current = null;
+        setSubtitleMode("vtt");
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      ac.abort();
+      jassubRef.current?.destroy();
+      jassubRef.current = null;
+    };
+  }, [subtitleUrl, playlistUrl]);
+
+  // Native <track> is active for non-ASS tracks, JASSUB errors, PiP, or iOS native fullscreen
+  // (where an HTML canvas overlay cannot draw over the OS video surface).
+  const useNativeTrack = Boolean(subtitleUrl) && (subtitleMode === "vtt" || pip || nativeFullscreen);
+
+  useEffect(() => {
+    jassubRef.current?.setVisible(subsOn && !useNativeTrack);
+  }, [subsOn, useNativeTrack, subtitleMode]);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     video.querySelectorAll("track").forEach((t) => t.remove());
-    if (!subtitleUrl) return;
+    if (!subtitleUrl || !useNativeTrack) return;
 
     const track = document.createElement("track");
     track.kind = "subtitles";
@@ -599,14 +682,14 @@ export function EmbeddedPlayer({
     track.default = true;
     video.appendChild(track);
     return () => track.remove();
-  }, [subtitleUrl, playlistUrl]);
+  }, [subtitleUrl, playlistUrl, useNativeTrack]);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     const apply = () => {
       const t = video.textTracks[0];
-      if (t) t.mode = subsOn ? "showing" : "hidden";
+      if (t) t.mode = useNativeTrack && subsOn ? "showing" : "hidden";
     };
     apply();
     video.addEventListener("loadeddata", apply);
@@ -615,7 +698,7 @@ export function EmbeddedPlayer({
       video.removeEventListener("loadeddata", apply);
       video.textTracks.removeEventListener("addtrack", apply);
     };
-  }, [subsOn, subtitleUrl, playlistUrl]);
+  }, [subsOn, useNativeTrack, subtitleUrl, playlistUrl]);
 
   // ── Skip segments ─────────────────────────────────────────────────────────
   // Rounded so timeupdate jitter in `duration` doesn't re-pick every tick.
@@ -708,7 +791,15 @@ export function EmbeddedPlayer({
         // iPhone Safari has no element fullscreen; its native player is the only real one.
         const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
         if (v?.webkitEnterFullscreen) {
-          v.addEventListener("webkitendfullscreen", () => setFullscreen(false), { once: true });
+          setNativeFullscreen(true);
+          v.addEventListener(
+            "webkitendfullscreen",
+            () => {
+              setNativeFullscreen(false);
+              setFullscreen(false);
+            },
+            { once: true },
+          );
           v.webkitEnterFullscreen();
         }
       } else if (on) {
@@ -742,6 +833,8 @@ export function EmbeddedPlayer({
       if (el.matches(":popover-open")) el.hidePopover?.();
       el.removeAttribute("popover");
     }
+    const raf = window.requestAnimationFrame(() => jassubRef.current?.resize(true));
+    return () => window.cancelAnimationFrame(raf);
   }, [fullscreen]);
 
   const toggleFullscreen = useCallback(() => {
@@ -792,7 +885,10 @@ export function EmbeddedPlayer({
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(([entry]) => setCompact(entry.contentRect.width < COMPACT_WIDTH));
+    const ro = new ResizeObserver(([entry]) => {
+      setCompact(entry.contentRect.width < COMPACT_WIDTH);
+      jassubRef.current?.resize();
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
