@@ -1,9 +1,17 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SRC_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
+
+function isFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
 
 function tryResolveFile(basePath) {
   for (const candidate of [
@@ -12,11 +20,13 @@ function tryResolveFile(basePath) {
     `${basePath}.tsx`,
     `${basePath}.mts`,
     `${basePath}.js`,
+    `${basePath}.mjs`,
     `${basePath}/index.ts`,
     `${basePath}/index.tsx`,
     `${basePath}/index.js`,
+    `${basePath}/index.mjs`,
   ]) {
-    if (existsSync(candidate)) return pathToFileURL(candidate).href;
+    if (isFile(candidate)) return pathToFileURL(candidate).href;
   }
   return null;
 }
