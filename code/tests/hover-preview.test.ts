@@ -234,14 +234,15 @@ describe("MEDIA_PREVIEW_QUERY and payload footprint", () => {
 
   it("fetchMediaPreviewById sends MEDIA_PREVIEW_QUERY to AniList", async () => {
     const preview = makePreviewMedia(42);
-    let capturedBody: { query?: string; variables?: { id?: number } } | null =
-      null;
+    const captured: {
+      body: { query?: string; variables?: { id?: number } } | null;
+    } = { body: null };
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (
       _input: RequestInfo | URL,
       init?: RequestInit,
     ) => {
-      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      captured.body = JSON.parse(String(init?.body ?? "{}"));
       return new Response(JSON.stringify({ data: { Media: preview } }), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -251,8 +252,9 @@ describe("MEDIA_PREVIEW_QUERY and payload footprint", () => {
     try {
       const result = await fetchMediaPreviewById(null, 42);
       assert.equal(result.id, 42);
-      assert.equal(capturedBody?.query, MEDIA_PREVIEW_QUERY);
-      assert.deepEqual(capturedBody?.variables, { id: 42 });
+      assert.ok(captured.body);
+      assert.equal(captured.body.query, MEDIA_PREVIEW_QUERY);
+      assert.deepEqual(captured.body.variables, { id: 42 });
     } finally {
       globalThis.fetch = origFetch;
     }
