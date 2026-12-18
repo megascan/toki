@@ -100,6 +100,16 @@ export function MediaPage() {
   const saveResume = useSetResume();
   const resumeRef = useRef<ResumePoint | null>(resume);
   resumeRef.current = resume;
+  /** Monotonic token so overlapping onPlay/onPlayExternal/onStop calls cancel stale completions. */
+  const playReqId = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const isCurrentPlay = (reqId: number) => mountedRef.current && playReqId.current === reqId;
 
   const media = mediaQuery.data;
   const entry = entryQuery.data;
@@ -175,23 +185,37 @@ export function MediaPage() {
   // External mpv can't report in, so ask it where it is now and then.
   useEffect(() => {
     if (mpvEpisode == null || embed) return;
+    let cancelled = false;
     const t = window.setInterval(() => {
-      void Promise.all([playerGetTimePos(), playerGetDuration()]).then(([at, dur]) => {
+      void (async () => {
+        const active = await playerSessionActive();
+        if (cancelled) return;
+        if (!active) {
+          window.clearInterval(t);
+          setMpvEpisode(null);
+          setPlaying(false);
+          return;
+        }
+        const [at, dur] = await Promise.all([playerGetTimePos(), playerGetDuration()]);
+        if (cancelled) return;
         if (at != null) onPosition(mpvEpisode, at, dur ?? 0);
-      });
+      })();
     }, MPV_POLL_MS);
-    return () => window.clearInterval(t);
+    return () => {
+      cancelled = true;
+      window.clearInterval(t);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- onPosition only reads refs
   }, [mpvEpisode, embed]);
 
   /** A player says where it is: remember it, or forget it once the episode is basically over. */
   function onPosition(ep: number, at: number, duration: number) {
     if (duration > 0 && at > duration - END_MARGIN_SECS) {
-      if (resumeRef.current?.episode === ep) void saveResume(mediaId, null);
+      if (resumeRef.current?.episode === ep) void saveResume(mediaId, null).catch(() => undefined);
       return;
     }
     const point = resumePointFor(ep, at, duration);
-    if (point) void saveResume(mediaId, point);
+    if (point) void saveResume(mediaId, point).catch(() => undefined);
   }
 
   /** Saved position for `ep`, if that's the episode you stopped in. */
@@ -240,6 +264,7 @@ export function MediaPage() {
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Save failed");
+      throw e;
     }
   }
 
@@ -316,10 +341,11 @@ export function MediaPage() {
       setMatchOpen(true);
       return;
     }
+    const reqId = ++playReqId.current;
     setPlayBusy(true);
     try {
       setPlayMsg(opts.resumeAt != null ? "Switching stream…" : "Resolving stream…");
-      if (opts.fromStart && resumeRef.current?.episode === ep) void saveResume(mediaId, null);
+      if (opts.fromStart && resumeRef.current?.episode === ep) void saveResume(mediaId, null).catch(() => undefined);
       const { resolved, fellBackToSub } = await resolveWithAudio(useDub, {
         primaryQuery: q,
         title: media
@@ -342,8 +368,11 @@ export function MediaPage() {
         aniCliPath,
         // ani-skip only produces mpv flags; the in-app player asks AniSkip directly.
         skip: false,
-        onAttempt: (msg) => setPlayMsg(msg),
+        onAttempt: (msg) => {
+          if (isCurrentPlay(reqId)) setPlayMsg(msg);
+        },
       });
+      if (!isCurrentPlay(reqId)) return;
       const usedQ = resolved.usedQuery ?? q;
       const usedS = resolved.usedSelectNth ?? (selectNth > 0 ? selectNth : 1);
       setQueryDraft(usedQ);
@@ -356,6 +385,7 @@ export function MediaPage() {
         skipIntro,
         dub: "dub" in opts ? dubOverrideFor(useDub) : dubOverride,
       });
+      if (!isCurrentPlay(reqId)) return;
       const title = media ? `${mediaDisplayTitle(media)} · ep ${ep}` : `Episode ${ep}`;
       setPlayMsg(
         resolved.qualityLabel
@@ -369,6 +399,10 @@ export function MediaPage() {
         referrer: resolved.referrer,
         title,
       });
+      if (!isCurrentPlay(reqId)) {
+        void playerStop();
+        return;
+      }
       setEmbed({
         playlistUrl: session.playlistUrl,
         subtitleUrl: session.subtitleUrl,
@@ -384,6 +418,7 @@ export function MediaPage() {
         : "";
       setPlayMsg(`Playing in-app${matched}${fellBackToSub ? " · no dub found, playing sub" : ""}`);
     } catch (e) {
+      if (!isCurrentPlay(reqId)) return;
       setPlayMsg(null);
       const msg = e instanceof Error ? e.message : String(e);
       const pmax = providerMaxFromError(msg);
@@ -394,17 +429,21 @@ export function MediaPage() {
       setError(msg.replace(/\s*\[providerMax=\d+\]\s*$/, ""));
       setMatchOpen(true);
     } finally {
-      setPlayBusy(false);
+      if (isCurrentPlay(reqId)) setPlayBusy(false);
     }
   }
 
   async function onStop() {
+    playReqId.current += 1;
+    setPlayBusy(false);
     if (mpvEpisode != null && !embed) {
       // Last word from mpv before it goes.
       const [at, dur] = await Promise.all([playerGetTimePos(), playerGetDuration()]);
+      if (!mountedRef.current) return;
       if (at != null) onPosition(mpvEpisode, at, dur ?? 0);
     }
     await playerStop();
+    if (!mountedRef.current) return;
     setEmbed(null);
     setMpvEpisode(null);
     setPlaying(false);
@@ -423,6 +462,7 @@ export function MediaPage() {
       setMatchOpen(true);
       return;
     }
+    const reqId = ++playReqId.current;
     setPlayBusy(true);
     try {
       setPlayMsg("Resolving for mpv…");
@@ -447,10 +487,14 @@ export function MediaPage() {
         selectNth: selectNth > 0 ? selectNth : undefined,
         aniCliPath,
         skip: skipIntro,
-        onAttempt: (msg) => setPlayMsg(msg),
+        onAttempt: (msg) => {
+          if (isCurrentPlay(reqId)) setPlayMsg(msg);
+        },
       });
+      if (!isCurrentPlay(reqId)) return;
       setEmbed(null);
       await playerStop();
+      if (!isCurrentPlay(reqId)) return;
       await playerPlay({
         url: resolved.url,
         subtitleUrl: resolved.subtitleUrl,
@@ -460,6 +504,10 @@ export function MediaPage() {
         mpvExtraArgs: [...resolved.mpvExtraArgs, dub ? "--alang=en,eng" : "--alang=ja,jpn"],
         start,
       });
+      if (!isCurrentPlay(reqId)) {
+        void playerStop();
+        return;
+      }
       setPlaying(true);
       setMpvEpisode(ep);
       const skipNote = !skipIntro
@@ -471,10 +519,11 @@ export function MediaPage() {
         `Playing in mpv (external window)${skipNote}${fellBackToSub ? " · no dub found, playing sub" : ""}`,
       );
     } catch (e) {
+      if (!isCurrentPlay(reqId)) return;
       setPlayMsg(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setPlayBusy(false);
+      if (isCurrentPlay(reqId)) setPlayBusy(false);
     }
   }
 
@@ -537,13 +586,17 @@ export function MediaPage() {
 
   /** From the player: never lowers progress when rewatching an earlier episode. */
   async function markPlayedWatched(ep: number) {
-    if (resumeRef.current?.episode === ep) void saveResume(mediaId, null);
     if (ep > watched) await setProgressTo(ep);
-    setPlayMsg(`Marked ep ${ep}`);
+    if (resumeRef.current?.episode === ep) await saveResume(mediaId, null);
+    if (mountedRef.current) setPlayMsg(`Marked ep ${ep}`);
   }
 
   async function onPlayNext(ep: number) {
-    await markPlayedWatched(ep);
+    try {
+      await markPlayedWatched(ep);
+    } catch {
+      return;
+    }
     await onPlay(ep + 1);
   }
 
@@ -711,7 +764,7 @@ export function MediaPage() {
             busy={busy || playBusy}
             hasNext={embed.episode + 1 <= maxReleased}
             message={playMsg}
-            onMarkWatched={() => void markPlayedWatched(embed.episode)}
+            onMarkWatched={() => void markPlayedWatched(embed.episode).catch(() => undefined)}
             onNext={() => void onPlayNext(embed.episode)}
             onClose={() => void onStop()}
           />
@@ -765,7 +818,7 @@ export function MediaPage() {
               scoreFormat={scoreFormat}
               busy={busy}
               onStatus={(st) => void saveStatus(st)}
-              onProgress={(n) => void setProgressTo(n)}
+              onProgress={(n) => void setProgressTo(n).catch(() => undefined)}
               onScore={(n) => void saveScore(n)}
               onNotes={(t) => void saveNotes(t)}
               onRemove={() => void onDelete()}

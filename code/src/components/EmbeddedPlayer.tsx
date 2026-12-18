@@ -507,9 +507,12 @@ export function EmbeddedPlayer({
   }, [onPosition]);
   // Last real position: by unmount the pipeline may already have reset the element.
   const knownPos = useRef<{ at: number; duration: number } | null>(null);
+  // Once the user marks this episode watched, don't let pause/hide/unmount resurrect its resume point.
+  const suppressReportRef = useRef(false);
   useEffect(() => {
     // A new stream (next episode, quality switch) starts with nothing to report.
     knownPos.current = null;
+    suppressReportRef.current = false;
   }, [playlistUrl]);
   useEffect(() => {
     const v = videoRef.current;
@@ -522,6 +525,7 @@ export function EmbeddedPlayer({
       }
     };
     const report = () => {
+      if (suppressReportRef.current) return;
       note();
       const known = knownPos.current;
       if (!known) return;
@@ -971,7 +975,12 @@ export function EmbeddedPlayer({
   const sideOverlay = showSkip || showUpNext;
 
   async function markWatched() {
-    await onMarkWatched?.();
+    try {
+      await onMarkWatched?.();
+    } catch {
+      return;
+    }
+    suppressReportRef.current = true;
     setMarked(true);
   }
 

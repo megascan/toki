@@ -8,6 +8,7 @@ import {
   createRoute,
   createRouter,
   useNavigate,
+  useParams,
   useRouterState,
   useSearch,
 } from "@tanstack/react-router";
@@ -278,10 +279,15 @@ const settingsRoute = createRoute({
   component: SettingsPage,
 });
 
+function MediaRouteView() {
+  const { id } = useParams({ from: "/authed/media/$id" });
+  return <MediaPage key={id} />;
+}
+
 const mediaRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/media/$id",
-  component: MediaPage,
+  component: MediaRouteView,
 });
 
 const routeTree = rootRoute.addChildren([
