@@ -198,6 +198,9 @@ pub struct ResolveArgs {
     pub skip: Option<bool>,
     /// Search the dubbed listing (`--dub`). Defaults to sub.
     pub dub: Option<bool>,
+    /// Probe the highest available episode on `invalid episode` errors (up to 10 extra runs).
+    /// Defaults to false so speculative candidate resolution fails fast.
+    pub probe_max_episode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,12 +250,12 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-fn classify_ani_cli_failure(combined: &str, episode: u32) -> String {
+fn classify_known_ani_cli_failure(combined: &str, episode: u32) -> Option<String> {
     let plain = strip_ansi(combined).to_lowercase();
     if plain.contains("invalid episode") {
-        return format!(
+        return Some(format!(
             "Episode {episode} isn't on this stream listing (invalid episode)."
-        );
+        ));
     }
     // ani-cli dies with "No sources found" after any fetch error, so check the
     // curl exit first: 60 is a bad TLS cert, usually a DNS filter's block page.
@@ -262,21 +265,37 @@ fn classify_ani_cli_failure(combined: &str, episode: u32) -> String {
         .and_then(|l| l.split("://").nth(1))
         .and_then(|rest| rest.split('/').next())
     {
-        return format!(
+        return Some(format!(
             "Couldn't verify {host}'s TLS certificate. A DNS filter or ad blocker (NextDNS, Pi-hole, AdGuard…) is likely blocking the stream host — allowlist it."
-        );
+        ));
     }
     if plain.contains("connection error") {
-        return "Couldn't reach the stream host (network error). Check your connection or DNS filter.".into();
+        return Some(
+            "Couldn't reach the stream host (network error). Check your connection or DNS filter."
+                .into(),
+        );
     }
     if plain.contains("no sources found") {
-        return "No streams found for this title/episode (try Match #, a different query, or quality).".into();
+        return Some(
+            "No streams found for this title/episode (try Match #, a different query, or quality)."
+                .into(),
+        );
     }
     if plain.contains("no results") || plain.contains("no anime") {
-        return "ani-cli found no matching title — open Match and fix the search query / Match #.".into();
+        return Some(
+            "ani-cli found no matching title — open Match and fix the search query / Match #."
+                .into(),
+        );
     }
     if plain.contains("cloudflare") || plain.contains("blocked") {
-        return "Stream source blocked (Cloudflare/WAF). Try again later.".into();
+        return Some("Stream source blocked (Cloudflare/WAF). Try again later.".into());
+    }
+    None
+}
+
+fn classify_ani_cli_failure(combined: &str, episode: u32) -> String {
+    if let Some(msg) = classify_known_ani_cli_failure(combined, episode) {
+        return msg;
     }
     let tail: String = strip_ansi(combined)
         .chars()
@@ -606,6 +625,24 @@ fn validate_quality(raw: Option<&str>) -> Result<String, String> {
     Err(format!("Invalid quality: {raw:?}"))
 }
 
+fn maybe_probe_max_episode(
+    target: AniTarget,
+    episode: u32,
+    combined: &str,
+    probe_max: bool,
+    fallback_msg: String,
+) -> String {
+    if probe_max && episode_is_invalid(combined) {
+        if let Some(max_ep) = find_max_provider_episode(target, episode) {
+            return format!(
+                "Episode {} isn't on this stream listing. Provider only has episodes 1–{} for this title (AniList may list more — cour split or upload lag). Try ep {} or lower. [providerMax={}]",
+                episode, max_ep, max_ep, max_ep
+            );
+        }
+    }
+    fallback_msg
+}
+
 #[tauri::command(async)]
 pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
     let query = validate_query(&args.query)?;
@@ -630,6 +667,8 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         select_nth: args.select_nth,
         dub: args.dub.unwrap_or(false),
     };
+
+    let probe_max = args.probe_max_episode.unwrap_or(false);
 
     // Primary: capture real mpv argv (includes --referrer the CDN needs).
     let (combined, captured) =
@@ -657,7 +696,18 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         });
     }
 
-    // Fallback: debug player (URL only — no referrer).
+    // Short-circuit known terminal errors without spawning a redundant debug run.
+    if let Some(msg) = classify_known_ani_cli_failure(&combined, args.episode) {
+        return Err(maybe_probe_max_episode(
+            target,
+            args.episode,
+            &combined,
+            probe_max,
+            msg,
+        ));
+    }
+
+    // Fallback: debug player (URL only — no referrer) when capture missed without a known error.
     let debug_out = run_ani_cli_debug(target, args.episode);
     match parse_debug_output(&debug_out) {
         Ok(DebugLinks { url, audio_url, subtitle_url, quality_label }) => Ok(ResolveResult {
@@ -673,18 +723,14 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         }),
         Err(_) => {
             let merged = format!("{combined}\n{debug_out}");
-            let mut msg = classify_ani_cli_failure(&merged, args.episode);
-            if episode_is_invalid(&merged) {
-                if let Some(max_ep) =
-                    find_max_provider_episode(target, args.episode)
-                {
-                    msg = format!(
-                        "Episode {} isn't on this stream listing. Provider only has episodes 1–{} for this title (AniList may list more — cour split or upload lag). Try ep {} or lower. [providerMax={}]",
-                        args.episode, max_ep, max_ep, max_ep
-                    );
-                }
-            }
-            Err(msg)
+            let msg = classify_ani_cli_failure(&merged, args.episode);
+            Err(maybe_probe_max_episode(
+                target,
+                args.episode,
+                &merged,
+                probe_max,
+                msg,
+            ))
         }
     }
 }
@@ -2072,6 +2118,7 @@ exit 0
             ani_cli_path: Some(ani_str.clone()),
             skip: Some(false),
             dub: Some(false),
+            probe_max_episode: None,
         });
         let res2 = player_resolve(ResolveArgs {
             query: "naruto".to_string(),
@@ -2081,6 +2128,7 @@ exit 0
             ani_cli_path: Some(ani_str),
             skip: Some(false),
             dub: Some(false),
+            probe_max_episode: None,
         });
 
         assert!(res1.is_err(), "expected leading-dash query to be rejected");
@@ -2323,5 +2371,285 @@ exit 0
         let seen = received.lock().unwrap();
         assert_eq!(seen.len(), 2, "only allowlisted commands should reach socket: {seen:?}");
         assert!(seen.iter().all(|l| !l.contains("run") && !l.contains("load-script")));
+    }
+
+    #[test]
+    fn resolve_args_defaults_probe_max_episode_for_older_clients() {
+        let legacy: ResolveArgs = serde_json::from_value(serde_json::json!({
+            "query": "Frieren",
+            "episode": 13,
+            "quality": "best",
+            "selectNth": 1
+        }))
+        .expect("deserialize legacy ResolveArgs");
+        assert_eq!(legacy.probe_max_episode, None);
+
+        let explicit: ResolveArgs = serde_json::from_value(serde_json::json!({
+            "query": "Frieren",
+            "episode": 13,
+            "probeMaxEpisode": true
+        }))
+        .expect("deserialize ResolveArgs with probeMaxEpisode");
+        assert_eq!(explicit.probe_max_episode, Some(true));
+    }
+
+    #[cfg(unix)]
+    mod resolve_subprocess_tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static PATH_LOCK: Mutex<()> = Mutex::new(());
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct StubHarness {
+            dir: PathBuf,
+            log_path: PathBuf,
+            ani_path: PathBuf,
+            orig_path: Option<std::ffi::OsString>,
+            _guard: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl StubHarness {
+            fn new(script_body: &str) -> Self {
+                let guard = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "toki-resolve-stub-{}-{seq}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+
+                // Ensure `fzf` is found on PATH even in minimal CI sandboxes.
+                let fzf_path = dir.join("fzf");
+                std::fs::write(&fzf_path, "#!/bin/sh\nexit 0\n").unwrap();
+                let mut fzf_perms = std::fs::metadata(&fzf_path).unwrap().permissions();
+                fzf_perms.set_mode(0o755);
+                std::fs::set_permissions(&fzf_path, fzf_perms).unwrap();
+
+                let orig_path = std::env::var_os("PATH");
+                let mut paths = vec![dir.clone()];
+                if let Some(ref existing) = orig_path {
+                    paths.extend(std::env::split_paths(existing));
+                }
+                let joined = std::env::join_paths(paths).unwrap();
+                std::env::set_var("PATH", joined);
+
+                let log_path = dir.join("invocations.log");
+                let ani_path = dir.join("ani-cli");
+                let full_script = script_body.replace("__LOG__", &log_path.display().to_string());
+                std::fs::write(&ani_path, full_script).unwrap();
+                let mut perms = std::fs::metadata(&ani_path).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&ani_path, perms).unwrap();
+
+                Self {
+                    dir,
+                    log_path,
+                    ani_path,
+                    orig_path,
+                    _guard: guard,
+                }
+            }
+
+            fn invocations(&self) -> Vec<String> {
+                std::fs::read_to_string(&self.log_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            }
+
+            fn clear_log(&self) {
+                let _ = std::fs::remove_file(&self.log_path);
+            }
+        }
+
+        impl Drop for StubHarness {
+            fn drop(&mut self) {
+                match &self.orig_path {
+                    Some(p) => std::env::set_var("PATH", p),
+                    None => std::env::remove_var("PATH"),
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        #[test]
+        fn player_resolve_short_circuits_terminal_errors_in_one_subprocess() {
+            let cases = [
+                ("No results found!", "found no matching title"),
+                ("No sources found", "No streams found"),
+                ("Connection error (curl exit 7)", "network error"),
+                ("Blocked by Cloudflare WAF", "Cloudflare/WAF"),
+            ];
+
+            for (stderr_msg, expected_substr) in cases {
+                let script = format!(
+                    r#"#!/bin/sh
+printf '%s\n' "${{ANI_CLI_PLAYER:-unset}}" >> "__LOG__"
+echo "{stderr_msg}" >&2
+exit 1
+"#
+                );
+                let harness = StubHarness::new(&script);
+                let err = player_resolve(ResolveArgs {
+                    query: "frieren".to_string(),
+                    episode: 1,
+                    quality: Some("best".to_string()),
+                    select_nth: Some(1),
+                    ani_cli_path: Some(harness.ani_path.display().to_string()),
+                    skip: Some(false),
+                    dub: Some(false),
+                    probe_max_episode: None,
+                })
+                .expect_err("expected terminal failure");
+
+                assert!(
+                    err.contains(expected_substr),
+                    "expected error containing {expected_substr:?}, got: {err}"
+                );
+                let calls = harness.invocations();
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "terminal error {stderr_msg:?} should spawn 1 subprocess, got {}: {calls:?}",
+                    calls.len()
+                );
+            }
+        }
+
+        #[test]
+        fn player_resolve_invalid_episode_skips_probe_by_default_and_probes_when_enabled() {
+            // Simulates a 12-episode listing with a 25ms per-call delay so we verify
+            // both subprocess count and wall-clock savings.
+            let script = r#"#!/bin/sh
+ep=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -e)
+      ep="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+printf '%s:%s\n' "${ANI_CLI_PLAYER:-unset}" "$ep" >> "__LOG__"
+sleep 0.025
+if [ -n "$ep" ] && [ "$ep" -le 12 ]; then
+  if [ "$ANI_CLI_PLAYER" = "debug" ]; then
+    echo "Selected link:"
+    echo "https://example.com/ep-${ep}.m3u8"
+    exit 0
+  fi
+fi
+echo "Invalid episode" >&2
+exit 1
+"#;
+            let harness = StubHarness::new(script);
+
+            // Speculative call (default probe_max_episode: None): 1 subprocess, fast return.
+            let t0 = Instant::now();
+            let err_default = player_resolve(ResolveArgs {
+                query: "frieren".to_string(),
+                episode: 13,
+                quality: Some("best".to_string()),
+                select_nth: Some(1),
+                ani_cli_path: Some(harness.ani_path.display().to_string()),
+                skip: Some(false),
+                dub: Some(false),
+                probe_max_episode: None,
+            })
+            .expect_err("expected invalid episode error");
+            let speculative_elapsed = t0.elapsed();
+
+            assert!(
+                err_default.contains("invalid episode"),
+                "unexpected error: {err_default}"
+            );
+            assert!(
+                !err_default.contains("[providerMax="),
+                "speculative call must not probe providerMax: {err_default}"
+            );
+            let default_calls = harness.invocations();
+            assert_eq!(
+                default_calls.len(),
+                1,
+                "speculative invalid episode should spawn 1 subprocess, got {}: {default_calls:?}",
+                default_calls.len()
+            );
+
+            // Explicit probe_max_episode: Some(true): runs binary search and returns [providerMax=12].
+            harness.clear_log();
+            let t1 = Instant::now();
+            let err_probed = player_resolve(ResolveArgs {
+                query: "frieren".to_string(),
+                episode: 13,
+                quality: Some("best".to_string()),
+                select_nth: Some(1),
+                ani_cli_path: Some(harness.ani_path.display().to_string()),
+                skip: Some(false),
+                dub: Some(false),
+                probe_max_episode: Some(true),
+            })
+            .expect_err("expected probed invalid episode error");
+            let probed_elapsed = t1.elapsed();
+
+            assert!(
+                err_probed.contains("[providerMax=12]"),
+                "expected [providerMax=12], got: {err_probed}"
+            );
+            let probed_calls = harness.invocations();
+            assert!(
+                probed_calls.len() >= 6,
+                "probed invalid episode should run binary search, got {}: {probed_calls:?}",
+                probed_calls.len()
+            );
+            assert!(
+                speculative_elapsed < probed_elapsed,
+                "speculative call ({speculative_elapsed:?}) should be faster than probed call ({probed_elapsed:?})"
+            );
+        }
+
+        #[test]
+        fn player_resolve_falls_back_to_debug_when_capture_fails_without_known_error() {
+            let script = r#"#!/bin/sh
+printf '%s\n' "${ANI_CLI_PLAYER:-unset}" >> "__LOG__"
+if [ "$ANI_CLI_PLAYER" = "debug" ]; then
+  echo "Selected link:"
+  echo "https://example.com/recovered.m3u8"
+  exit 0
+fi
+# Capture mode exits without invoking capture player and prints no known terminal error.
+echo "unexpected wrapper notice" >&2
+exit 0
+"#;
+            let harness = StubHarness::new(script);
+
+            let res = player_resolve(ResolveArgs {
+                query: "frieren".to_string(),
+                episode: 1,
+                quality: Some("best".to_string()),
+                select_nth: Some(1),
+                ani_cli_path: Some(harness.ani_path.display().to_string()),
+                skip: Some(false),
+                dub: Some(false),
+                probe_max_episode: None,
+            })
+            .expect("expected debug fallback to recover stream URL");
+
+            assert_eq!(res.url, "https://example.com/recovered.m3u8");
+            let calls = harness.invocations();
+            assert_eq!(
+                calls.len(),
+                2,
+                "non-terminal capture miss should run capture + debug fallback, got {}: {calls:?}",
+                calls.len()
+            );
+            assert_eq!(calls[1], "debug");
+        }
     }
 }
