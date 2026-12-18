@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Compass, Eye, HardDrive, Info, MonitorPlay, Smartphone, UserRound, type LucideIcon } from "lucide-react";
 import { ANILIST_CLIENT_ID, ANILIST_REDIRECT_URI } from "@/lib/anilist/auth";
@@ -6,6 +6,7 @@ import { useAuth } from "@/lib/auth-context";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
 import { DevicesSettings } from "@/components/DevicesSettings";
 import { DiscoverySettings } from "@/components/DiscoverySettings";
+import { FormError, joinIds } from "@/components/FormField";
 import { ListDataSettings } from "@/components/ListTransfer";
 import { WatchPrefsFields } from "@/components/WatchPrefsFields";
 import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
@@ -413,6 +414,7 @@ function ProfileLockGroup() {
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const pinErrorId = useId();
   if (!activeProfile) return null;
   const id = activeProfile.id;
   const locked = Boolean(activeProfile.pin);
@@ -505,9 +507,14 @@ function ProfileLockGroup() {
             }}
             onComplete={(v) => void onComplete(v)}
             invalid={Boolean(error)}
+            describedBy={error ? pinErrorId : undefined}
             autoFocus
           />
-          {error ? <p className="text-sm text-error" role="alert">{error}</p> : null}
+          {error ? (
+            <FormError id={pinErrorId} className="text-sm">
+              {error}
+            </FormError>
+          ) : null}
           <button type="button" onClick={() => go({ kind: "idle" })} className="toki-btn h-8 text-xs">
             Cancel
           </button>
@@ -548,6 +555,8 @@ function PlayerTab() {
   const [error, setError] = useState<string | null>(null);
   const [aniCliPath, setAniCliPath] = useState("");
   const [savedPath, setSavedPath] = useState("");
+  const pathHintId = useId();
+  const pathErrorId = useId();
 
   const onProbe = useCallback(async (path?: string) => {
     setBusy(true);
@@ -614,6 +623,7 @@ function PlayerTab() {
         <SettingsRow
           stacked
           htmlFor="ani-cli-path"
+          hintId={pathHintId}
           label="Custom path"
           hint={
             result?.aniCli.path ? (
@@ -639,6 +649,8 @@ function PlayerTab() {
               onChange={(e) => setAniCliPath(e.target.value)}
               placeholder="/usr/bin/ani-cli"
               spellCheck={false}
+              aria-invalid={Boolean(error)}
+              aria-describedby={joinIds(pathHintId, error && pathErrorId)}
               className="toki-field h-9 min-w-0 flex-1 font-mono text-xs"
             />
             <button type="submit" disabled={busy || aniCliPath.trim() === savedPath} className="toki-btn h-9">
@@ -647,9 +659,9 @@ function PlayerTab() {
           </form>
         </SettingsRow>
         {error ? (
-          <p className="px-4 py-3 text-sm text-error" role="alert">
+          <FormError id={pathErrorId} className="px-4 py-3 text-sm">
             {error}
-          </p>
+          </FormError>
         ) : null}
       </SettingsGroup>
 

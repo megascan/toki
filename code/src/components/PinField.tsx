@@ -13,6 +13,7 @@ export function PinField({
   label,
   autoFocus = false,
   invalid = false,
+  describedBy,
   disabled = false,
 }: {
   value: string;
@@ -21,6 +22,7 @@ export function PinField({
   label: string;
   autoFocus?: boolean;
   invalid?: boolean;
+  describedBy?: string;
   disabled?: boolean;
 }) {
   const ref = useRef<HTMLInputElement | null>(null);
@@ -40,6 +42,7 @@ export function PinField({
         value={value}
         disabled={disabled}
         aria-invalid={invalid || undefined}
+        aria-describedby={describedBy}
         onChange={(e) => {
           const next = e.target.value.replace(/\D/g, "").slice(0, PIN_LENGTH);
           onChange(next);

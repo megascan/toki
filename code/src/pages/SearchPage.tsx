@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowLeft, Search, SlidersHorizontal, X } from "lucide-react";
 import { Cover, PosterSkeletonGrid, StatusLabel } from "@/components/anime";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
 import { CategoryGrid } from "@/components/CategoryGrid";
+import { FieldGroup, FormField } from "@/components/FormField";
 import { PlanWatchButtons } from "@/components/PlanWatchButtons";
 import { PageHeader } from "@/components/PageHeader";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
@@ -356,7 +357,7 @@ function FilterPanel({ filters: f, update }: { filters: BrowseFilters; update: U
 
   return (
     <section className="space-y-6 rounded-lg border border-border bg-surface p-5">
-      <Field label="Genres" hint="Click once to include, twice to exclude.">
+      <FieldGroup label="Genres" hint="Click once to include, twice to exclude.">
         <div className="flex flex-wrap gap-1.5">
           {catalogue.isLoading ? <span className="text-sm text-text-muted">Loading genres…</span> : null}
           {genres.map((g) => (
@@ -368,12 +369,12 @@ function FilterPanel({ filters: f, update }: { filters: BrowseFilters; update: U
             />
           ))}
         </div>
-      </Field>
+      </FieldGroup>
 
       <TagPicker filters={f} update={update} tags={catalogue.data?.tags ?? []} loading={catalogue.isLoading} />
 
       <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-4">
-        <Field label="Year">
+        <FieldGroup label="Year">
           <div className="flex items-center gap-2">
             <select
               value={f.yearFrom ?? ""}
@@ -409,9 +410,9 @@ function FilterPanel({ filters: f, update }: { filters: BrowseFilters; update: U
               ))}
             </select>
           </div>
-        </Field>
+        </FieldGroup>
 
-        <Field label="Season">
+        <FieldGroup label="Season">
           <div className="flex flex-wrap gap-1.5">
             {SEASONS.map((s) => (
               <Pill key={s.value} size="sm" active={f.season === s.value} onClick={() => update({ season: f.season === s.value ? undefined : s.value })}>
@@ -419,9 +420,9 @@ function FilterPanel({ filters: f, update }: { filters: BrowseFilters; update: U
               </Pill>
             ))}
           </div>
-        </Field>
+        </FieldGroup>
 
-        <Field label="Airing status">
+        <FieldGroup label="Airing status">
           <div className="flex flex-wrap gap-1.5">
             {STATUSES.map((s) => (
               <Pill key={s.value} size="sm" active={f.status === s.value} onClick={() => update({ status: f.status === s.value ? undefined : s.value })}>
@@ -429,9 +430,9 @@ function FilterPanel({ filters: f, update }: { filters: BrowseFilters; update: U
               </Pill>
             ))}
           </div>
-        </Field>
+        </FieldGroup>
 
-        <Field label="Format">
+        <FieldGroup label="Format">
           <div className="flex flex-wrap gap-1.5">
             {FORMATS.map((o) => {
               const on = f.formats?.includes(o.value) ?? false;
@@ -447,62 +448,71 @@ function FilterPanel({ filters: f, update }: { filters: BrowseFilters; update: U
               );
             })}
           </div>
-        </Field>
+        </FieldGroup>
 
-        <Field label="Minimum score">
-          <select
-            value={f.scoreMin ?? ""}
-            onChange={(e) => update({ scoreMin: e.target.value ? Number(e.target.value) : undefined })}
-            className="toki-field-sm w-full"
-          >
-            <option value="">Any</option>
-            {SCORE_STEPS.map((s) => (
-              <option key={s} value={s}>
-                ★ {(s / 10).toFixed(1)}+
-              </option>
-            ))}
-          </select>
-        </Field>
+        <FormField label="Minimum score">
+          {(field) => (
+            <select
+              {...field}
+              value={f.scoreMin ?? ""}
+              onChange={(e) => update({ scoreMin: e.target.value ? Number(e.target.value) : undefined })}
+              className="toki-field-sm w-full"
+            >
+              <option value="">Any</option>
+              {SCORE_STEPS.map((s) => (
+                <option key={s} value={s}>
+                  ★ {(s / 10).toFixed(1)}+
+                </option>
+              ))}
+            </select>
+          )}
+        </FormField>
 
-        <Field label="Episodes">
+        <FieldGroup label="Episodes">
           <div className="flex items-center gap-2">
             <NumberInput value={f.epMin} placeholder="Min" onChange={(v) => update({ epMin: v }, true)} label="Minimum episodes" />
             <span className="text-text-muted">–</span>
             <NumberInput value={f.epMax} placeholder="Max" onChange={(v) => update({ epMax: v }, true)} label="Maximum episodes" />
           </div>
-        </Field>
+        </FieldGroup>
 
-        <Field label="Source material">
-          <select
-            value={f.source ?? ""}
-            onChange={(e) => update({ source: e.target.value || undefined })}
-            className="toki-field-sm w-full"
-          >
-            <option value="">Any</option>
-            {SOURCES.map((s) => (
-              <option key={s.value} value={s.value}>
-                {s.label}
-              </option>
-            ))}
-          </select>
-        </Field>
+        <FormField label="Source material">
+          {(field) => (
+            <select
+              {...field}
+              value={f.source ?? ""}
+              onChange={(e) => update({ source: e.target.value || undefined })}
+              className="toki-field-sm w-full"
+            >
+              <option value="">Any</option>
+              {SOURCES.map((s) => (
+                <option key={s.value} value={s.value}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+          )}
+        </FormField>
 
-        <Field label="Country">
-          <select
-            value={f.country ?? ""}
-            onChange={(e) => update({ country: (e.target.value || undefined) as BrowseFilters["country"] })}
-            className="toki-field-sm w-full"
-          >
-            <option value="">Any</option>
-            {COUNTRIES.map((c) => (
-              <option key={c.value} value={c.value}>
-                {c.label}
-              </option>
-            ))}
-          </select>
-        </Field>
+        <FormField label="Country">
+          {(field) => (
+            <select
+              {...field}
+              value={f.country ?? ""}
+              onChange={(e) => update({ country: (e.target.value || undefined) as BrowseFilters["country"] })}
+              className="toki-field-sm w-full"
+            >
+              <option value="">Any</option>
+              {COUNTRIES.map((c) => (
+                <option key={c.value} value={c.value}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+          )}
+        </FormField>
 
-        <Field label="Your list">
+        <FieldGroup label="Your list">
           <div className="flex flex-wrap gap-1.5">
             <Pill size="sm" active={!f.onList} onClick={() => update({ onList: undefined })}>
               Any
@@ -514,9 +524,9 @@ function FilterPanel({ filters: f, update }: { filters: BrowseFilters; update: U
               On my list
             </Pill>
           </div>
-        </Field>
+        </FieldGroup>
 
-        <Field label="Adult content">
+        <FieldGroup label="Adult content">
           <label className="inline-flex items-center gap-2 text-sm text-text-secondary">
             <input
               type="checkbox"
@@ -526,7 +536,7 @@ function FilterPanel({ filters: f, update }: { filters: BrowseFilters; update: U
             />
             Include 18+ titles
           </label>
-        </Field>
+        </FieldGroup>
       </div>
     </section>
   );
@@ -561,67 +571,75 @@ function TagPicker({
           .slice(0, 60)
       : [];
 
+  const tagSearchId = useId();
   const toggle = (name: string, next: TriState) => update(triPatch(name, next, f.tags, f.xtags, "tags", "xtags"));
 
   return (
-    <Field label="Tags" hint={`${visible.length || "…"} themes, settings and tropes. Click a chosen tag to flip it to excluded.`}>
-      <div className="space-y-3">
-        {chosen.size ? (
-          <div className="flex flex-wrap gap-1.5">
-            {[...chosen].map((name) => {
-              const state: TriState = f.tags?.includes(name) ? "in" : "out";
-              return (
-                <span key={name} className="inline-flex items-center">
-                  <TriChip label={name} state={state} onCycle={(next) => toggle(name, next)} />
-                  <button
-                    type="button"
-                    onClick={() => toggle(name, "off")}
-                    className="-ml-1 flex size-6 items-center justify-center rounded text-text-muted hover:text-text"
-                    aria-label={`Remove ${name}`}
-                  >
-                    <X className="size-3" aria-hidden />
-                  </button>
-                </span>
-              );
-            })}
+    <FieldGroup label="Tags" hint={`${visible.length || "…"} themes, settings and tropes. Click a chosen tag to flip it to excluded.`}>
+      {({ hintId }) => (
+        <div className="space-y-3">
+          {chosen.size ? (
+            <div className="flex flex-wrap gap-1.5">
+              {[...chosen].map((name) => {
+                const state: TriState = f.tags?.includes(name) ? "in" : "out";
+                return (
+                  <span key={name} className="inline-flex items-center">
+                    <TriChip label={name} state={state} onCycle={(next) => toggle(name, next)} />
+                    <button
+                      type="button"
+                      onClick={() => toggle(name, "off")}
+                      className="-ml-1 flex size-6 items-center justify-center rounded text-text-muted hover:text-text"
+                      aria-label={`Remove ${name}`}
+                    >
+                      <X className="size-3" aria-hidden />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            <label htmlFor={tagSearchId} className="sr-only">
+              Filter tags
+            </label>
+            <input
+              id={tagSearchId}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={loading ? "Loading tags…" : "Find a tag — e.g. time travel, isekai, found family"}
+              aria-describedby={hintId}
+              className="toki-field-sm min-w-[220px] flex-1"
+              disabled={loading}
+            />
+            <select value={category} onChange={(e) => setCategory(e.target.value)} className="toki-field-sm" aria-label="Tag category">
+              <option value="">All categories</option>
+              {categories.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
           </div>
-        ) : null}
-        <div className="flex flex-wrap gap-2">
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={loading ? "Loading tags…" : "Find a tag — e.g. time travel, isekai, found family"}
-            className="toki-field-sm min-w-[220px] flex-1"
-            disabled={loading}
-          />
-          <select value={category} onChange={(e) => setCategory(e.target.value)} className="toki-field-sm" aria-label="Tag category">
-            <option value="">All categories</option>
-            {categories.map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </select>
+          {matches.length ? (
+            <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto">
+              {matches.map((t) => (
+                <button
+                  key={t.name}
+                  type="button"
+                  title={t.description ?? undefined}
+                  onClick={() => toggle(t.name, "in")}
+                  className="rounded-md border border-border bg-bg px-2 py-1 text-xs text-text-secondary transition-colors hover:border-accent/50 hover:text-text"
+                >
+                  {t.name}
+                </button>
+              ))}
+            </div>
+          ) : q ? (
+            <p className="text-xs text-text-muted">No tags match “{query}”.</p>
+          ) : null}
         </div>
-        {matches.length ? (
-          <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto">
-            {matches.map((t) => (
-              <button
-                key={t.name}
-                type="button"
-                title={t.description ?? undefined}
-                onClick={() => toggle(t.name, "in")}
-                className="rounded-md border border-border bg-bg px-2 py-1 text-xs text-text-secondary transition-colors hover:border-accent/50 hover:text-text"
-              >
-                {t.name}
-              </button>
-            ))}
-          </div>
-        ) : q ? (
-          <p className="text-xs text-text-muted">No tags match “{query}”.</p>
-        ) : null}
-      </div>
-    </Field>
+      )}
+    </FieldGroup>
   );
 }
 
@@ -789,11 +807,12 @@ function triPatch<K extends keyof BrowseFilters, X extends keyof BrowseFilters>(
 
 function TriChip({ label, state, onCycle }: { label: string; state: TriState; onCycle: (next: TriState) => void }) {
   const next: TriState = state === "off" ? "in" : state === "in" ? "out" : "off";
+  const stateText = state === "in" ? "included" : state === "out" ? "excluded" : "not selected";
   return (
     <button
       type="button"
       onClick={() => onCycle(next)}
-      aria-pressed={state !== "off"}
+      aria-label={`${label}, ${stateText}`}
       title={state === "in" ? "Included — click to exclude" : state === "out" ? "Excluded — click to clear" : "Click to include"}
       className={cn(
         "inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors pointer-coarse:h-10 pointer-coarse:px-3",
@@ -802,7 +821,7 @@ function TriChip({ label, state, onCycle }: { label: string; state: TriState; on
         state === "off" && "border-border bg-bg text-text-secondary hover:border-text-muted/40 hover:text-text",
       )}
     >
-      {state === "in" ? "+" : state === "out" ? "−" : null}
+      {state !== "off" ? <span aria-hidden="true">{state === "in" ? "+" : "−"}</span> : null}
       {label}
     </button>
   );
@@ -834,18 +853,6 @@ function Pill({
     >
       {children}
     </button>
-  );
-}
-
-function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-baseline gap-x-2">
-        <span className="toki-label">{label}</span>
-        {hint ? <span className="text-[11px] text-text-muted">{hint}</span> : null}
-      </div>
-      {children}
-    </div>
   );
 }
 

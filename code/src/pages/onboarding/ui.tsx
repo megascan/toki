@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
+import { FormError } from "@/components/FormField";
 import { cn } from "@/lib/utils";
 
 /**
@@ -150,10 +151,10 @@ export function GhostButton({ children, className, ...props }: ButtonHTMLAttribu
   );
 }
 
-export function InlineError({ children }: { children: ReactNode }) {
+export function InlineError({ id, children }: { id?: string; children: ReactNode }) {
   return (
-    <p className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error" role="alert">
+    <FormError id={id} className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error">
       {children}
-    </p>
+    </FormError>
   );
 }

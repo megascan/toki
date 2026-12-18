@@ -3,7 +3,7 @@
  * you make them (blur / Enter for text), no separate Save buttons. The score
  * control follows the user's AniList scoring system.
  */
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import {
   Frown,
   Meh,
@@ -15,6 +15,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { LIST_STATUSES, ProgressBar } from "@/components/anime";
+import { FieldGroup, FormError, FormField } from "@/components/FormField";
 import type { MediaListEntry, MediaListStatus, ScoreFormat } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { cn, statusLabel } from "@/lib/utils";
@@ -74,7 +75,7 @@ export function ListCard({
 
       {entry ? (
         <div className="mt-3 space-y-4 border-t border-border px-4 py-4">
-          <Field label="Progress">
+          <FieldGroup label="Progress" labelClassName="mb-1.5 text-xs font-medium normal-case tracking-normal text-text-secondary">
             <div className="flex items-center gap-3">
               <div className="flex h-9 items-center overflow-hidden rounded-md bg-bg ring-1 ring-border-control pointer-coarse:h-11">
                 <StepButton label="One episode fewer" disabled={busy || watched <= 0} onClick={() => onProgress(watched - 1)}>
@@ -94,15 +95,29 @@ export function ListCard({
               </div>
               {totalEps ? <ProgressBar ratio={watched / totalEps} label="Progress" className="flex-1" /> : null}
             </div>
-          </Field>
+          </FieldGroup>
 
-          <Field label="Your score">
+          <FieldGroup label="Your score" labelClassName="mb-1.5 text-xs font-medium normal-case tracking-normal text-text-secondary">
             <ScoreInput value={entry.score} format={scoreFormat} disabled={busy} onChange={onScore} />
-          </Field>
+          </FieldGroup>
 
-          <Field label="Notes" hint="private">
-            <NotesInput value={entry.notes ?? ""} disabled={busy} onSave={onNotes} />
-          </Field>
+          <FormField
+            label="Notes"
+            hint="private"
+            className="space-y-1.5"
+            headerClassName="flex items-baseline justify-between"
+            labelClassName="text-xs font-medium normal-case tracking-normal text-text-secondary"
+          >
+            {(field) => (
+              <NotesInput
+                id={field.id}
+                describedBy={field["aria-describedby"]}
+                value={entry.notes ?? ""}
+                disabled={busy}
+                onSave={onNotes}
+              />
+            )}
+          </FormField>
 
           <button
             type="button"
@@ -118,18 +133,6 @@ export function ListCard({
         <p className="px-4 pb-4 pt-3 text-[13px] text-text-muted">Pick a status to start tracking it — it saves {isLocal ? "on this computer" : "to AniList"}.</p>
       )}
     </section>
-  );
-}
-
-function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-baseline justify-between">
-        <span className="text-xs font-medium text-text-secondary">{label}</span>
-        {hint ? <span className="text-[11px] text-text-muted">{hint}</span> : null}
-      </div>
-      {children}
-    </div>
   );
 }
 
@@ -248,6 +251,7 @@ function NumberScore({
 }) {
   const [draft, setDraft] = useState(value > 0 ? String(value) : "");
   const [error, setError] = useState(false);
+  const errorId = useId();
   useEffect(() => setDraft(value > 0 ? String(value) : ""), [value]);
   function commit() {
     const n = draft.trim() === "" ? 0 : Number(draft);
@@ -274,19 +278,34 @@ function NumberScore({
         onKeyDown={(e) => e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()}
         aria-label={`Your score out of ${max}`}
         aria-invalid={error}
+        aria-describedby={error ? errorId : undefined}
         className={cn("toki-field-sm h-9 w-20 pointer-coarse:h-11", error && "border-error")}
       />
       <span className="text-sm text-text-muted">/ {max}</span>
-      {error ? <span className="text-xs text-error">0–{max}, or blank to clear</span> : null}
+      {error ? <FormError id={errorId}>0–{max}, or blank to clear</FormError> : null}
     </div>
   );
 }
 
-function NotesInput({ value, disabled, onSave }: { value: string; disabled: boolean; onSave: (t: string) => void }) {
+function NotesInput({
+  id,
+  describedBy,
+  value,
+  disabled,
+  onSave,
+}: {
+  id: string;
+  describedBy?: string;
+  value: string;
+  disabled: boolean;
+  onSave: (t: string) => void;
+}) {
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
   return (
     <textarea
+      id={id}
+      aria-describedby={describedBy}
       value={draft}
       disabled={disabled}
       rows={3}

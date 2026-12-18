@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
@@ -221,6 +221,7 @@ export function LocalProfileStep({ onCreate }: { onCreate: (name: string) => Pro
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const errorId = useId();
 
   async function submit() {
     if (!name.trim()) {
@@ -273,9 +274,11 @@ export function LocalProfileStep({ onCreate }: { onCreate: (name: string) => Pro
           autoComplete="off"
           spellCheck={false}
           placeholder="e.g. Sam"
+          aria-invalid={Boolean(error)}
+          aria-describedby={error ? errorId : undefined}
           className="toki-field h-10 w-full"
         />
-        {error ? <InlineError>{error}</InlineError> : null}
+        {error ? <InlineError id={errorId}>{error}</InlineError> : null}
       </form>
 
       <ul className="space-y-2 rounded-lg border border-border bg-surface p-4">
@@ -326,6 +329,8 @@ export function SignInStep({
   const [busy, setBusy] = useState(false);
   const [pasteDraft, setPasteDraft] = useState("");
   const [pasteError, setPasteError] = useState<string | null>(null);
+  const pasteId = useId();
+  const pasteErrorId = useId();
 
   async function onClickSignIn() {
     setBusy(true);
@@ -364,16 +369,24 @@ export function SignInStep({
         void onSubmitPaste();
       }}
     >
+      <label htmlFor={pasteId} className="block text-sm font-medium text-text">
+        Address from your browser
+      </label>
       <textarea
+        id={pasteId}
         value={pasteDraft}
-        onChange={(e) => setPasteDraft(e.target.value)}
+        onChange={(e) => {
+          setPasteDraft(e.target.value);
+          setPasteError(null);
+        }}
         rows={3}
         spellCheck={false}
         placeholder="toki://auth/callback#access_token=…"
-        aria-label="Address from your browser"
+        aria-invalid={Boolean(pasteError)}
+        aria-describedby={pasteError ? pasteErrorId : undefined}
         className="toki-field resize-none py-2 font-mono text-xs"
       />
-      {pasteError ? <InlineError>{pasteError}</InlineError> : null}
+      {pasteError ? <InlineError id={pasteErrorId}>{pasteError}</InlineError> : null}
       <SecondaryButton type="submit" disabled={busy} className="h-9">
         Use this
       </SecondaryButton>
