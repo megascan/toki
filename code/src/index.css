@@ -288,6 +288,12 @@
     @apply rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-50;
   }
 
+  /* Minimum 24×24 CSS px pointer target baseline (WCAG 2.2 SC 2.5.8 / Technique C42). */
+  .toki-target {
+    min-height: 24px;
+    min-width: 24px;
+  }
+
   /* Player subtitles: readable on bright frames without the boxy default. */
   .toki-video::cue {
     background: rgba(0, 0, 0, 0.55);
@@ -302,7 +308,7 @@
     transition: transform 200ms var(--ease-fluid);
   }
   [data-chrome="on"] > .toki-video::-webkit-media-text-track-container {
-    transform: translateY(-72px);
+    transform: translateY(-80px);
   }
   /* Touch bars are taller (finger-sized seek bar). */
   [data-chrome="on"][data-touch="on"] > .toki-video::-webkit-media-text-track-container {
@@ -311,7 +317,7 @@
 
   /* Thin slider (player volume). Set `--fill` to the filled percentage. */
   .toki-range {
-    height: 16px;
+    height: 24px;
     appearance: none;
     background: transparent;
     cursor: pointer;

@@ -330,7 +330,7 @@ function CategoryHeader({ tile, onBack }: { tile: CategoryTile; onBack: () => vo
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex items-center gap-1.5 text-xs font-medium text-text-muted transition-colors hover:text-text"
+        className="toki-target inline-flex min-h-6 items-center gap-1.5 py-1 text-xs font-medium text-text-muted transition-colors hover:text-text"
       >
         <ArrowLeft className="size-3.5" aria-hidden />
         All categories
@@ -670,7 +670,11 @@ function ActiveFilters({ filters: f, update, clear }: { filters: BrowseFilters; 
           <X className="size-3" aria-hidden />
         </button>
       ))}
-      <button type="button" onClick={clear} className="ml-1 text-xs font-medium text-text-muted hover:text-text">
+      <button
+        type="button"
+        onClick={clear}
+        className="toki-target ml-1 inline-flex min-h-6 items-center py-1 text-xs font-medium text-text-muted hover:text-text pointer-coarse:min-h-10"
+      >
         Clear all
       </button>
     </div>
