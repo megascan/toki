@@ -1,20 +1,21 @@
 /**
  * Shared anime presentation pieces (design.md §10–12). Pure: props in, events out.
  */
-import { animeTarget } from "@/components/AnimeMenu";
+
 import { Link } from "@tanstack/react-router";
 import {
   Bookmark,
   CheckCircle2,
+  type LucideIcon,
   Pause,
   Play,
   RotateCcw,
   XCircle,
-  type LucideIcon,
 } from "lucide-react";
 import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
-import { MarkWatchedButton, canMarkNext } from "@/components/MarkWatched";
+import { animeTarget } from "@/components/AnimeMenu";
 import { Img } from "@/components/Img";
+import { canMarkNext, MarkWatchedButton } from "@/components/MarkWatched";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import {
   formatScore,
@@ -23,7 +24,11 @@ import {
   progressRatio,
   userScore10,
 } from "@/lib/anilist/derive";
-import type { CoverImage, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
+import type {
+  CoverImage,
+  MediaListEntry,
+  MediaListStatus,
+} from "@/lib/anilist/types";
 import { cn, statusLabel } from "@/lib/utils";
 
 // ─── Progress (§11) ─────────────────────────────────────────────────────────
@@ -47,7 +52,10 @@ export function ProgressBar({
       aria-valuenow={pct}
       aria-label={label}
     >
-      <div className="h-full rounded-full bg-accent transition-[width] duration-200" style={{ width: `${pct}%` }} />
+      <div
+        className="h-full rounded-full bg-accent transition-[width] duration-200"
+        style={{ width: `${pct}%` }}
+      />
     </div>
   );
 }
@@ -55,7 +63,9 @@ export function ProgressBar({
 /** "Episode 7 / 12" (or "Episode 7" when the total is unknown). */
 export function episodeText(entry: MediaListEntry): string {
   const total = entry.media.episodes;
-  return total != null ? `Episode ${entry.progress} / ${total}` : `Episode ${entry.progress}`;
+  return total != null
+    ? `Episode ${entry.progress} / ${total}`
+    : `Episode ${entry.progress}`;
 }
 
 // ─── Status (§12): glyph + text, colour only as a supplement ────────────────
@@ -84,10 +94,27 @@ const STATUS_TONE: Partial<Record<MediaListStatus, string>> = {
   COMPLETED: "text-success",
 };
 
-export function StatusLabel({ status, className }: { status: MediaListStatus; className?: string }) {
+export function StatusLabel({
+  status,
+  className,
+}: {
+  status: MediaListStatus;
+  className?: string;
+}) {
   return (
-    <span className={cn("inline-flex items-center gap-1 text-text-secondary", className)}>
-      <span className={cn("text-[10px] leading-none", STATUS_TONE[status] ?? "text-text-muted")} aria-hidden>
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 text-text-secondary",
+        className,
+      )}
+    >
+      <span
+        className={cn(
+          "text-[10px] leading-none",
+          STATUS_TONE[status] ?? "text-text-muted",
+        )}
+        aria-hidden
+      >
         {STATUS_GLYPH[status]}
       </span>
       {statusLabel(status)}
@@ -115,13 +142,23 @@ export function Cover({
   ) : (
     <div
       className={cn("bg-surface-active", className)}
-      style={entry.media.coverImage.color ? { backgroundColor: entry.media.coverImage.color } : undefined}
+      style={
+        entry.media.coverImage.color
+          ? { backgroundColor: entry.media.coverImage.color }
+          : undefined
+      }
     />
   );
 }
 
 /** Small accent badge for aired-but-unwatched episodes. */
-export function NewBadge({ count, className }: { count: number; className?: string }) {
+export function NewBadge({
+  count,
+  className,
+}: {
+  count: number;
+  className?: string;
+}) {
   if (count <= 0) return null;
   return (
     <span
@@ -157,7 +194,10 @@ export function PosterCard({
   const hover = useAnimeHoverCard(entry.media);
 
   return (
-    <article {...animeTarget(entry.media)} className="group flex min-w-0 flex-col">
+    <article
+      {...animeTarget(entry.media)}
+      className="group flex min-w-0 flex-col"
+    >
       <Link
         to="/media/$id"
         params={{ id: String(entry.media.id) }}
@@ -185,10 +225,14 @@ export function PosterCard({
         {showProgress ? (
           <div className="space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] tabular-nums text-text-muted">{episodeText(entry)}</span>
+              <span className="text-[11px] tabular-nums text-text-muted">
+                {episodeText(entry)}
+              </span>
               {canMark ? <MarkWatchedButton entry={entry} /> : null}
             </div>
-            {ratio != null ? <ProgressBar ratio={ratio} label={`${title} progress`} /> : null}
+            {ratio != null ? (
+              <ProgressBar ratio={ratio} label={`${title} progress`} />
+            ) : null}
           </div>
         ) : null}
 
@@ -211,14 +255,19 @@ export function PosterCard({
 
 export function PosterSkeletonGrid({ count = 12 }: { count?: number }) {
   return (
-    <div className="grid grid-cols-[repeat(auto-fill,minmax(148px,1fr))] gap-x-4 gap-y-6" aria-hidden>
-      {Array.from({ length: count }, (_, i) => (
-        <div key={i} className="space-y-2">
-          <div className="aspect-[2/3] animate-pulse rounded-lg bg-surface" />
-          <div className="h-3 w-4/5 animate-pulse rounded bg-surface" />
-          <div className="h-2.5 w-1/2 animate-pulse rounded bg-surface" />
-        </div>
-      ))}
+    <div
+      className="grid grid-cols-[repeat(auto-fill,minmax(148px,1fr))] gap-x-4 gap-y-6"
+      aria-hidden
+    >
+      {Array.from({ length: count }, (_, idx) => `poster-skeleton-${idx}`).map(
+        (skeletonKey) => (
+          <div key={skeletonKey} className="space-y-2">
+            <div className="aspect-[2/3] animate-pulse rounded-lg bg-surface" />
+            <div className="h-3 w-4/5 animate-pulse rounded bg-surface" />
+            <div className="h-2.5 w-1/2 animate-pulse rounded bg-surface" />
+          </div>
+        ),
+      )}
     </div>
   );
 }

@@ -70,11 +70,20 @@ const storage = {
   },
 };
 
-export const queryPersister = createAsyncStoragePersister({ storage, key: KEY, throttleTime: 2000 });
+export const queryPersister = createAsyncStoragePersister({
+  storage,
+  key: KEY,
+  throttleTime: 2000,
+});
 
 export function shouldPersistQuery(query: Query): boolean {
   const [scope, kind] = query.queryKey;
-  return query.state.status === "success" && scope === "anilist" && typeof kind === "string" && kind in PERSISTED;
+  return (
+    query.state.status === "success" &&
+    scope === "anilist" &&
+    typeof kind === "string" &&
+    kind in PERSISTED
+  );
 }
 
 /** Keep persisted kinds in memory long enough to be worth saving. */

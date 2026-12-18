@@ -15,7 +15,8 @@ export function isInProgress(entry: MediaListEntry): boolean {
 export function airedEpisodes(entry: MediaListEntry): number | null {
   const next = entry.media.nextAiringEpisode?.episode;
   if (next != null) return Math.max(0, next - 1);
-  if (entry.media.status === "FINISHED" && entry.media.episodes != null) return entry.media.episodes;
+  if (entry.media.status === "FINISHED" && entry.media.episodes != null)
+    return entry.media.episodes;
   return null;
 }
 
@@ -79,22 +80,24 @@ export function listStats(entries: MediaListEntry[]): ListStats {
   };
 }
 
-export function formatWatchTime(minutes: number): { value: string; unit: string } {
+export function formatWatchTime(minutes: number): {
+  value: string;
+  unit: string;
+} {
   const hours = minutes / 60;
-  if (hours >= 100) return { value: String(Math.round(hours / 24)), unit: "days" };
+  if (hours >= 100)
+    return { value: String(Math.round(hours / 24)), unit: "days" };
   return { value: String(Math.round(hours)), unit: "hours" };
 }
 
 /** Continue-watching order: unwatched aired episodes first, then most recently touched. */
 export function continueOrder(entries: MediaListEntry[]): MediaListEntry[] {
-  return entries
-    .filter(isInProgress)
-    .sort((a, b) => {
-      const na = newEpisodes(a) > 0 ? 1 : 0;
-      const nb = newEpisodes(b) > 0 ? 1 : 0;
-      if (na !== nb) return nb - na;
-      return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
-    });
+  return entries.filter(isInProgress).sort((a, b) => {
+    const na = newEpisodes(a) > 0 ? 1 : 0;
+    const nb = newEpisodes(b) > 0 ? 1 : 0;
+    if (na !== nb) return nb - na;
+    return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+  });
 }
 
 // ─── Day grouping (schedule + activity) ─────────────────────────────────────
@@ -107,12 +110,15 @@ const DAY_MS = 86_400_000;
 
 /** "Today" / "Tomorrow" / "Yesterday" / weekday / short date, relative to now. */
 export function dayLabel(unixSeconds: number, now = new Date()): string {
-  const diff = Math.round((startOfDay(new Date(unixSeconds * 1000)) - startOfDay(now)) / DAY_MS);
+  const diff = Math.round(
+    (startOfDay(new Date(unixSeconds * 1000)) - startOfDay(now)) / DAY_MS,
+  );
   if (diff === 0) return "Today";
   if (diff === 1) return "Tomorrow";
   if (diff === -1) return "Yesterday";
   const d = new Date(unixSeconds * 1000);
-  if (Math.abs(diff) < 7) return d.toLocaleDateString(undefined, { weekday: "long" });
+  if (Math.abs(diff) < 7)
+    return d.toLocaleDateString(undefined, { weekday: "long" });
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
@@ -125,7 +131,10 @@ export function clockTime(unixSeconds: number): string {
 
 export type DayGroup<T> = { label: string; items: T[] };
 
-export function groupByDay<T>(items: T[], at: (item: T) => number): DayGroup<T>[] {
+export function groupByDay<T>(
+  items: T[],
+  at: (item: T) => number,
+): DayGroup<T>[] {
   const groups: DayGroup<T>[] = [];
   for (const item of items) {
     const label = dayLabel(at(item));
@@ -137,21 +146,40 @@ export function groupByDay<T>(items: T[], at: (item: T) => number): DayGroup<T>[
 }
 
 /** Next 7 days of airings for titles you're watching or planning. */
-export function airingThisWeek(entries: MediaListEntry[], nowSeconds = Date.now() / 1000) {
+export function airingThisWeek(
+  entries: MediaListEntry[],
+  nowSeconds = Date.now() / 1000,
+) {
   const horizon = nowSeconds + 7 * 86_400;
   return entries
-    .filter((e) => e.status === "CURRENT" || e.status === "REPEATING" || e.status === "PLANNING")
+    .filter(
+      (e) =>
+        e.status === "CURRENT" ||
+        e.status === "REPEATING" ||
+        e.status === "PLANNING",
+    )
     .filter((e) => {
       const at = e.media.nextAiringEpisode?.airingAt;
       return at != null && at >= nowSeconds && at <= horizon;
     })
-    .sort((a, b) => a.media.nextAiringEpisode!.airingAt! - b.media.nextAiringEpisode!.airingAt!);
+    .sort(
+      (a, b) =>
+        a.media.nextAiringEpisode!.airingAt! -
+        b.media.nextAiringEpisode!.airingAt!,
+    );
 }
 
-export type ScheduleDay = { date: Date; isToday: boolean; items: MediaListEntry[] };
+export type ScheduleDay = {
+  date: Date;
+  isToday: boolean;
+  items: MediaListEntry[];
+};
 
 /** The next seven calendar days (today first), each with its airings from your list. */
-export function weekSchedule(entries: MediaListEntry[], now = new Date()): ScheduleDay[] {
+export function weekSchedule(
+  entries: MediaListEntry[],
+  now = new Date(),
+): ScheduleDay[] {
   const today = startOfDay(now);
   const days: ScheduleDay[] = Array.from({ length: 7 }, (_, i) => {
     const date = new Date(today);
@@ -205,7 +233,8 @@ export function topGenres(entries: MediaListEntry[], n = 3): string[] {
   const counts = new Map<string, number>();
   for (const e of entries) {
     if (e.status !== "COMPLETED" && !isInProgress(e)) continue;
-    for (const g of e.media.genres ?? []) counts.set(g, (counts.get(g) ?? 0) + 1);
+    for (const g of e.media.genres ?? [])
+      counts.set(g, (counts.get(g) ?? 0) + 1);
   }
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1])
@@ -217,7 +246,9 @@ export function topGenres(entries: MediaListEntry[], n = 3): string[] {
 export function activityText(entry: MediaListEntry): string {
   switch (entry.status) {
     case "CURRENT":
-      return entry.progress > 0 ? `Watched episode ${entry.progress}` : "Started watching";
+      return entry.progress > 0
+        ? `Watched episode ${entry.progress}`
+        : "Started watching";
     case "REPEATING":
       return `Rewatching · episode ${entry.progress}`;
     case "COMPLETED":
@@ -227,7 +258,9 @@ export function activityText(entry: MediaListEntry): string {
     case "PAUSED":
       return `Paused at episode ${entry.progress}`;
     case "DROPPED":
-      return entry.progress > 0 ? `Dropped at episode ${entry.progress}` : "Dropped";
+      return entry.progress > 0
+        ? `Dropped at episode ${entry.progress}`
+        : "Dropped";
     default:
       return "Updated";
   }

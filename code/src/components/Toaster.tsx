@@ -9,7 +9,9 @@ export function Toaster({ phone }: { phone: boolean }) {
     <div
       className={cn(
         "pointer-events-none fixed inset-x-0 z-[60] flex flex-col items-center gap-2 px-3",
-        phone ? "bottom-[calc(env(safe-area-inset-bottom)+4.25rem)]" : "bottom-5",
+        phone
+          ? "bottom-[calc(env(safe-area-inset-bottom)+4.25rem)]"
+          : "bottom-5",
       )}
       role="status"
       aria-live="polite"
@@ -19,7 +21,9 @@ export function Toaster({ phone }: { phone: boolean }) {
           key={t.id}
           className={cn(
             "toki-step-in pointer-events-auto flex max-w-md items-center gap-3 rounded-lg border bg-surface-active py-2 pl-3.5 pr-1.5 text-[13px] shadow-xl shadow-black/40",
-            t.tone === "error" ? "border-error/40 text-error" : "border-border text-text",
+            t.tone === "error"
+              ? "border-error/40 text-error"
+              : "border-border text-text",
           )}
         >
           <span className="min-w-0 flex-1">{t.message}</span>

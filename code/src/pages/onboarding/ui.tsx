@@ -1,5 +1,10 @@
-import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
+import {
+  type ButtonHTMLAttributes,
+  type ReactNode,
+  useEffect,
+  useRef,
+} from "react";
 import { cn } from "@/lib/utils";
 
 /**
@@ -30,7 +35,10 @@ export function StepFrame({
   }, [focusHeading]);
 
   return (
-    <section className="toki-step-in space-y-6" aria-labelledby="onboarding-step-title">
+    <section
+      className="toki-step-in space-y-6"
+      aria-labelledby="onboarding-step-title"
+    >
       <header className="space-y-2">
         {eyebrow ? <div className="toki-section-title">{eyebrow}</div> : null}
         <h1
@@ -41,10 +49,16 @@ export function StepFrame({
         >
           {title}
         </h1>
-        {lead ? <p className="text-[15px] leading-relaxed text-text-secondary">{lead}</p> : null}
+        {lead ? (
+          <p className="text-[15px] leading-relaxed text-text-secondary">
+            {lead}
+          </p>
+        ) : null}
       </header>
       {children}
-      {footer ? <div className="flex flex-wrap items-center gap-3 pt-1">{footer}</div> : null}
+      {footer ? (
+        <div className="flex flex-wrap items-center gap-3 pt-1">{footer}</div>
+      ) : null}
     </section>
   );
 }
@@ -79,9 +93,12 @@ export function StepProgress({
         aria-valuenow={current}
         aria-label={`Step ${current} of ${total}`}
       >
-        {Array.from({ length: total }, (_, i) => (
+        {Array.from(
+          { length: total },
+          (_, stepIdx) => `step-bar-${stepIdx}`,
+        ).map((stepKey, i) => (
           <div
-            key={i}
+            key={stepKey}
             className={cn(
               "h-1 flex-1 rounded-full transition-colors duration-200",
               i < current ? "bg-accent" : "bg-surface-active",
@@ -135,7 +152,11 @@ export function SecondaryButton({
 }
 
 /** Low-emphasis text action ("Not now", "Cancel"). */
-export function GhostButton({ children, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement>) {
+export function GhostButton({
+  children,
+  className,
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button
       type="button"
@@ -152,7 +173,10 @@ export function GhostButton({ children, className, ...props }: ButtonHTMLAttribu
 
 export function InlineError({ children }: { children: ReactNode }) {
   return (
-    <p className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error" role="alert">
+    <p
+      className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error"
+      role="alert"
+    >
       {children}
     </p>
   );

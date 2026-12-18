@@ -1,13 +1,3 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type ReactNode,
-} from "react";
 import Hls from "hls.js";
 import {
   Captions,
@@ -28,11 +18,26 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { pickSegments, type SkipKind, type SkipSegment, type SkipTime } from "@/lib/player/aniskip";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
 import { PlaybackMenu, type PlaybackSettings } from "@/components/PlaybackMenu";
 import { webviewCanPlayStreams } from "@/lib/codecs";
 import { TOUCH_QUERY, useMediaQuery } from "@/lib/media-query";
+import {
+  pickSegments,
+  type SkipKind,
+  type SkipSegment,
+  type SkipTime,
+} from "@/lib/player/aniskip";
 import { usePrefs } from "@/lib/prefs";
 import { installPlatform } from "@/lib/remote";
 import { inTauri } from "@/lib/secrets";
@@ -113,7 +118,9 @@ const COMPACT_WIDTH = 520;
 const PREFER_NATIVE_HLS = installPlatform() === "ios";
 
 type PipVideo = HTMLVideoElement & {
-  webkitSetPresentationMode?: (mode: "inline" | "picture-in-picture" | "fullscreen") => void;
+  webkitSetPresentationMode?: (
+    mode: "inline" | "picture-in-picture" | "fullscreen",
+  ) => void;
   webkitPresentationMode?: string;
 };
 /** Without credits timestamps, offer up-next this close to the end. */
@@ -148,12 +155,19 @@ function formatTime(sec: number): string {
 
 function storedVolume(): number {
   const v = Number(localStorage.getItem(VOLUME_KEY));
-  return Number.isFinite(v) && v >= 0 && v <= 1 && localStorage.getItem(VOLUME_KEY) != null ? v : 1;
+  return Number.isFinite(v) &&
+    v >= 0 &&
+    v <= 1 &&
+    localStorage.getItem(VOLUME_KEY) != null
+    ? v
+    : 1;
 }
 
 function isTypingTarget(t: EventTarget | null): boolean {
   if (!(t instanceof HTMLElement)) return false;
-  return t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName);
+  return (
+    t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName)
+  );
 }
 
 /**
@@ -197,7 +211,9 @@ export function EmbeddedPlayer({
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useState(storedVolume);
-  const [muted, setMuted] = useState(() => localStorage.getItem(MUTED_KEY) === "1");
+  const [muted, setMuted] = useState(
+    () => localStorage.getItem(MUTED_KEY) === "1",
+  );
   const [rate, setRate] = useState(1);
   const [subsOn, setSubsOn] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
@@ -215,10 +231,15 @@ export function EmbeddedPlayer({
   const [compact, setCompact] = useState(false);
   const [pip, setPip] = useState(false);
   const { pauseOnBlur } = usePrefs();
-  const [seekFlash, setSeekFlash] = useState<{ side: "left" | "right"; amount: number; key: number } | null>(
-    null,
-  );
-  const lastTap = useRef<{ t: number; zone: "left" | "center" | "right" } | null>(null);
+  const [seekFlash, setSeekFlash] = useState<{
+    side: "left" | "right";
+    amount: number;
+    key: number;
+  } | null>(null);
+  const lastTap = useRef<{
+    t: number;
+    zone: "left" | "center" | "right";
+  } | null>(null);
   const tapTimer = useRef<number | undefined>(undefined);
   /** Mouse keeps click-to-pause; touch taps toggle the controls instead. */
   const lastPointer = useRef("mouse");
@@ -331,17 +352,28 @@ export function EmbeddedPlayer({
         if (!hls || data.levels.length < 2) return;
         const heights = data.levels.map((l) => l.height || 0);
         const want = Number(qualityRef.current);
-        const idx = Number.isFinite(want) && want > 0
-          ? heights.reduce((best, h, i) => (Math.abs(h - want) < Math.abs(heights[best] - want) ? i : best), 0)
-          : heights.indexOf(Math.max(...heights));
+        const idx =
+          Number.isFinite(want) && want > 0
+            ? heights.reduce(
+                (best, h, i) =>
+                  Math.abs(h - want) < Math.abs(heights[best] - want)
+                    ? i
+                    : best,
+                0,
+              )
+            : heights.indexOf(Math.max(...heights));
         hls.currentLevel = idx;
       });
       // …and the audio language that matches Sub/Dub.
       hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e, data) => {
         if (!hls || data.audioTracks.length < 2) return;
-        const english = (t: { lang?: string; name: string }) => /^en/i.test(t.lang ?? "") || /english/i.test(t.name);
-        const japanese = (t: { lang?: string; name: string }) => /^ja/i.test(t.lang ?? "") || /japanese/i.test(t.name);
-        const i = data.audioTracks.findIndex(preferDubRef.current ? english : japanese);
+        const english = (t: { lang?: string; name: string }) =>
+          /^en/i.test(t.lang ?? "") || /english/i.test(t.name);
+        const japanese = (t: { lang?: string; name: string }) =>
+          /^ja/i.test(t.lang ?? "") || /japanese/i.test(t.name);
+        const i = data.audioTracks.findIndex(
+          preferDubRef.current ? english : japanese,
+        );
         if (i < 0) return;
         if (hls.audioTrack !== i) hls.audioTrack = i;
         if (preferDubRef.current) onDubTrackRef.current?.();
@@ -356,7 +388,10 @@ export function EmbeddedPlayer({
         ) {
           return;
         }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < MAX_MEDIA_RECOVERIES) {
+        if (
+          data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+          mediaRecoveries < MAX_MEDIA_RECOVERIES
+        ) {
           mediaRecoveries += 1;
           try {
             hls?.recoverMediaError();
@@ -379,7 +414,9 @@ export function EmbeddedPlayer({
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           reportError(CODEC_HINT);
         } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          reportError("Network error loading stream (proxy/CDN). Try again or use Open in mpv.");
+          reportError(
+            "Network error loading stream (proxy/CDN). Try again or use Open in mpv.",
+          );
         } else {
           reportError(`HLS error: ${data.details}`);
         }
@@ -424,11 +461,12 @@ export function EmbeddedPlayer({
   }, [playlistUrl]); // only re-init when the stream URL changes
 
   // ── Element state → React ─────────────────────────────────────────────────
+  const initialAudioRef = useRef({ volume, muted });
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
-    v.volume = volume;
-    v.muted = muted;
+    v.volume = initialAudioRef.current.volume;
+    v.muted = initialAudioRef.current.muted;
     const sync = () => {
       setPaused(v.paused);
       setTime(v.currentTime);
@@ -436,7 +474,8 @@ export function EmbeddedPlayer({
       setRate(v.playbackRate);
       let end = 0;
       for (let i = 0; i < v.buffered.length; i++) {
-        if (v.buffered.start(i) <= v.currentTime + 0.5) end = Math.max(end, v.buffered.end(i));
+        if (v.buffered.start(i) <= v.currentTime + 0.5)
+          end = Math.max(end, v.buffered.end(i));
       }
       setBufferedEnd(end);
     };
@@ -472,7 +511,8 @@ export function EmbeddedPlayer({
     };
     const onPipIn = () => setPip(true);
     const onPipOut = () => setPip(false);
-    const onPresentation = () => setPip((v as PipVideo).webkitPresentationMode === "picture-in-picture");
+    const onPresentation = () =>
+      setPip((v as PipVideo).webkitPresentationMode === "picture-in-picture");
     const events: [string, () => void][] = [
       ["play", onPlay],
       ["pause", sync],
@@ -495,8 +535,10 @@ export function EmbeddedPlayer({
       ["leavepictureinpicture", onPipOut],
       ["webkitpresentationmodechanged", onPresentation],
     ];
-    events.forEach(([e, fn]) => v.addEventListener(e, fn));
-    return () => events.forEach(([e, fn]) => v.removeEventListener(e, fn));
+    for (const [e, fn] of events) v.addEventListener(e, fn);
+    return () => {
+      for (const [e, fn] of events) v.removeEventListener(e, fn);
+    };
     // Volume/mute are pushed in once here; later changes go through setVolumeTo/toggleMute.
   }, []);
 
@@ -509,6 +551,7 @@ export function EmbeddedPlayer({
   const knownPos = useRef<{ at: number; duration: number } | null>(null);
   useEffect(() => {
     // A new stream (next episode, quality switch) starts with nothing to report.
+    void playlistUrl;
     knownPos.current = null;
   }, [playlistUrl]);
   useEffect(() => {
@@ -567,7 +610,8 @@ export function EmbeddedPlayer({
       autoPaused = false;
       void v.play().catch(() => undefined);
     };
-    const onVisibility = () => (document.visibilityState === "hidden" ? onBlur() : onFocus());
+    const onVisibility = () =>
+      document.visibilityState === "hidden" ? onBlur() : onFocus();
     // The user pressing play while away (media keys) cancels the pending resume.
     const onPlay = () => {
       autoPaused = false;
@@ -584,24 +628,10 @@ export function EmbeddedPlayer({
     };
   }, [pauseOnBlur, pip]);
 
-  // ── Subtitles via <track> ─────────────────────────────────────────────────
+  // ── Subtitles visibility ──────────────────────────────────────────────────
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.querySelectorAll("track").forEach((t) => t.remove());
-    if (!subtitleUrl) return;
-
-    const track = document.createElement("track");
-    track.kind = "subtitles";
-    track.label = "Subtitles";
-    track.srclang = "en";
-    track.src = subtitleUrl;
-    track.default = true;
-    video.appendChild(track);
-    return () => track.remove();
-  }, [subtitleUrl, playlistUrl]);
-
-  useEffect(() => {
+    void subtitleUrl;
+    void playlistUrl;
     const video = videoRef.current;
     if (!video) return;
     const apply = () => {
@@ -624,7 +654,8 @@ export function EmbeddedPlayer({
     () => pickSegments(skipTimes ?? [], roundedDuration),
     [skipTimes, roundedDuration],
   );
-  const current = segments.find((s) => time >= s.start && time < s.end - 0.5) ?? null;
+  const current =
+    segments.find((s) => time >= s.start && time < s.end - 0.5) ?? null;
   const credits = segments.find((s) => s.kind === "credits");
 
   const seekTo = useCallback((t: number) => {
@@ -644,7 +675,8 @@ export function EmbeddedPlayer({
   );
 
   useEffect(() => {
-    if (!autoSkip || !current || paused || autoSkipped.current.has(current.id)) return;
+    if (!autoSkip || !current || paused || autoSkipped.current.has(current.id))
+      return;
     // Once per segment, so seeking back into an intro lets you rewatch it.
     autoSkipped.current.add(current.id);
     skip(current);
@@ -706,9 +738,15 @@ export function EmbeddedPlayer({
         await getCurrentWindow().setFullscreen(on);
       } else if (on && !document.documentElement.requestFullscreen) {
         // iPhone Safari has no element fullscreen; its native player is the only real one.
-        const v = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+        const v = videoRef.current as
+          | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+          | null;
         if (v?.webkitEnterFullscreen) {
-          v.addEventListener("webkitendfullscreen", () => setFullscreen(false), { once: true });
+          v.addEventListener(
+            "webkitendfullscreen",
+            () => setFullscreen(false),
+            { once: true },
+          );
           v.webkitEnterFullscreen();
         }
       } else if (on) {
@@ -733,7 +771,12 @@ export function EmbeddedPlayer({
   // it. The top layer (Popover API) escapes all of that without moving the
   // node, so the <video> keeps playing.
   useLayoutEffect(() => {
-    const el = rootRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    const el = rootRef.current as
+      | (HTMLDivElement & {
+          showPopover?: () => void;
+          hidePopover?: () => void;
+        })
+      | null;
     if (!el?.showPopover) return;
     if (fullscreen) {
       el.setAttribute("popover", "manual");
@@ -792,7 +835,9 @@ export function EmbeddedPlayer({
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(([entry]) => setCompact(entry.contentRect.width < COMPACT_WIDTH));
+    const ro = new ResizeObserver(([entry]) =>
+      setCompact(entry.contentRect.width < COMPACT_WIDTH),
+    );
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -800,16 +845,21 @@ export function EmbeddedPlayer({
   // WebKitGTK exposes the webkit PiP API without a working implementation; browsers only.
   const pipSupported =
     !inTauri() &&
-    (document.pictureInPictureEnabled || "webkitSetPresentationMode" in HTMLVideoElement.prototype);
+    (document.pictureInPictureEnabled ||
+      "webkitSetPresentationMode" in HTMLVideoElement.prototype);
   const togglePip = useCallback(async () => {
     const v = videoRef.current as PipVideo | null;
     if (!v) return;
     try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else if (document.pictureInPictureEnabled && v.requestPictureInPicture) await v.requestPictureInPicture();
+      if (document.pictureInPictureElement)
+        await document.exitPictureInPicture();
+      else if (document.pictureInPictureEnabled && v.requestPictureInPicture)
+        await v.requestPictureInPicture();
       else
         v.webkitSetPresentationMode?.(
-          v.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture",
+          v.webkitPresentationMode === "picture-in-picture"
+            ? "inline"
+            : "picture-in-picture",
         );
     } catch {
       /* refused (not ready, or the browser's own policy) */
@@ -828,21 +878,36 @@ export function EmbeddedPlayer({
     const handlers: [MediaSessionAction, MediaSessionActionHandler | null][] = [
       ["play", () => void videoRef.current?.play().catch(() => undefined)],
       ["pause", () => videoRef.current?.pause()],
-      ["seekbackward", (d) => seekTo((videoRef.current?.currentTime ?? 0) - (d.seekOffset ?? TAP_SEEK))],
-      ["seekforward", (d) => seekTo((videoRef.current?.currentTime ?? 0) + (d.seekOffset ?? TAP_SEEK))],
+      [
+        "seekbackward",
+        (d) =>
+          seekTo(
+            (videoRef.current?.currentTime ?? 0) - (d.seekOffset ?? TAP_SEEK),
+          ),
+      ],
+      [
+        "seekforward",
+        (d) =>
+          seekTo(
+            (videoRef.current?.currentTime ?? 0) + (d.seekOffset ?? TAP_SEEK),
+          ),
+      ],
       ["seekto", (d) => d.seekTime != null && seekTo(d.seekTime)],
       ["nexttrack", nextLabel ? () => onNextRef.current?.() : null],
     ];
-    const set = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+    const set = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null,
+    ) => {
       try {
         ms.setActionHandler(action, handler);
       } catch {
         /* action not supported by this engine */
       }
     };
-    handlers.forEach(([a, h]) => set(a, h));
+    for (const [a, h] of handlers) set(a, h);
     return () => {
-      handlers.forEach(([a]) => set(a, null));
+      for (const [a] of handlers) set(a, null);
       ms.metadata = null;
     };
   }, [title, artwork, nextLabel, seekTo]);
@@ -852,19 +917,35 @@ export function EmbeddedPlayer({
     if (e.pointerType === "mouse") return;
     const r = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - r.left;
-    const zone = x < r.width / 3 ? "left" : x > (r.width * 2) / 3 ? "right" : "center";
+    const zone =
+      x < r.width / 3 ? "left" : x > (r.width * 2) / 3 ? "right" : "center";
     const now = performance.now();
     const prev = lastTap.current;
     lastTap.current = { t: now, zone };
     window.clearTimeout(tapTimer.current);
-    if (ready && zone !== "center" && prev?.zone === zone && now - prev.t < DOUBLE_TAP_MS) {
-      seekTo((videoRef.current?.currentTime ?? 0) + (zone === "left" ? -TAP_SEEK : TAP_SEEK));
-      setSeekFlash((f) => ({ side: zone, amount: f?.side === zone ? f.amount + TAP_SEEK : TAP_SEEK, key: now }));
+    if (
+      ready &&
+      zone !== "center" &&
+      prev?.zone === zone &&
+      now - prev.t < DOUBLE_TAP_MS
+    ) {
+      seekTo(
+        (videoRef.current?.currentTime ?? 0) +
+          (zone === "left" ? -TAP_SEEK : TAP_SEEK),
+      );
+      setSeekFlash((f) => ({
+        side: zone,
+        amount: f?.side === zone ? f.amount + TAP_SEEK : TAP_SEEK,
+        key: now,
+      }));
       return;
     }
     // Wait out a possible second tap before hiding, so a double-tap doesn't flash the controls.
     if (chromeAtDown.current && !paused) {
-      tapTimer.current = window.setTimeout(() => setActive(false), DOUBLE_TAP_MS);
+      tapTimer.current = window.setTimeout(
+        () => setActive(false),
+        DOUBLE_TAP_MS,
+      );
     }
   };
 
@@ -876,7 +957,8 @@ export function EmbeddedPlayer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target))
+        return;
       const v = videoRef.current;
       if (!v) return;
       let handled = true;
@@ -958,14 +1040,19 @@ export function EmbeddedPlayer({
   };
 
   const shown = scrub ?? time;
-  const pct = (t: number) => (duration > 0 ? `${Math.min(100, (t / duration) * 100)}%` : "0%");
-  const hoverSegment = hover ? segments.find((s) => hover.t >= s.start && hover.t < s.end) : null;
+  const pct = (t: number) =>
+    duration > 0 ? `${Math.min(100, (t / duration) * 100)}%` : "0%";
+  const hoverSegment = hover
+    ? segments.find((s) => hover.t >= s.start && hover.t < s.end)
+    : null;
 
   // ── Up next ───────────────────────────────────────────────────────────────
   const canUpNext = Boolean(onMarkWatched || (onNext && nextLabel));
   const nearEnd =
     ended ||
-    (credits ? time >= credits.start : duration > 300 && duration - time <= UP_NEXT_TAIL);
+    (credits
+      ? time >= credits.start
+      : duration > 300 && duration - time <= UP_NEXT_TAIL);
   const showUpNext = canUpNext && ready && nearEnd && !upNextDismissed;
   const showSkip = Boolean(current && !autoSkip && !showUpNext);
   const sideOverlay = showSkip || showUpNext;
@@ -975,7 +1062,8 @@ export function EmbeddedPlayer({
     setMarked(true);
   }
 
-  const chromeVisible = active || paused || menuOpen || scrub !== null || !ready || Boolean(err);
+  const chromeVisible =
+    active || paused || menuOpen || scrub !== null || !ready || Boolean(err);
   const at = () => videoRef.current?.currentTime ?? time;
   const skipStatus =
     skipTimes === undefined
@@ -987,14 +1075,17 @@ export function EmbeddedPlayer({
           : segments.length
             ? `Skippable: ${segments.map((s) => s.kind).join(", ")} (from AniSkip).`
             : null;
-  const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
+  const VolumeIcon =
+    muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
   return (
     <div
       ref={rootRef}
       className={cn(
         "group/player relative h-full w-full select-none overflow-hidden bg-black",
-        fullscreen ? "fixed inset-0 z-50 m-0 h-full max-h-none w-full max-w-none border-0 p-0" : className,
+        fullscreen
+          ? "fixed inset-0 z-50 m-0 h-full max-h-none w-full max-w-none border-0 p-0"
+          : className,
         !chromeVisible && "cursor-none",
       )}
       // Lifts subtitles above the control bar while it's showing (see .toki-video in index.css).
@@ -1026,21 +1117,36 @@ export function EmbeddedPlayer({
         onDoubleClick={() => {
           if (lastPointer.current === "mouse") toggleFullscreen();
         }}
-      />
+      >
+        <track
+          key={`${playlistUrl}:${subtitleUrl ?? "none"}`}
+          kind="captions"
+          label="Subtitles"
+          srcLang="en"
+          src={subtitleUrl ?? undefined}
+          default={Boolean(subtitleUrl)}
+        />
+      </video>
 
       {seekFlash ? (
         <div
           key={seekFlash.key}
           className={cn(
             "toki-step-in pointer-events-none absolute inset-y-0 flex w-1/3 items-center justify-center bg-white/10",
-            seekFlash.side === "left" ? "left-0 rounded-r-[50%]" : "right-0 rounded-l-[50%]",
+            seekFlash.side === "left"
+              ? "left-0 rounded-r-[50%]"
+              : "right-0 rounded-l-[50%]",
           )}
         >
           <span className="flex items-center gap-1.5 rounded-full bg-black/55 px-3 py-1.5 text-sm font-semibold tabular-nums text-text">
-            {seekFlash.side === "left" ? <RotateCcw className="size-4" aria-hidden /> : null}
+            {seekFlash.side === "left" ? (
+              <RotateCcw className="size-4" aria-hidden />
+            ) : null}
             {seekFlash.side === "left" ? "−" : "+"}
             {seekFlash.amount}s
-            {seekFlash.side === "right" ? <RotateCw className="size-4" aria-hidden /> : null}
+            {seekFlash.side === "right" ? (
+              <RotateCw className="size-4" aria-hidden />
+            ) : null}
           </span>
         </div>
       ) : null}
@@ -1050,12 +1156,22 @@ export function EmbeddedPlayer({
         className={cn(
           "pointer-events-none absolute inset-x-0 top-0 flex items-start gap-3 bg-gradient-to-b from-black/70 to-transparent px-4 pb-10 pt-3 transition-opacity duration-200",
           fullscreen && SAFE_AREA_TOP,
-          chromeVisible ? "opacity-100 [&_button]:pointer-events-auto" : "opacity-0",
+          chromeVisible
+            ? "opacity-100 [&_button]:pointer-events-auto"
+            : "opacity-0",
         )}
       >
         <div className="min-w-0 flex-1">
-          {title ? <div className="truncate text-sm font-semibold text-text">{title}</div> : null}
-          {notice ? <div className="truncate text-[11px] text-text-secondary">{notice}</div> : null}
+          {title ? (
+            <div className="truncate text-sm font-semibold text-text">
+              {title}
+            </div>
+          ) : null}
+          {notice ? (
+            <div className="truncate text-[11px] text-text-secondary">
+              {notice}
+            </div>
+          ) : null}
         </div>
         {onOpenExternal ? (
           <button
@@ -1107,7 +1223,11 @@ export function EmbeddedPlayer({
               aria-label={paused ? "Play" : "Pause"}
             >
               {paused ? (
-                <Play className="size-8 translate-x-0.5" fill="currentColor" aria-hidden />
+                <Play
+                  className="size-8 translate-x-0.5"
+                  fill="currentColor"
+                  aria-hidden
+                />
               ) : (
                 <Pause className="size-8" fill="currentColor" aria-hidden />
               )}
@@ -1132,7 +1252,11 @@ export function EmbeddedPlayer({
           className="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-text backdrop-blur-sm transition hover:bg-accent hover:text-accent-fg"
           aria-label="Play"
         >
-          <Play className="size-7 translate-x-0.5" fill="currentColor" aria-hidden />
+          <Play
+            className="size-7 translate-x-0.5"
+            fill="currentColor"
+            aria-hidden
+          />
         </button>
       ) : null}
 
@@ -1171,10 +1295,16 @@ export function EmbeddedPlayer({
               <div className="text-[10px] font-medium uppercase tracking-wide text-text-muted">
                 {nextLabel ? "Up next" : "Finished"}
               </div>
-              <div className="truncate text-[13px] font-semibold text-text">{nextLabel ?? "Last episode"}</div>
+              <div className="truncate text-[13px] font-semibold text-text">
+                {nextLabel ?? "Last episode"}
+              </div>
             </div>
             {onNext && nextLabel ? (
-              <button type="button" onClick={onNext} className="toki-btn-primary h-9 whitespace-nowrap px-3">
+              <button
+                type="button"
+                onClick={onNext}
+                className="toki-btn-primary h-9 whitespace-nowrap px-3"
+              >
                 Play next
               </button>
             ) : null}
@@ -1187,7 +1317,10 @@ export function EmbeddedPlayer({
                 aria-label={marked ? "Marked watched" : "Mark watched"}
                 title={marked ? "Marked watched" : "Mark watched"}
               >
-                <Check className={cn("size-4", marked && "text-success")} aria-hidden />
+                <Check
+                  className={cn("size-4", marked && "text-success")}
+                  aria-hidden
+                />
               </button>
             ) : null}
             <button
@@ -1200,10 +1333,16 @@ export function EmbeddedPlayer({
             </button>
           </div>
         ) : showUpNext ? (
-          <div className="toki-step-in w-64 rounded-lg border border-white/10 bg-black/75 p-3 backdrop-blur-md">            <div className="flex items-start justify-between gap-2">
+          <div className="toki-step-in w-64 rounded-lg border border-white/10 bg-black/75 p-3 backdrop-blur-md">
+            {" "}
+            <div className="flex items-start justify-between gap-2">
               <div>
-                <div className="toki-label">{nextLabel ? "Up next" : "Finished"}</div>
-                <div className="mt-0.5 text-sm font-semibold text-text">{nextLabel ?? "Last episode"}</div>
+                <div className="toki-label">
+                  {nextLabel ? "Up next" : "Finished"}
+                </div>
+                <div className="mt-0.5 text-sm font-semibold text-text">
+                  {nextLabel ?? "Last episode"}
+                </div>
               </div>
               <button
                 type="button"
@@ -1216,7 +1355,11 @@ export function EmbeddedPlayer({
             </div>
             <div className="mt-3 flex gap-2">
               {onNext && nextLabel ? (
-                <button type="button" onClick={onNext} className="toki-btn-primary flex-1">
+                <button
+                  type="button"
+                  onClick={onNext}
+                  className="toki-btn-primary flex-1"
+                >
                   Play next
                 </button>
               ) : null}
@@ -1225,11 +1368,15 @@ export function EmbeddedPlayer({
                   type="button"
                   disabled={marked}
                   onClick={() => void markWatched()}
-                  className={cn("toki-btn flex items-center justify-center gap-1.5", !(onNext && nextLabel) && "flex-1")}
+                  className={cn(
+                    "toki-btn flex items-center justify-center gap-1.5",
+                    !(onNext && nextLabel) && "flex-1",
+                  )}
                 >
                   {marked ? (
                     <>
-                      <Check className="size-3.5 text-success" aria-hidden /> Marked
+                      <Check className="size-3.5 text-success" aria-hidden />{" "}
+                      Marked
                     </>
                   ) : (
                     "Mark watched"
@@ -1262,7 +1409,10 @@ export function EmbeddedPlayer({
           aria-valuenow={Math.round(shown)}
           aria-valuetext={`${formatTime(shown)} of ${formatTime(duration)}`}
           // touch-none: dragging the bar scrubs instead of scrolling the page.
-          className={cn("group/seek relative flex cursor-pointer touch-none items-center", touchUI ? "h-8" : "h-4")}
+          className={cn(
+            "group/seek relative flex cursor-pointer touch-none items-center",
+            touchUI ? "h-8" : "h-4",
+          )}
           onPointerDown={(e) => {
             if (duration <= 0) return;
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -1292,14 +1442,23 @@ export function EmbeddedPlayer({
               touchUI ? "h-1.5" : "h-1 group-hover/seek:h-1.5",
             )}
           >
-            <div className="absolute inset-y-0 left-0 bg-white/30" style={{ width: pct(bufferedEnd) }} />
-            <div className="absolute inset-y-0 left-0 bg-accent" style={{ width: pct(shown) }} />
+            <div
+              className="absolute inset-y-0 left-0 bg-white/30"
+              style={{ width: pct(bufferedEnd) }}
+            />
+            <div
+              className="absolute inset-y-0 left-0 bg-accent"
+              style={{ width: pct(shown) }}
+            />
             {/* Skippable ranges sit on top so they stay visible once played. */}
             {segments.map((s) => (
               <div
                 key={s.id}
                 className="absolute inset-y-0 border-x border-black/70 bg-info/75"
-                style={{ left: pct(s.start), width: `calc(${pct(s.end)} - ${pct(s.start)})` }}
+                style={{
+                  left: pct(s.start),
+                  width: `calc(${pct(s.end)} - ${pct(s.start)})`,
+                }}
               />
             ))}
           </div>
@@ -1322,7 +1481,9 @@ export function EmbeddedPlayer({
           <div
             className={cn(
               "pointer-events-none absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent shadow transition-transform duration-150",
-              scrub !== null || touchUI ? "scale-100" : "scale-0 group-hover/seek:scale-100",
+              scrub !== null || touchUI
+                ? "scale-100"
+                : "scale-0 group-hover/seek:scale-100",
               touchUI && (scrub !== null ? "size-5" : "size-3.5"),
             )}
             style={{ left: pct(shown) }}
@@ -1334,7 +1495,10 @@ export function EmbeddedPlayer({
             >
               {formatTime(scrub ?? hover.t)}
               {hoverSegment ? (
-                <span className="text-info"> · {SKIPPABLE_LABEL[hoverSegment.kind]}</span>
+                <span className="text-info">
+                  {" "}
+                  · {SKIPPABLE_LABEL[hoverSegment.kind]}
+                </span>
               ) : null}
             </div>
           ) : null}
@@ -1343,7 +1507,10 @@ export function EmbeddedPlayer({
         <div className="mt-1.5 flex items-center gap-1 text-text">
           {/* Touch gets play/pause and ±10s in the middle of the picture instead. */}
           {!touchUI ? (
-            <CtrlButton label={paused ? "Play (k)" : "Pause (k)"} onClick={togglePlay}>
+            <CtrlButton
+              label={paused ? "Play (k)" : "Pause (k)"}
+              onClick={togglePlay}
+            >
               {paused ? (
                 <Play className="size-5" fill="currentColor" aria-hidden />
               ) : (
@@ -1353,37 +1520,56 @@ export function EmbeddedPlayer({
           ) : null}
           {!touchUI && !compact ? (
             <>
-              <CtrlButton label="Back 10s (j)" onClick={() => seekTo(time - 10)}>
+              <CtrlButton
+                label="Back 10s (j)"
+                onClick={() => seekTo(time - 10)}
+              >
                 <RotateCcw className="size-[18px]" aria-hidden />
               </CtrlButton>
-              <CtrlButton label="Forward 10s (l)" onClick={() => seekTo(time + 10)}>
+              <CtrlButton
+                label="Forward 10s (l)"
+                onClick={() => seekTo(time + 10)}
+              >
                 <RotateCw className="size-[18px]" aria-hidden />
               </CtrlButton>
             </>
           ) : null}
 
           <div className="group/vol flex items-center">
-            <CtrlButton label={muted ? "Unmute (m)" : "Mute (m)"} onClick={toggleMute}>
+            <CtrlButton
+              label={muted ? "Unmute (m)" : "Mute (m)"}
+              onClick={toggleMute}
+            >
               <VolumeIcon className="size-5" aria-hidden />
             </CtrlButton>
             {/* Phones have hardware volume (and iOS ignores video.volume entirely). */}
             {!touchUI ? (
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={muted ? 0 : volume}
-              onChange={(e) => setVolumeTo(Number(e.target.value))}
-              aria-label="Volume"
-              className="toki-range w-0 opacity-0 transition-all duration-150 group-focus-within/vol:w-20 group-focus-within/vol:opacity-100 group-hover/vol:w-20 group-hover/vol:opacity-100"
-              style={{ "--fill": `${(muted ? 0 : volume) * 100}%` } as CSSProperties}
-            />
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={muted ? 0 : volume}
+                onChange={(e) => setVolumeTo(Number(e.target.value))}
+                aria-label="Volume"
+                className="toki-range w-0 opacity-0 transition-all duration-150 group-focus-within/vol:w-20 group-focus-within/vol:opacity-100 group-hover/vol:w-20 group-hover/vol:opacity-100"
+                style={
+                  {
+                    "--fill": `${(muted ? 0 : volume) * 100}%`,
+                  } as CSSProperties
+                }
+              />
             ) : null}
           </div>
 
-          <span className={cn("text-xs tabular-nums text-text-secondary", compact ? "ml-1" : "ml-2")}>
-            {formatTime(shown)} <span className="text-text-muted">/ {formatTime(duration)}</span>
+          <span
+            className={cn(
+              "text-xs tabular-nums text-text-secondary",
+              compact ? "ml-1" : "ml-2",
+            )}
+          >
+            {formatTime(shown)}{" "}
+            <span className="text-text-muted">/ {formatTime(duration)}</span>
           </span>
 
           <div className="flex-1" />
@@ -1406,7 +1592,11 @@ export function EmbeddedPlayer({
           ) : null}
 
           {pipSupported ? (
-            <CtrlButton label="Picture in picture" onClick={() => void togglePip()} pressed={pip}>
+            <CtrlButton
+              label="Picture in picture"
+              onClick={() => void togglePip()}
+              pressed={pip}
+            >
               <PictureInPicture2 className="size-5" aria-hidden />
             </CtrlButton>
           ) : null}
@@ -1423,8 +1613,15 @@ export function EmbeddedPlayer({
               )}
             </CtrlButton>
           ) : null}
-          <CtrlButton label={fullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)"} onClick={toggleFullscreen}>
-            {fullscreen ? <Minimize className="size-5" aria-hidden /> : <Maximize className="size-5" aria-hidden />}
+          <CtrlButton
+            label={fullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)"}
+            onClick={toggleFullscreen}
+          >
+            {fullscreen ? (
+              <Minimize className="size-5" aria-hidden />
+            ) : (
+              <Maximize className="size-5" aria-hidden />
+            )}
           </CtrlButton>
         </div>
       </div>

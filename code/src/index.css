@@ -22,8 +22,9 @@
   --radius-lg: 10px;
   /* Inter has no CJK; Japanese fonts first so native titles get Japanese glyph
      shapes (not the Chinese/Korean variants Han unification would pick). */
-  --font-sans: "Inter Variable", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic UI", ui-sans-serif, system-ui,
-    sans-serif;
+  --font-sans:
+    "Inter Variable", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic UI",
+    ui-sans-serif, system-ui, sans-serif;
   --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -104,7 +105,6 @@
   img,
   a {
     -webkit-user-drag: none;
-    user-drag: none;
   }
 
   /* ── Touch (mobile-native-ui: gestures-native-feel.md, site-to-mobile.md) ──
@@ -305,7 +305,8 @@
     transform: translateY(-72px);
   }
   /* Touch bars are taller (finger-sized seek bar). */
-  [data-chrome="on"][data-touch="on"] > .toki-video::-webkit-media-text-track-container {
+  [data-chrome="on"][data-touch="on"]
+    > .toki-video::-webkit-media-text-track-container {
     transform: translateY(-88px);
   }
 
@@ -319,7 +320,11 @@
   .toki-range::-webkit-slider-runnable-track {
     height: 4px;
     border-radius: 999px;
-    background: linear-gradient(to right, var(--color-text) var(--fill, 0%), rgb(255 255 255 / 0.40) var(--fill, 0%));
+    background: linear-gradient(
+      to right,
+      var(--color-text) var(--fill, 0%),
+      rgb(255 255 255 / 0.4) var(--fill, 0%)
+    );
   }
   .toki-range::-webkit-slider-thumb {
     width: 12px;
@@ -332,7 +337,11 @@
   .toki-range::-moz-range-track {
     height: 4px;
     border-radius: 999px;
-    background: linear-gradient(to right, var(--color-text) var(--fill, 0%), rgb(255 255 255 / 0.40) var(--fill, 0%));
+    background: linear-gradient(
+      to right,
+      var(--color-text) var(--fill, 0%),
+      rgb(255 255 255 / 0.4) var(--fill, 0%)
+    );
   }
   .toki-range::-moz-range-thumb {
     width: 12px;

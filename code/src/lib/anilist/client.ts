@@ -6,7 +6,11 @@ export class AniListError extends Error {
   status: number;
   retryAfterSeconds: number | null;
 
-  constructor(message: string, status: number, retryAfterSeconds: number | null = null) {
+  constructor(
+    message: string,
+    status: number,
+    retryAfterSeconds: number | null = null,
+  ) {
     super(message);
     this.name = "AniListError";
     this.status = status;
@@ -20,7 +24,8 @@ type GraphQlPayload<T> = {
 };
 
 function parseRetryAfter(res: Response): number | null {
-  const raw = res.headers.get("Retry-After") ?? res.headers.get("X-RateLimit-Reset");
+  const raw =
+    res.headers.get("Retry-After") ?? res.headers.get("X-RateLimit-Reset");
   if (!raw) return null;
   const asNumber = Number(raw);
   if (Number.isFinite(asNumber)) {
@@ -67,7 +72,9 @@ async function anilistRequestOnce<T>(
   if (!res.ok) {
     const gqlMsg = json?.errors?.map((e) => e.message).join("; ");
     throw new AniListError(
-      gqlMsg ? `AniList HTTP ${res.status}: ${gqlMsg}` : `AniList HTTP ${res.status}`,
+      gqlMsg
+        ? `AniList HTTP ${res.status}: ${gqlMsg}`
+        : `AniList HTTP ${res.status}`,
       res.status,
     );
   }

@@ -51,9 +51,12 @@ export function PinField({
         className="flex gap-2.5 rounded-md peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
         aria-hidden
       >
-        {Array.from({ length: PIN_LENGTH }, (_, i) => (
+        {Array.from(
+          { length: PIN_LENGTH },
+          (_, slot) => `pin-slot-${slot}`,
+        ).map((slotKey, i) => (
           <span
-            key={i}
+            key={slotKey}
             className={cn(
               "flex size-12 items-center justify-center rounded-md border bg-surface text-xl transition-colors",
               invalid

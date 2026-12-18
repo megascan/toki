@@ -10,14 +10,20 @@
  * stops once it has a batch of new matches, or after a few requests to stay
  * inside AniList's rate limit.
  */
-import { useMemo, useRef } from "react";
+
 import { useInfiniteQuery } from "@tanstack/react-query";
+import { useMemo, useRef } from "react";
 import { useAllEntries } from "@/lib/anilist/hooks";
 import { useAuth } from "@/lib/auth-context";
 import { formatAllowed, usePrefs } from "@/lib/prefs";
 import { sleep } from "@/lib/utils";
 import { rankCandidates, type Scored } from "./engine";
-import { fetchDeepCandidates, GEM_MAX_POPULARITY, GEM_MIN_SCORE, type CandidateMedia } from "./fetch";
+import {
+  type CandidateMedia,
+  fetchDeepCandidates,
+  GEM_MAX_POPULARITY,
+  GEM_MIN_SCORE,
+} from "./fetch";
 import { useDiscover } from "./hooks";
 
 /** Matches to aim for per load, and the most requests one load may make. */
@@ -44,14 +50,41 @@ function stepAt(k: number, tagCount: number) {
 /** A later season, second cour or side story: it has an anime it follows on from. */
 function isContinuation(m: CandidateMedia): boolean {
   return (m.lineage?.edges ?? []).some(
-    (e) => (e.relationType === "PREQUEL" || e.relationType === "PARENT") && e.node?.type === "ANIME",
+    (e) =>
+      (e.relationType === "PREQUEL" || e.relationType === "PARENT") &&
+      e.node?.type === "ANIME",
   );
 }
 
 /** Words that mark a sequel / cut rather than a different show. */
 const SEQUEL_WORDS = new Set([
-  "season", "seasons", "part", "cour", "final", "the", "movie", "film", "special", "specials", "ova", "ona",
-  "chapter", "arc", "hen", "shou", "ki", "dai", "zoku", "kan", "ii", "iii", "iv", "v", "vi", "2nd", "3rd",
+  "season",
+  "seasons",
+  "part",
+  "cour",
+  "final",
+  "the",
+  "movie",
+  "film",
+  "special",
+  "specials",
+  "ova",
+  "ona",
+  "chapter",
+  "arc",
+  "hen",
+  "shou",
+  "ki",
+  "dai",
+  "zoku",
+  "kan",
+  "ii",
+  "iii",
+  "iv",
+  "v",
+  "vi",
+  "2nd",
+  "3rd",
 ]);
 
 /**
@@ -59,7 +92,10 @@ const SEQUEL_WORDS = new Set([
  * to "gintama". Text before a colon only when it's a real name (not "Re" of
  * Re:Zero); sequel words, numbers and ordinals dropped; first three words.
  */
-export function seriesKey(title: { romaji: string | null; english: string | null }): string {
+export function seriesKey(title: {
+  romaji: string | null;
+  english: string | null;
+}): string {
   const raw = title.romaji || title.english || "";
   const head = raw.split(":")[0];
   const base = head.trim().length >= 4 ? head : raw;
@@ -81,29 +117,45 @@ export function useDeepDive() {
   const profile = useMemo(() => data?.profile ?? [], [data?.profile]);
   const settings = data?.settings;
   // Everything already on your list or in your feed (incl. hidden) never comes back;
-  // read through a ref so list edits don't restart the dig.
-  const exclude = useRef(new Set<number>());
-  exclude.current = new Set([...all.map((e) => e.mediaId), ...(data?.pickedIds ?? [])]);
+  // read through a ref in queryFn so list edits don't restart the dig.
+  const excludeSet = useMemo(
+    () => new Set([...all.map((e) => e.mediaId), ...(data?.pickedIds ?? [])]),
+    [all, data?.pickedIds],
+  );
+  const exclude = useRef(excludeSet);
+  exclude.current = excludeSet;
   const shown = useRef(new Set<number>());
   const shownSeries = useRef(new Set<string>());
   const listedSeries = useRef(new Set<string>());
   listedSeries.current = new Set(all.map((e) => seriesKey(e.media.title)));
 
   const query = useInfiniteQuery({
-    queryKey: ["discover", "deep", profile.map((t) => t.tagName).join("|"), settings?.minTagRank, settings?.includeAdult],
+    queryKey: [
+      "discover",
+      "deep",
+      profile.map((t) => t.tagName).join("|"),
+      settings?.minTagRank,
+      settings?.includeAdult,
+    ],
     enabled: profile.length > 0 && Boolean(settings),
     initialPageParam: { step: 0, exhausted: [] } as Cursor,
     staleTime: Infinity,
     gcTime: 30 * 60_000,
     retry: 1,
-    queryFn: async ({ pageParam }): Promise<{ picks: DeepPick[]; next: Cursor | null }> => {
+    queryFn: async ({
+      pageParam,
+    }): Promise<{ picks: DeepPick[]; next: Cursor | null }> => {
       const tags = profile.map((t) => t.tagName);
       const maxSteps = tags.length * 2 * MAX_PAGE;
       const exhausted = new Set(pageParam.exhausted);
       const picks: DeepPick[] = [];
       let step = pageParam.step;
       let requests = 0;
-      while (picks.length < BATCH && requests < MAX_REQUESTS_PER_LOAD && step < maxSteps) {
+      while (
+        picks.length < BATCH &&
+        requests < MAX_REQUESTS_PER_LOAD &&
+        step < maxSteps
+      ) {
         const { tag, lane, page } = stepAt(step, tags.length);
         const key = `${tag}:${lane}`;
         step += 1;
@@ -118,39 +170,58 @@ export function useDeepDive() {
         });
         if (!res.hasNextPage) exhausted.add(key);
         const skip = new Set([...exclude.current, ...shown.current]);
-        const ranked = rankCandidates(res.media, profile, { minTagRank: settings?.minTagRank ?? 60, excludeIds: skip, limit: 50 }).filter(
-          (s) => formatAllowed(s.media.format, prefs),
-        );
+        const ranked = rankCandidates(res.media, profile, {
+          minTagRank: settings?.minTagRank ?? 60,
+          excludeIds: skip,
+          limit: 50,
+        }).filter((s) => formatAllowed(s.media.format, prefs));
         // Only a series' entry point (no anime prequel / parent story), one per
         // franchise — its earliest — and none you already have on your list.
         const firstOfSeries = new Map<string, (typeof ranked)[number]>();
         for (const s of ranked) {
           if (isContinuation(s.media)) continue;
           const key = seriesKey(s.media.title);
-          if (!key || listedSeries.current.has(key) || shownSeries.current.has(key)) continue;
+          if (
+            !key ||
+            listedSeries.current.has(key) ||
+            shownSeries.current.has(key)
+          )
+            continue;
           const held = firstOfSeries.get(key);
-          if (!held || (s.media.seasonYear ?? Infinity) < (held.media.seasonYear ?? Infinity)) firstOfSeries.set(key, s);
+          if (
+            !held ||
+            (s.media.seasonYear ?? Infinity) <
+              (held.media.seasonYear ?? Infinity)
+          )
+            firstOfSeries.set(key, s);
         }
         for (const [key, s] of firstOfSeries) {
           shownSeries.current.add(key);
           shown.current.add(s.media.id);
           picks.push({
             ...s,
-            gem: (s.media.popularity ?? Infinity) < GEM_MAX_POPULARITY && (s.media.averageScore ?? 0) >= GEM_MIN_SCORE,
+            gem:
+              (s.media.popularity ?? Infinity) < GEM_MAX_POPULARITY &&
+              (s.media.averageScore ?? 0) >= GEM_MIN_SCORE,
           });
         }
       }
       picks.sort((a, b) => b.score - a.score);
-      return { picks, next: step < maxSteps ? { step, exhausted: [...exhausted] } : null };
+      return {
+        picks,
+        next: step < maxSteps ? { step, exhausted: [...exhausted] } : null,
+      };
     },
     getNextPageParam: (last) => last.next ?? undefined,
   });
 
   // Flatten, and drop anything added to your list / hidden since it was found.
   const picks = useMemo(
-    () => (query.data?.pages ?? []).flatMap((p) => p.picks).filter((p) => !exclude.current.has(p.media.id)),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-filter when the list or hidden set changes
-    [query.data, all, data?.pickedIds],
+    () =>
+      (query.data?.pages ?? [])
+        .flatMap((p) => p.picks)
+        .filter((p) => !excludeSet.has(p.media.id)),
+    [query.data, excludeSet],
   );
   return { ...query, picks };
 }

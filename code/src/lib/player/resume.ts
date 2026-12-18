@@ -4,8 +4,9 @@
  * player store; a paired phone reads and writes it through server.rs, which
  * pins the record to the profile that phone was paired as.
  */
-import { Store } from "@tauri-apps/plugin-store";
+
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Store } from "@tauri-apps/plugin-store";
 import { getActiveProfileId } from "@/lib/profiles";
 import { inRemote, remoteInvoke } from "@/lib/remote";
 import { inTauri } from "@/lib/secrets";
@@ -36,7 +37,12 @@ function key(mediaId: number): string | null {
 function valid(v: unknown): ResumePoint | null {
   const r = v as Partial<ResumePoint> | null;
   return r && typeof r.episode === "number" && typeof r.at === "number"
-    ? { episode: r.episode, at: r.at, duration: r.duration ?? 0, updatedAt: r.updatedAt ?? 0 }
+    ? {
+        episode: r.episode,
+        at: r.at,
+        duration: r.duration ?? 0,
+        updatedAt: r.updatedAt ?? 0,
+      }
     : null;
 }
 
@@ -53,19 +59,25 @@ export async function getResume(mediaId: number): Promise<ResumePoint | null> {
     if (inRemote()) return valid(await remoteInvoke("resume_get", { mediaId }));
     const k = key(mediaId);
     if (!k) return null;
-    if (!inTauri()) return valid(JSON.parse(localStorage.getItem(LS_PREFIX + k) ?? "null"));
+    if (!inTauri())
+      return valid(JSON.parse(localStorage.getItem(LS_PREFIX + k) ?? "null"));
     return valid(await (await Store.load(STORE)).get(k));
   } catch {
     return null;
   }
 }
 
-export async function getResumes(mediaIds: readonly number[]): Promise<Record<number, ResumePoint>> {
+export async function getResumes(
+  mediaIds: readonly number[],
+): Promise<Record<number, ResumePoint>> {
   const ids = normalizeIds(mediaIds);
   if (!ids.length) return {};
   try {
     if (inRemote()) {
-      const raw = await remoteInvoke<Record<string, unknown> | null>("resume_get_many", { mediaIds: ids });
+      const raw = await remoteInvoke<Record<string, unknown> | null>(
+        "resume_get_many",
+        { mediaIds: ids },
+      );
       const out: Record<number, ResumePoint> = {};
       if (raw && typeof raw === "object") {
         for (const id of ids) {
@@ -110,7 +122,10 @@ export async function getResumes(mediaIds: readonly number[]): Promise<Record<nu
 }
 
 /** `null` forgets it (episode finished or marked watched). */
-export async function setResume(mediaId: number, point: ResumePoint | null): Promise<void> {
+export async function setResume(
+  mediaId: number,
+  point: ResumePoint | null,
+): Promise<void> {
   try {
     if (inRemote()) {
       await remoteInvoke("resume_set", { mediaId, point });
@@ -133,10 +148,19 @@ export async function setResume(mediaId: number, point: ResumePoint | null): Pro
 }
 
 /** What to remember for a position report, or null when there's nothing worth resuming. */
-export function resumePointFor(episode: number, at: number, duration: number): ResumePoint | null {
+export function resumePointFor(
+  episode: number,
+  at: number,
+  duration: number,
+): ResumePoint | null {
   if (at < MIN_RESUME_SECS) return null;
   if (duration > 0 && at > duration - END_MARGIN_SECS) return null;
-  return { episode, at: Math.floor(at), duration: Math.floor(duration), updatedAt: Date.now() };
+  return {
+    episode,
+    at: Math.floor(at),
+    duration: Math.floor(duration),
+    updatedAt: Date.now(),
+  };
 }
 
 export function resumeQueryKey(mediaId: number) {

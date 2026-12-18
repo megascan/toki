@@ -22,12 +22,18 @@ export function SettingsGroup({
         <div className="flex flex-wrap items-end justify-between gap-2 px-1">
           <div className="min-w-0">
             {title ? <h3 className="toki-section-title">{title}</h3> : null}
-            {description ? <p className="mt-1 text-xs text-text-muted">{description}</p> : null}
+            {description ? (
+              <p className="mt-1 text-xs text-text-muted">{description}</p>
+            ) : null}
           </div>
-          {actions ? <div className="flex items-center gap-2">{actions}</div> : null}
+          {actions ? (
+            <div className="flex items-center gap-2">{actions}</div>
+          ) : null}
         </div>
       ) : null}
-      <div className="divide-y divide-border rounded-lg border border-border bg-surface">{children}</div>
+      <div className="divide-y divide-border rounded-lg border border-border bg-surface">
+        {children}
+      </div>
     </section>
   );
 }
@@ -52,14 +58,20 @@ export function SettingsRow({
     <div
       className={cn(
         "px-4 py-3.5",
-        stacked ? "space-y-3" : "flex flex-wrap items-center justify-between gap-x-6 gap-y-2",
+        stacked
+          ? "space-y-3"
+          : "flex flex-wrap items-center justify-between gap-x-6 gap-y-2",
       )}
     >
       <Label htmlFor={htmlFor} className="block min-w-0 flex-1">
         <span className="block text-sm font-medium text-text">{label}</span>
-        {hint ? <span className="mt-0.5 block text-xs text-text-muted">{hint}</span> : null}
+        {hint ? (
+          <span className="mt-0.5 block text-xs text-text-muted">{hint}</span>
+        ) : null}
       </Label>
-      {children ? <div className={cn(!stacked && "shrink-0")}>{children}</div> : null}
+      {children ? (
+        <div className={cn(!stacked && "shrink-0")}>{children}</div>
+      ) : null}
     </div>
   );
 }
@@ -86,13 +98,17 @@ export function Switch({
       onClick={() => onChange(!checked)}
       className={cn(
         "toki-hit toki-hit-lg relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150",
-        checked ? "bg-accent" : "bg-surface-active ring-1 ring-inset ring-border-control",
+        checked
+          ? "bg-accent"
+          : "bg-surface-active ring-1 ring-inset ring-border-control",
       )}
     >
       <span
         className={cn(
           "inline-block size-3.5 rounded-full transition-transform duration-150",
-          checked ? "translate-x-[18px] bg-accent-fg" : "translate-x-[3px] bg-text-secondary",
+          checked
+            ? "translate-x-[18px] bg-accent-fg"
+            : "translate-x-[3px] bg-text-secondary",
         )}
         aria-hidden
       />

@@ -11,7 +11,13 @@
  * beat embeddings alone (recall@10 0.39 vs 0.31), and tags + ~35% embedding
  * beat both (0.41, MRR 0.53 → 0.59). So candidates still need a tag match.
  */
-import { MAX_PICKS_PER_SCAN, MIN_MATCH_SCORE, scoreMediaAgainstProfile, type MediaTag, type TagWeight } from "./engine";
+import {
+  MAX_PICKS_PER_SCAN,
+  type MediaTag,
+  MIN_MATCH_SCORE,
+  scoreMediaAgainstProfile,
+  type TagWeight,
+} from "./engine";
 
 export type TasteVector = {
   mediaId: number;
@@ -95,7 +101,11 @@ export function blendRank<M extends { id: number; tags: MediaTag[] | null }>(
   const simPct = percentiles(rows.map((r) => r.similarity));
 
   return rows
-    .map((r, i) => ({ ...r, blend: (1 - SIMILARITY_WEIGHT) * tagPct[i] + SIMILARITY_WEIGHT * simPct[i] }))
+    .map((r, i) => ({
+      ...r,
+      blend:
+        (1 - SIMILARITY_WEIGHT) * tagPct[i] + SIMILARITY_WEIGHT * simPct[i],
+    }))
     .filter((r) => r.score >= MIN_MATCH_SCORE && r.matchedTags.length > 0)
     .sort((a, b) => b.blend - a.blend)
     .slice(0, options.limit ?? MAX_PICKS_PER_SCAN);

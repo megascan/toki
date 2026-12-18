@@ -9,7 +9,7 @@
  *
  * `/` or Ctrl/⌘+K focuses it from anywhere; ↑/↓ move, Enter opens, Esc clears then closes.
  */
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -23,13 +23,21 @@ import {
   Hash,
   Library,
   Loader2,
+  type LucideIcon,
   Radio,
   Search,
   Shapes,
   SlidersHorizontal,
   X,
-  type LucideIcon,
 } from "lucide-react";
+import {
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Cover, StatusLabel } from "@/components/anime";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { browseAnime, seasonLabel, seasonOf } from "@/lib/anilist/browse";
@@ -38,18 +46,22 @@ import type { Media, MediaListEntry } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { useListedMap } from "@/lib/discover/hooks";
 import { PAGES, pageRank } from "@/lib/search-pages";
-import { suggestFilters, type SuggestionKind } from "@/lib/search-suggest";
+import { type SuggestionKind, suggestFilters } from "@/lib/search-suggest";
 import { cn } from "@/lib/utils";
 
 const RECENT_KEY = "toki:recent-searches";
 const MAX_RECENT = 5;
 /** Shortcut keys in the platform's own words. */
-const MOD_KEYS = /Mac|iPhone|iPad/.test(navigator.platform) ? ["⌘", "K"] : ["Ctrl", "K"];
+const MOD_KEYS = /Mac|iPhone|iPad/.test(navigator.platform)
+  ? ["⌘", "K"]
+  : ["Ctrl", "K"];
 
 function readRecent(): string[] {
   try {
     const v = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(0, MAX_RECENT) : [];
+    return Array.isArray(v)
+      ? v.filter((x): x is string => typeof x === "string").slice(0, MAX_RECENT)
+      : [];
   } catch {
     return [];
   }
@@ -68,8 +80,17 @@ function useDebounced<T>(value: T, ms: number): T {
   return v;
 }
 
-function titleMatches(media: Pick<Media, "title" | "synonyms">, q: string): number {
-  const titles = [media.title.english, media.title.romaji, media.title.userPreferred, media.title.native, ...(media.synonyms ?? [])];
+function titleMatches(
+  media: Pick<Media, "title" | "synonyms">,
+  q: string,
+): number {
+  const titles = [
+    media.title.english,
+    media.title.romaji,
+    media.title.userPreferred,
+    media.title.native,
+    ...(media.synonyms ?? []),
+  ];
   let best = 0;
   for (const t of titles) {
     const s = t?.toLowerCase();
@@ -132,11 +153,17 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
   // `/` and Ctrl/⌘+K focus the field from anywhere (not while typing elsewhere).
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      const k = (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k";
+      const k =
+        (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k";
       const slash = e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey;
       if (!k && !slash) return;
       const t = e.target as HTMLElement | null;
-      if (slash && t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (
+        slash &&
+        t &&
+        (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))
+      )
+        return;
       e.preventDefault();
       inputRef.current?.focus();
       inputRef.current?.select();
@@ -150,21 +177,26 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
     return all
       .map((e) => ({ e, rank: titleMatches(e.media, lower) }))
       .filter((x) => x.rank > 0)
-      .sort((a, b) => b.rank - a.rank || (b.e.updatedAt ?? 0) - (a.e.updatedAt ?? 0))
+      .sort(
+        (a, b) =>
+          b.rank - a.rank || (b.e.updatedAt ?? 0) - (a.e.updatedAt ?? 0),
+      )
       .slice(0, 4)
       .map((x) => x.e);
   }, [all, lower]);
 
   const remote = useQuery({
     queryKey: ["anilist", "quick-search", debounced],
-    queryFn: () => browseAnime(token, { q: debounced, sort: "relevance" }, 1, 8),
+    queryFn: () =>
+      browseAnime(token, { q: debounced, sort: "relevance" }, 1, 8),
     enabled: open && debounced.length >= 2,
     staleTime: 5 * 60_000,
     placeholderData: keepPreviousData,
     retry: false,
   });
   // Older results stay up while the next query loads, but never for a cleared field.
-  const remoteMedia = debounced.length >= 2 && query ? (remote.data?.media ?? []) : [];
+  const remoteMedia =
+    debounced.length >= 2 && query ? (remote.data?.media ?? []) : [];
 
   // Somewhere to go before you've typed anything.
   const jumps = useMemo((): Item[] => {
@@ -176,7 +208,8 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
         label: "Trending now",
         hint: "Browse",
         icon: Flame,
-        go: () => void navigate({ to: "/search", search: { sort: "trending" } }),
+        go: () =>
+          void navigate({ to: "/search", search: { sort: "trending" } }),
       },
       {
         kind: "goto",
@@ -185,7 +218,15 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
         hint: "Browse",
         icon: CalendarDays,
         go: () =>
-          void navigate({ to: "/search", search: { season: now.season, yearFrom: now.year, yearTo: now.year, sort: "popularity" } }),
+          void navigate({
+            to: "/search",
+            search: {
+              season: now.season,
+              yearFrom: now.year,
+              yearTo: now.year,
+              sort: "popularity",
+            },
+          }),
       },
       {
         kind: "goto",
@@ -193,14 +234,18 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
         label: "What you're watching",
         hint: "Library",
         icon: Library,
-        go: () => void navigate({ to: "/library", search: { status: "CURRENT" } }),
+        go: () =>
+          void navigate({ to: "/library", search: { status: "CURRENT" } }),
       },
     ];
   }, [navigate]);
 
   // Categories, seasons, years, formats… → Browse with those filters.
   const catalogue = useCatalogue();
-  const suggestions = useMemo(() => suggestFilters(query, catalogue.data), [query, catalogue.data]);
+  const suggestions = useMemo(
+    () => suggestFilters(query, catalogue.data),
+    [query, catalogue.data],
+  );
   const filtersFirst = suggestions[0]?.strong ?? false;
   const filters = useMemo(
     (): Item[] =>
@@ -234,28 +279,54 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
   }, [lower, navigate]);
 
   const items: Item[] = useMemo(() => {
-    if (!query) return [...recent.map((text): Item => ({ kind: "recent", text })), ...jumps];
+    if (!query)
+      return [
+        ...recent.map((text): Item => ({ kind: "recent", text })),
+        ...jumps,
+      ];
     const onList = new Set(local.map((e) => e.media.id));
-    const onYourList = local.map((entry): Item => ({ kind: "list", media: entry.media, entry }));
+    const onYourList = local.map(
+      (entry): Item => ({ kind: "list", media: entry.media, entry }),
+    );
     // "isekai" or "fall 2024" means the category; a title fragment means the show.
     return [
-      ...(filtersFirst ? [...filters, ...onYourList] : [...onYourList, ...filters]),
+      ...(filtersFirst
+        ? [...filters, ...onYourList]
+        : [...onYourList, ...filters]),
       ...pages,
       ...remoteMedia
         .filter((m) => !onList.has(m.id))
         .slice(0, 6)
-        .map((m): Item => ({ kind: "anilist", media: m, entry: listed.get(m.id) })),
+        .map(
+          (m): Item => ({ kind: "anilist", media: m, entry: listed.get(m.id) }),
+        ),
       { kind: "all", text: query },
     ];
-  }, [query, recent, jumps, local, filters, filtersFirst, pages, remoteMedia, listed]);
+  }, [
+    query,
+    recent,
+    jumps,
+    local,
+    filters,
+    filtersFirst,
+    pages,
+    remoteMedia,
+    listed,
+  ]);
 
-  useEffect(() => setActive(0), [query]);
+  useEffect(() => {
+    void query;
+    setActive(0);
+  }, [query]);
   const activeIndex = Math.min(active, items.length - 1);
 
   function remember(text: string) {
     const t = text.trim();
     if (!t) return;
-    const next = [t, ...recent.filter((r) => r.toLowerCase() !== t.toLowerCase())].slice(0, MAX_RECENT);
+    const next = [
+      t,
+      ...recent.filter((r) => r.toLowerCase() !== t.toLowerCase()),
+    ].slice(0, MAX_RECENT);
     setRecent(next);
     saveRecent(next);
   }
@@ -286,7 +357,10 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
         break;
       default:
         remember(query);
-        void navigate({ to: "/media/$id", params: { id: String(item.media.id) } });
+        void navigate({
+          to: "/media/$id",
+          params: { id: String(item.media.id) },
+        });
     }
     setQ("");
     close();
@@ -298,7 +372,10 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
       setOpen(true);
       if (!items.length) return;
       const step = e.key === "ArrowDown" ? 1 : -1;
-      setActive((i) => (Math.min(i, items.length - 1) + step + items.length) % items.length);
+      setActive(
+        (i) =>
+          (Math.min(i, items.length - 1) + step + items.length) % items.length,
+      );
     } else if (e.key === "Enter") {
       e.preventDefault();
       choose(open ? items[activeIndex] : undefined);
@@ -314,7 +391,8 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
   const searching = remote.isFetching && debounced.length >= 2;
 
   // Section labels render before the first item of each group.
-  const firstOf = (kind: Item["kind"]) => items.findIndex((it) => it.kind === kind);
+  const firstOf = (kind: Item["kind"]) =>
+    items.findIndex((it) => it.kind === kind);
   const labels: Record<number, ReactNode> = {};
   if (firstOf("recent") >= 0) {
     labels[firstOf("recent")] = (
@@ -337,13 +415,21 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
       </SectionLabel>
     );
   }
-  const firstIn = (section: string) => items.findIndex((it) => it.kind === "goto" && it.section === section);
-  if (firstIn("jump") >= 0) labels[firstIn("jump")] = <SectionLabel>Jump to</SectionLabel>;
-  if (firstOf("list") >= 0) labels[firstOf("list")] = <SectionLabel>On your list</SectionLabel>;
-  if (firstIn("filter") >= 0) labels[firstIn("filter")] = <SectionLabel>Categories &amp; filters</SectionLabel>;
-  if (firstIn("page") >= 0) labels[firstIn("page")] = <SectionLabel>Go to</SectionLabel>;
+  const firstIn = (section: string) =>
+    items.findIndex((it) => it.kind === "goto" && it.section === section);
+  if (firstIn("jump") >= 0)
+    labels[firstIn("jump")] = <SectionLabel>Jump to</SectionLabel>;
+  if (firstOf("list") >= 0)
+    labels[firstOf("list")] = <SectionLabel>On your list</SectionLabel>;
+  if (firstIn("filter") >= 0)
+    labels[firstIn("filter")] = (
+      <SectionLabel>Categories &amp; filters</SectionLabel>
+    );
+  if (firstIn("page") >= 0)
+    labels[firstIn("page")] = <SectionLabel>Go to</SectionLabel>;
   const firstRemote = firstOf("anilist");
-  if (firstRemote >= 0) labels[firstRemote] = <SectionLabel>From AniList</SectionLabel>;
+  if (firstRemote >= 0)
+    labels[firstRemote] = <SectionLabel>From AniList</SectionLabel>;
 
   const attached = showPanel && !compact;
 
@@ -385,12 +471,19 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
           className={cn(
             "h-9 w-full border border-border-control bg-surface pl-9 text-[13px] pointer-coarse:h-11 text-text transition-[background-color,border-color,border-radius] duration-150 placeholder:text-text-muted",
             "hover:bg-surface-hover focus:bg-surface focus:outline-none focus-visible:outline-none",
-            attached ? "rounded-t-lg rounded-b-none border-border-control" : "rounded-lg focus:border-text-muted",
+            attached
+              ? "rounded-t-lg rounded-b-none border-border-control"
+              : "rounded-lg focus:border-text-muted",
             compact ? "pr-9" : "pr-20",
           )}
         />
         <span className="absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-1">
-          {searching ? <Loader2 className="size-3.5 animate-spin text-text-muted" aria-hidden /> : null}
+          {searching ? (
+            <Loader2
+              className="size-3.5 animate-spin text-text-muted"
+              aria-hidden
+            />
+          ) : null}
           {q ? (
             <button
               type="button"
@@ -413,7 +506,6 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
 
       {showPanel ? (
         <div
-          onMouseDown={(e) => e.preventDefault()}
           className={cn(
             "z-50 overflow-hidden border border-border bg-surface shadow-2xl shadow-black/50",
             // Phone: a full-screen overlay between the toolbar and the tab bar
@@ -423,14 +515,19 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
               : "absolute inset-x-0 top-full -mt-px rounded-b-lg border-t-border/60 border-x-text-muted/30 border-b-text-muted/30",
           )}
         >
-          <ul
+          <div
             id={listId}
             role="listbox"
+            tabIndex={-1}
             aria-label="Search results"
-            className={cn("overflow-y-auto overscroll-contain p-1.5", compact ? "min-h-0 flex-1" : "max-h-[min(32rem,70vh)]")}
+            onMouseDown={(e) => e.preventDefault()}
+            className={cn(
+              "overflow-y-auto overscroll-contain p-1.5",
+              compact ? "min-h-0 flex-1" : "max-h-[min(32rem,70vh)]",
+            )}
           >
             {items.map((item, i) => (
-              <li key={itemKey(item)}>
+              <div key={itemKey(item)}>
                 {labels[i]}
                 <Option
                   id={optionId(i)}
@@ -440,18 +537,20 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
                   onHover={() => setActive(i)}
                   onChoose={() => choose(item)}
                 />
-              </li>
+              </div>
             ))}
             {query && firstRemote < 0 && searching ? (
-              <li className="flex items-center gap-2 px-2.5 py-2.5 text-xs text-text-muted">
+              <div className="flex items-center gap-2 px-2.5 py-2.5 text-xs text-text-muted">
                 <Loader2 className="size-3.5 animate-spin" aria-hidden />
                 Searching AniList…
-              </li>
+              </div>
             ) : null}
             {query && firstRemote < 0 && !searching && remote.isError ? (
-              <li className="px-2.5 py-2.5 text-xs text-text-muted">Couldn't reach AniList — showing your list only.</li>
+              <div className="px-2.5 py-2.5 text-xs text-text-muted">
+                Couldn't reach AniList — showing your list only.
+              </div>
             ) : null}
-          </ul>
+          </div>
           {compact ? null : (
             <div className="flex items-center gap-4 border-t border-border bg-bg/40 px-3 py-2 text-[11px] text-text-muted">
               <span className="flex items-center gap-1.5">
@@ -486,9 +585,18 @@ function Key({ children }: { children: ReactNode }) {
   );
 }
 
-function SectionLabel({ children, action }: { children: ReactNode; action?: ReactNode }) {
+function SectionLabel({
+  children,
+  action,
+}: {
+  children: ReactNode;
+  action?: ReactNode;
+}) {
   return (
-    <div className="flex items-center justify-between px-2.5 pb-1 pt-2.5" role="presentation">
+    <div
+      className="flex items-center justify-between px-2.5 pb-1 pt-2.5"
+      role="presentation"
+    >
       <span className="toki-section-title">{children}</span>
       {action}
     </div>
@@ -502,7 +610,9 @@ function Highlight({ text, query }: { text: string; query: string }) {
   return (
     <>
       {text.slice(0, i)}
-      <mark className="bg-transparent font-semibold text-accent">{text.slice(i, i + query.length)}</mark>
+      <mark className="bg-transparent font-semibold text-accent">
+        {text.slice(i, i + query.length)}
+      </mark>
       {text.slice(i + query.length)}
     </>
   );
@@ -527,39 +637,69 @@ function Option({
     "relative flex w-full cursor-default items-center gap-3 rounded-md px-2.5 text-left transition-colors duration-100",
     active ? "bg-surface-active" : "hover:bg-surface-hover",
   );
-  const props = { id, role: "option", "aria-selected": active, onMouseMove: onHover, onClick: onChoose } as const;
+  const props = {
+    id,
+    role: "option",
+    "aria-selected": active,
+    onMouseMove: onHover,
+    onClick: onChoose,
+  } as const;
   const enter = active ? (
-    <CornerDownLeft className="size-3.5 shrink-0 text-text-muted pointer-coarse:hidden" aria-hidden />
+    <CornerDownLeft
+      className="size-3.5 shrink-0 text-text-muted pointer-coarse:hidden"
+      aria-hidden
+    />
   ) : null;
 
   if (item.kind === "recent" || item.kind === "goto" || item.kind === "all") {
-    const Icon = item.kind === "recent" ? Clock : item.kind === "goto" ? item.icon : Search;
+    const Icon =
+      item.kind === "recent"
+        ? Clock
+        : item.kind === "goto"
+          ? item.icon
+          : Search;
     const twoLine = item.kind === "goto" && Boolean(item.description);
     return (
-      <div {...props} className={cn(base, twoLine ? "py-1.5 text-[13px]" : "h-9 text-[13px]")}>
+      <div
+        {...props}
+        className={cn(base, twoLine ? "py-1.5 text-[13px]" : "h-9 text-[13px]")}
+      >
         <span
           className={cn(
             "flex shrink-0 items-center justify-center rounded-md",
             twoLine ? "size-8" : "size-6",
-            item.kind === "recent" ? "text-text-muted" : "bg-accent/10 text-accent",
+            item.kind === "recent"
+              ? "text-text-muted"
+              : "bg-accent/10 text-accent",
           )}
         >
           <Icon className={twoLine ? "size-4" : "size-3.5"} aria-hidden />
         </span>
         {item.kind === "recent" ? (
-          <span className="min-w-0 flex-1 truncate text-text-secondary">{item.text}</span>
+          <span className="min-w-0 flex-1 truncate text-text-secondary">
+            {item.text}
+          </span>
         ) : item.kind === "goto" ? (
           <>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-text">
-                {item.section === "jump" ? item.label : <Highlight text={item.label} query={query} />}
+                {item.section === "jump" ? (
+                  item.label
+                ) : (
+                  <Highlight text={item.label} query={query} />
+                )}
               </span>
-              {item.description ? <span className="mt-0.5 block truncate text-xs text-text-muted">{item.description}</span> : null}
+              {item.description ? (
+                <span className="mt-0.5 block truncate text-xs text-text-muted">
+                  {item.description}
+                </span>
+              ) : null}
             </span>
             <span
               className={cn(
                 "shrink-0 text-[11px] text-text-muted",
-                item.section !== "jump" && "rounded-md border border-border px-1.5 py-0.5",
+                item.section !== "jump" &&
+                  "rounded-md border border-border px-1.5 py-0.5",
               )}
             >
               {item.hint}
@@ -568,9 +708,13 @@ function Option({
         ) : (
           <>
             <span className="min-w-0 flex-1 truncate text-text">
-              See all results for <span className="font-semibold">“{item.text}”</span>
+              See all results for{" "}
+              <span className="font-semibold">“{item.text}”</span>
             </span>
-            <ArrowRight className="size-3.5 shrink-0 text-text-muted" aria-hidden />
+            <ArrowRight
+              className="size-3.5 shrink-0 text-text-muted"
+              aria-hidden
+            />
           </>
         )}
         {item.kind === "all" ? null : enter}
@@ -581,23 +725,32 @@ function Option({
   const m = item.media;
   const meta = [
     m.format?.replace(/_/g, " "),
-    m.season && m.seasonYear ? seasonLabel(m.season, m.seasonYear) : m.seasonYear,
+    m.season && m.seasonYear
+      ? seasonLabel(m.season, m.seasonYear)
+      : m.seasonYear,
     m.episodes ? `${m.episodes} eps` : null,
   ].filter(Boolean);
   const e = item.entry;
 
   return (
     <div {...props} className={cn(base, "py-1.5")}>
-      <Cover entry={{ media: m }} size="medium" className="h-14 w-10 shrink-0 rounded-md" />
+      <Cover
+        entry={{ media: m }}
+        size="medium"
+        className="h-14 w-10 shrink-0 rounded-md"
+      />
       <div className="min-w-0 flex-1">
         <div className="truncate text-[13px] font-medium text-text">
           <Highlight text={mediaDisplayTitle(m)} query={query} />
         </div>
-        <div className="mt-0.5 truncate text-xs text-text-muted">{meta.join(" · ") || "Anime"}</div>
+        <div className="mt-0.5 truncate text-xs text-text-muted">
+          {meta.join(" · ") || "Anime"}
+        </div>
       </div>
       {e ? (
         <span className="shrink-0 rounded-md bg-bg/60 px-2 py-1 text-[11px]">
-          {item.kind === "list" && (e.status === "CURRENT" || e.status === "REPEATING") ? (
+          {item.kind === "list" &&
+          (e.status === "CURRENT" || e.status === "REPEATING") ? (
             <span className="tabular-nums text-text-secondary">
               Ep {e.progress}
               {m.episodes ? ` / ${m.episodes}` : ""}

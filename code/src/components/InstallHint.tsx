@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
 import { MoreVertical, Share, Smartphone, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import { inRemote, installPlatform, isStandalone } from "@/lib/remote";
 
 const DISMISSED_KEY = "toki:install-hint:dismissed";
@@ -14,7 +14,10 @@ type InstallPromptEvent = Event & { prompt: () => Promise<void> };
  */
 export function InstallHint() {
   const [show, setShow] = useState(
-    () => inRemote() && !isStandalone() && localStorage.getItem(DISMISSED_KEY) !== "1",
+    () =>
+      inRemote() &&
+      !isStandalone() &&
+      localStorage.getItem(DISMISSED_KEY) !== "1",
   );
   const [prompt, setPrompt] = useState<InstallPromptEvent | null>(null);
 
@@ -36,7 +39,10 @@ export function InstallHint() {
   };
 
   return (
-    <div className="flex items-start gap-3 rounded-lg border border-accent/30 bg-accent/5 px-4 py-3" role="status">
+    <div
+      className="flex items-start gap-3 rounded-lg border border-accent/30 bg-accent/5 px-4 py-3"
+      role="status"
+    >
       <Smartphone className="mt-0.5 size-4 shrink-0 text-accent" aria-hidden />
       <div className="min-w-0 flex-1 text-sm text-text-secondary">
         <p className="font-semibold text-text">Put Toki on your home screen</p>
@@ -45,13 +51,22 @@ export function InstallHint() {
             "Opens full-screen like an app, already signed in."
           ) : platform === "ios" ? (
             <>
-              Tap <Share className="inline size-3.5 align-[-2px]" aria-label="Share" /> in Safari, then{" "}
+              Tap{" "}
+              <Share
+                className="inline size-3.5 align-[-2px]"
+                aria-label="Share"
+              />{" "}
+              in Safari, then{" "}
               <span className="text-text">Add to Home Screen</span>.
             </>
           ) : platform === "android" ? (
             <>
-              Open the browser menu <MoreVertical className="inline size-3.5 align-[-2px]" aria-label="menu" />, then{" "}
-              <span className="text-text">Add to Home screen</span>.
+              Open the browser menu{" "}
+              <MoreVertical
+                className="inline size-3.5 align-[-2px]"
+                aria-label="menu"
+              />
+              , then <span className="text-text">Add to Home screen</span>.
             </>
           ) : (
             <>Use your browser's “Add to Home Screen” or “Install” option.</>

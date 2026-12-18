@@ -16,7 +16,9 @@ export function Rise({
   return (
     <div
       className={cn("toki-rise", className)}
-      style={{ "--i": cap !== undefined ? Math.min(i, cap) : i } as CSSProperties}
+      style={
+        { "--i": cap !== undefined ? Math.min(i, cap) : i } as CSSProperties
+      }
     >
       {children}
     </div>

@@ -14,19 +14,19 @@
  * change only cost the AniList fetch.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  type AniTitles,
   chooseHit,
   defaultQueryFromTitles,
   episodeTitleFor,
+  type MatchTarget,
   matchScore,
   rankListings,
   resolveRanked,
   titleQueryCandidates,
-  type AniTitles,
-  type MatchTarget,
 } from "../src/lib/player/matching";
 
 const COUNT = Number(process.argv[2] ?? 1000);
@@ -69,7 +69,10 @@ async function get(url: string): Promise<string> {
   for (let attempt = 0; ; attempt++) {
     try {
       const body = await slot(async () => {
-        const res = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(20_000) });
+        const res = await fetch(url, {
+          headers: { "User-Agent": UA },
+          signal: AbortSignal.timeout(20_000),
+        });
         if (res.status === 429) {
           const wait = Number(res.headers.get("retry-after")) || 30;
           await new Promise((r) => setTimeout(r, wait * 1000));
@@ -83,38 +86,71 @@ async function get(url: string): Promise<string> {
       return body;
     } catch (e) {
       if (attempt >= 8) throw e;
-      await new Promise((r) => setTimeout(r, Math.min(60_000, 3000 * 2 ** attempt)));
+      await new Promise((r) =>
+        setTimeout(r, Math.min(60_000, 3000 * 2 ** attempt)),
+      );
     }
   }
 }
 
 // ─── ani-cli's scraping, ported 1:1 ─────────────────────────────────────────
 
-type Listing = { id: string; title: string; jname?: string; kind?: string; episodes?: number; anilistId?: number; malId?: number; year?: number };
+type Listing = {
+  id: string;
+  title: string;
+  jname?: string;
+  kind?: string;
+  episodes?: number;
+  anilistId?: number;
+  malId?: number;
+  year?: number;
+};
 
-const unescape = (s: string) => s.replace(/&#039;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+const unescapeHtml = (s: string) =>
+  s
+    .replace(/&#039;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&");
 
 async function search(query: string): Promise<Listing[]> {
   return PROVIDER === "miruro" ? miruroSearch(query) : hianimeSearch(query);
 }
 
-async function episodeNames(id: string): Promise<{ number: string; title: string }[]> {
-  return PROVIDER === "miruro" ? (await miruroWatch(id)).episodes : hianimeEpisodeNames(id);
+async function episodeNames(
+  id: string,
+): Promise<{ number: string; title: string }[]> {
+  return PROVIDER === "miruro"
+    ? (await miruroWatch(id)).episodes
+    : hianimeEpisodeNames(id);
 }
 
 async function episodes(id: string): Promise<Set<string>> {
-  return PROVIDER === "miruro" ? new Set((await miruroWatch(id)).episodes.map((e) => e.number)) : hianimeEpisodes(id);
+  return PROVIDER === "miruro"
+    ? new Set((await miruroWatch(id)).episodes.map((e) => e.number))
+    : hianimeEpisodes(id);
 }
 
-async function seasons(id: string): Promise<{ id: string; title: string; label: string }[]> {
-  return PROVIDER === "miruro" ? (await miruroWatch(id)).seasons : hianimeSeasons(id);
+async function seasons(
+  id: string,
+): Promise<{ id: string; title: string; label: string }[]> {
+  return PROVIDER === "miruro"
+    ? (await miruroWatch(id)).seasons
+    : hianimeSeasons(id);
 }
 
-async function aired(id: string): Promise<{ y: number; m: number; d?: number } | null> {
-  return PROVIDER === "miruro" ? (await miruroWatch(id)).aired : hianimeAired(id);
+async function aired(
+  id: string,
+): Promise<{ y: number; m: number; d?: number } | null> {
+  return PROVIDER === "miruro"
+    ? (await miruroWatch(id)).aired
+    : hianimeAired(id);
 }
 
-function lastQuoted(s: string, key: string, allowEmpty: boolean): string | undefined {
+function lastQuoted(
+  s: string,
+  key: string,
+  allowEmpty: boolean,
+): string | undefined {
   let end = s.length;
   for (;;) {
     const at = s.lastIndexOf(key, end - 1);
@@ -147,10 +183,20 @@ function jsString(s: string): string | undefined {
   }
 }
 
-const MIRURO_KIND: Record<string, string> = { TV: "TV", TV_SHORT: "TV", MOVIE: "Movie", OVA: "OVA", ONA: "ONA", SPECIAL: "Special", MUSIC: "Music" };
+const MIRURO_KIND: Record<string, string> = {
+  TV: "TV",
+  TV_SHORT: "TV",
+  MOVIE: "Movie",
+  OVA: "OVA",
+  ONA: "ONA",
+  SPECIAL: "Special",
+  MUSIC: "Music",
+};
 
 async function miruroSearch(query: string): Promise<Listing[]> {
-  const page = await get(`${MIRURO}/search?q=${encodeURIComponent(query.replace(/ /g, "+"))}`);
+  const page = await get(
+    `${MIRURO}/search?q=${encodeURIComponent(query.replace(/ /g, "+"))}`,
+  );
   const out: Listing[] = [];
   for (const line of page.split("\n").filter((l) => l.includes("items:["))) {
     let body = line.slice(line.lastIndexOf("items:[") + 7);
@@ -159,15 +205,22 @@ async function miruroSearch(query: string): Promise<Listing[]> {
     const pieces = body.split('},{id:"');
     pieces.forEach((p, i) => {
       const item = `${i > 0 ? '{id:"' : ""}${p}${i < pieces.length - 1 ? "}" : ""}`;
-      const m = item.match(/^\{id:"([^"]+)".*external_ids:\{(.*)\},title:\{(.*)\},format:(.*)$/s);
+      const m = item.match(
+        /^\{id:"([^"]+)".*external_ids:\{(.*)\},title:\{(.*)\},format:(.*)$/s,
+      );
       if (!m) return;
       const [, id, ext, title, tail] = m;
       const anilist = lastSingleId(ext, 'anilist:["');
       if (!anilist) return;
-      const shown = lastQuoted(title, 'english:"', false) ?? lastQuoted(title, 'romaji:"', true) ?? title;
+      const shown =
+        lastQuoted(title, 'english:"', false) ??
+        lastQuoted(title, 'romaji:"', true) ??
+        title;
       const ri = title.indexOf('romaji:"');
       const romaji = ri >= 0 ? jsString(title.slice(ri + 8)) : undefined;
-      const counts = tail.match(/episode_counts:\{[^}]*?sub:(\d+)/)?.[1] ?? tail.match(/episode_count:(\d+)/)?.[1];
+      const counts =
+        tail.match(/episode_counts:\{[^}]*?sub:(\d+)/)?.[1] ??
+        tail.match(/episode_count:(\d+)/)?.[1];
       const year = tail.match(/season_year:(\d+)/)?.[1];
       const mal = lastSingleId(ext, 'mal:["');
       out.push({
@@ -194,7 +247,10 @@ const watchCache = new Map<string, Promise<Watch>>();
 
 function miruroWatch(id: string): Promise<Watch> {
   let p = watchCache.get(id);
-  if (!p) watchCache.set(id, (p = loadWatch(id)));
+  if (!p) {
+    p = loadWatch(id);
+    watchCache.set(id, p);
+  }
   return p;
 }
 
@@ -211,7 +267,8 @@ function deferred(page: string, key: string): string | undefined {
 
 async function loadWatch(id: string): Promise<Watch> {
   const page = await get(`${MIRURO}/watch/${id}/x?ep=1`);
-  const re = /[,{;]number:([0-9]+(?:[.][0-9]+)?)|[.]number=([0-9]+(?:[.][0-9]+)?)/g;
+  const re =
+    /[,{;]number:([0-9]+(?:[.][0-9]+)?)|[.]number=([0-9]+(?:[.][0-9]+)?)/g;
   const nums = new Map<number, string>();
   for (const m of page.matchAll(re)) {
     const n = m[1] ?? m[2];
@@ -219,26 +276,40 @@ async function loadWatch(id: string): Promise<Watch> {
   }
   const titles = new Map<string, string>();
   const block = deferred(page, "episodesData") ?? "";
-  for (const m of block.matchAll(/(?:[,{;]number:|[.]number=)([0-9]+(?:[.][0-9]+)?)(?:,title:"|;\w+\.title=")/g)) {
+  for (const m of block.matchAll(
+    /(?:[,{;]number:|[.]number=)([0-9]+(?:[.][0-9]+)?)(?:,title:"|;\w+\.title=")/g,
+  )) {
     const t = jsString(block.slice((m.index ?? 0) + m[0].length));
     if (t != null && !titles.has(m[1])) titles.set(m[1], t);
   }
-  const episodes = [...nums.entries()].sort((a, b) => a[0] - b[0]).map(([, n]) => ({ number: n, title: titles.get(n) ?? "" }));
+  const episodes = [...nums.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, n]) => ({ number: n, title: titles.get(n) ?? "" }));
   const seasons = (deferred(page, "seasonsData") ?? "")
     .split('{id:"')
     .slice(1)
     .flatMap((item) => {
       const sid = item.slice(0, item.indexOf('"'));
       const head = item.split("},")[0];
-      const title = lastQuoted(head, 'english:"', false) ?? lastQuoted(head, 'romaji:"', true) ?? "";
+      const title =
+        lastQuoted(head, 'english:"', false) ??
+        lastQuoted(head, 'romaji:"', true) ??
+        "";
       const sn = item.match(/seasonNumber:(\d+)/)?.[1];
       const pn = item.match(/partNumber:(\d+)/)?.[1];
-      const label = `${sn ? `Season ${sn}` : ""}${pn ? ` Part ${pn}` : ""}`.trim();
+      const label =
+        `${sn ? `Season ${sn}` : ""}${pn ? ` Part ${pn}` : ""}`.trim();
       return sid && title ? [{ id: sid, title, label }] : [];
     });
   const media = page.slice(Math.max(0, page.indexOf("data:{media:{")));
   const sd = media.match(/startDate:\{year:(\d+),month:(\d+),day:(\d+|null)\}/);
-  const aired = sd ? { y: Number(sd[1]), m: Number(sd[2]), d: sd[3] === "null" ? undefined : Number(sd[3]) } : null;
+  const aired = sd
+    ? {
+        y: Number(sd[1]),
+        m: Number(sd[2]),
+        d: sd[3] === "null" ? undefined : Number(sd[3]),
+      }
+    : null;
   return { episodes, seasons, aired };
 }
 
@@ -248,17 +319,20 @@ async function hianimeSearch(query: string): Promise<Listing[]> {
   const main = page.split('id="main-sidebar"')[0].replace(/\n/g, " ");
   const out: Listing[] = [];
   for (const chunk of main.split('<div class="film-detail">').slice(1)) {
-    const m = chunk.match(/<h3 class="film-name">\s*<a href="[^"]*\/([^"/]*)"\s*title="([^"]*)"/);
-    if (m) out.push({ id: m[1], title: unescape(m[2]) });
+    const m = chunk.match(
+      /<h3 class="film-name">\s*<a href="[^"]*\/([^"/]*)"\s*title="([^"]*)"/,
+    );
+    if (m) out.push({ id: m[1], title: unescapeHtml(m[2]) });
   }
   // Card metadata, as player.rs search_meta reads it.
   for (const card of main.split('<div class="flw-item').slice(1)) {
     const detail = card.split('<div class="film-detail">')[1];
     const href = detail?.match(/<a href="([^"]*)"/)?.[1];
-    const l = href && out.find((o) => o.id === href.slice(href.lastIndexOf("/") + 1));
+    const l =
+      href && out.find((o) => o.id === href.slice(href.lastIndexOf("/") + 1));
     if (!l || !detail) continue;
     const jname = detail.match(/data-jname="([^"]*)"/)?.[1];
-    if (jname) l.jname = unescape(jname);
+    if (jname) l.jname = unescapeHtml(jname);
     l.kind = detail.match(/<span class="fdi-item">([^<]*)</)?.[1]?.trim();
     const eps = card.match(/tick-eps">\s*([^<]*)</)?.[1]?.trim();
     if (eps && /^\d+$/.test(eps)) l.episodes = Number(eps);
@@ -267,11 +341,15 @@ async function hianimeSearch(query: string): Promise<Listing[]> {
 }
 
 /** Episode numbers and titles, as player.rs parse_episode_list reads them. */
-async function hianimeEpisodeNames(id: string): Promise<{ number: string; title: string }[]> {
+async function hianimeEpisodeNames(
+  id: string,
+): Promise<{ number: string; title: string }[]> {
   const num = id.slice(id.lastIndexOf("-") + 1);
   const raw = await get(`${BASE}/api/theme/episode/list/${num}`);
   const page = raw
-    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
+      String.fromCharCode(parseInt(h, 16)),
+    )
     .replace(/\\/g, "");
   return page
     .split("ep-item")
@@ -280,26 +358,36 @@ async function hianimeEpisodeNames(id: string): Promise<{ number: string; title:
     .flatMap((item) => {
       const number = item.match(/data-number="([^"]*)"/)?.[1];
       const at = item.indexOf("ep-name");
-      const title = at >= 0 ? item.slice(at).match(/title="([^"]*)"/)?.[1] ?? "" : "";
-      return number ? [{ number, title: unescape(title) }] : [];
+      const title =
+        at >= 0 ? (item.slice(at).match(/title="([^"]*)"/)?.[1] ?? "") : "";
+      return number ? [{ number, title: unescapeHtml(title) }] : [];
     });
 }
 
 async function hianimeEpisodes(id: string): Promise<Set<string>> {
   const num = id.slice(id.lastIndexOf("-") + 1);
-  const page = (await get(`${BASE}/api/theme/episode/list/${num}`)).replace(/\\/g, "");
+  const page = (await get(`${BASE}/api/theme/episode/list/${num}`)).replace(
+    /\\/g,
+    "",
+  );
   const eps = new Set<string>();
   for (const item of page.split("ep-item").slice(1)) {
-    const m = item.match(/data-number="([^"]*)".*data-id="([0-9]+)".*\/watch\/([^?"]+)[?]ep=/);
+    const m = item.match(
+      /data-number="([^"]*)".*data-id="([0-9]+)".*\/watch\/([^?"]+)[?]ep=/,
+    );
     if (m && m[3] === id) eps.add(m[1]);
   }
   return eps;
 }
 
 /** A listing page's "More Seasons" strip, as player.rs parse_seasons reads it. */
-async function hianimeSeasons(id: string): Promise<{ id: string; title: string; label: string }[]> {
+async function hianimeSeasons(
+  id: string,
+): Promise<{ id: string; title: string; label: string }[]> {
   const page = await get(`${BASE}/${id}`);
-  const list = page.split('<div class="os-list">')[1]?.split('<div class="clearfix">')[0];
+  const list = page
+    .split('<div class="os-list">')[1]
+    ?.split('<div class="clearfix">')[0];
   if (!list) return [];
   return list
     .split('<a href="')
@@ -307,16 +395,34 @@ async function hianimeSeasons(id: string): Promise<{ id: string; title: string; 
     .flatMap((item) => {
       const href = item.slice(0, item.indexOf('"'));
       const title = item.match(/title="([^"]*)"/)?.[1];
-      const label = item.match(/<div class="title">([^<]*)</)?.[1]?.trim() ?? "";
+      const label =
+        item.match(/<div class="title">([^<]*)</)?.[1]?.trim() ?? "";
       const lid = href.slice(href.lastIndexOf("/") + 1);
-      return lid && title ? [{ id: lid, title: unescape(title), label }] : [];
+      return lid && title
+        ? [{ id: lid, title: unescapeHtml(title), label }]
+        : [];
     });
 }
 
-const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const MONTHS = [
+  "jan",
+  "feb",
+  "mar",
+  "apr",
+  "may",
+  "jun",
+  "jul",
+  "aug",
+  "sep",
+  "oct",
+  "nov",
+  "dec",
+];
 
 /** "Aired: Oct 5, 2026 to ?" → {y,m,d}. */
-async function hianimeAired(id: string): Promise<{ y: number; m: number; d?: number } | null> {
+async function hianimeAired(
+  id: string,
+): Promise<{ y: number; m: number; d?: number } | null> {
   const page = await get(`${BASE}/${id}`);
   const i = page.indexOf("Aired:");
   if (i < 0) return null;
@@ -324,7 +430,9 @@ async function hianimeAired(id: string): Promise<{ y: number; m: number; d?: num
   const m = text.match(/Aired:\s*([A-Za-z]{3})[a-z]*\s+(\d{1,2})?,?\s*(\d{4})/);
   if (!m) return null;
   const mon = MONTHS.indexOf(m[1].toLowerCase()) + 1;
-  return mon ? { y: Number(m[3]), m: mon, d: m[2] ? Number(m[2]) : undefined } : null;
+  return mon
+    ? { y: Number(m[3]), m: mon, d: m[2] ? Number(m[2]) : undefined }
+    : null;
 }
 
 // ─── AniList ────────────────────────────────────────────────────────────────
@@ -334,7 +442,12 @@ type Media = {
   title: AniTitles;
   synonyms: string[] | null;
   streamingEpisodes?: { title: string | null }[] | null;
-  relations?: { edges: { relationType: string | null; node: { type: string | null; episodes: number | null } | null }[] } | null;
+  relations?: {
+    edges: {
+      relationType: string | null;
+      node: { type: string | null; episodes: number | null } | null;
+    }[];
+  } | null;
   format: string | null;
   status: string | null;
   episodes: number | null;
@@ -343,14 +456,22 @@ type Media = {
 };
 
 async function topAnime(n: number): Promise<Media[]> {
-  const cache = join(OUT, FROM ? `anilist-${FROM + 1}-${FROM + n}-v4.json` : `anilist-top-${n}-v4.json`);
+  const cache = join(
+    OUT,
+    FROM
+      ? `anilist-${FROM + 1}-${FROM + n}-v4.json`
+      : `anilist-top-${n}-v4.json`,
+  );
   if (existsSync(cache)) return JSON.parse(readFileSync(cache, "utf8"));
   const out: Media[] = [];
   // 50 per page: rank FROM+1 is the first entry of page FROM/50 + 1.
   for (let page = Math.floor(FROM / 50) + 1; out.length < n; page++) {
     const res = await fetch("https://graphql.anilist.co", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
       body: JSON.stringify({
         query: `query($p:Int){Page(page:$p,perPage:50){media(type:ANIME,sort:POPULARITY_DESC,status_not:NOT_YET_RELEASED){
           id title{romaji english native userPreferred} synonyms streamingEpisodes{title} relations{edges{relationType node{type episodes}}} format status episodes
@@ -394,7 +515,17 @@ function sameStart(a: { y: number; m: number; d?: number }, m: Media): boolean {
 // ─── Replay playerResolveWithFallback ───────────────────────────────────────
 
 type Outcome =
-  | { kind: "ok" | "wrong" | "unverified" | "title-unchecked" | "mapped-other"; listing: Listing; query: string; nth: number; score?: number; titleScore?: number; dateFit?: number; aired?: string; mapped?: string }
+  | {
+      kind: "ok" | "wrong" | "unverified" | "title-unchecked" | "mapped-other";
+      listing: Listing;
+      query: string;
+      nth: number;
+      score?: number;
+      titleScore?: number;
+      dateFit?: number;
+      aired?: string;
+      mapped?: string;
+    }
   | { kind: "none"; reason: string };
 
 /** ani-cli runs the app would start (each costs ~5 provider requests). */
@@ -412,16 +543,22 @@ async function resolve(m: Media, ep: number): Promise<Outcome> {
     status: m.status,
     episodeTitle: episodeTitleFor(m.streamingEpisodes, ep),
     prequelEpisodes:
-      m.relations?.edges.find((e) => e.relationType === "PREQUEL" && e.node?.type === "ANIME")?.node?.episodes ?? null,
+      m.relations?.edges.find(
+        (e) => e.relationType === "PREQUEL" && e.node?.type === "ANIME",
+      )?.node?.episodes ?? null,
     anilistId: PROVIDER === "miruro" ? m.id : null,
   };
-  const queries = titleQueryCandidates({ ...m.title, synonyms: m.synonyms }, defaultQueryFromTitles(m.title));
+  const queries = titleQueryCandidates(
+    { ...m.title, synonyms: m.synonyms },
+    defaultQueryFromTitles(m.title),
+  );
   if (BLIND) return blind(m, ep, queries, target);
   let rangeMiss = false;
   const outcome = await resolveRanked({
     queries,
     target,
-    search: async (q) => (await search(q)).map((l, i) => ({ index: i + 1, ...l })),
+    search: async (q) =>
+      (await search(q)).map((l, i) => ({ index: i + 1, ...l })),
     listing: async (id) => {
       const d = await aired(id);
       return {
@@ -436,7 +573,8 @@ async function resolve(m: Media, ep: number): Promise<Outcome> {
       aniCliRuns++;
       const listing = (await search(query))[nth - 1];
       if (!listing) return null; // ani-cli: "Invalid anime selection"
-      if (!(await episodes(listing.id)).has(String(episode))) throw new Error("invalid episode");
+      if (!(await episodes(listing.id)).has(String(episode)))
+        throw new Error("invalid episode");
       return { listing, matchedTitle: `${listing.title} Episode ${episode}` };
     },
     onError: () => {
@@ -451,34 +589,54 @@ async function resolve(m: Media, ep: number): Promise<Outcome> {
           ? `numbering differs on “${outcome.numbering}”`
           : outcome.wrongSeason
             ? "only wrong-season listings"
-          : rangeMiss
-            ? "episode not on listing"
-            : "no results";
+            : rangeMiss
+              ? "episode not on listing"
+              : "no results";
     return { kind: "none", reason };
   }
   const { listing } = outcome.hit;
   if (outcome.idMatch) idShortcuts++;
   if (PROVIDER === "miruro" && listing.anilistId != null) {
     return {
-      kind: listing.anilistId === m.id ? "ok" : outcome.mapping ? "mapped-other" : "wrong",
+      kind:
+        listing.anilistId === m.id
+          ? "ok"
+          : outcome.mapping
+            ? "mapped-other"
+            : "wrong",
       listing,
       query: outcome.query,
       nth: outcome.selectNth,
       score: outcome.score,
       titleScore: outcome.titleScore,
       dateFit: outcome.dateFit,
-      mapped: outcome.mapping ? `${outcome.mapping} → ep ${outcome.episode}` : undefined,
+      mapped: outcome.mapping
+        ? `${outcome.mapping} → ep ${outcome.episode}`
+        : undefined,
     };
   }
   // A split cour's later part airs after AniList's start: check the part it continues.
-  const date = await aired(outcome.mapping === "continuation" && outcome.anchorId ? outcome.anchorId : listing.id);
+  const date = await aired(
+    outcome.mapping === "continuation" && outcome.anchorId
+      ? outcome.anchorId
+      : listing.id,
+  );
   // Episode 0 split off: AniList's start date is the special's; the series follows within days.
   const ep0Gap =
     outcome.mapping === "ep0" && date && m.startDate.year
-      ? Math.abs(Date.UTC(date.y, date.m - 1, date.d ?? 1) - Date.UTC(m.startDate.year, (m.startDate.month ?? 1) - 1, m.startDate.day ?? 1)) <= 10 * 86_400_000
+      ? Math.abs(
+          Date.UTC(date.y, date.m - 1, date.d ?? 1) -
+            Date.UTC(
+              m.startDate.year,
+              (m.startDate.month ?? 1) - 1,
+              m.startDate.day ?? 1,
+            ),
+        ) <=
+        10 * 86_400_000
       : false;
   // hianime fills unknown dates with Jan 1 of the year: nothing to check against.
-  const placeholder = date != null && date.m === 1 && date.d === 1 && m.startDate.month !== 1;
+  const placeholder =
+    date != null && date.m === 1 && date.d === 1 && m.startDate.month !== 1;
   // Placed by episode title: the date can't confirm it (another season's listing) —
   // needs a hand-checked verdict to count.
   const kind =
@@ -497,40 +655,71 @@ async function resolve(m: Media, ep: number): Promise<Outcome> {
     score: outcome.score,
     titleScore: outcome.titleScore,
     dateFit: outcome.dateFit,
-    mapped: outcome.mapping ? `${outcome.mapping} → ep ${outcome.episode}` : undefined,
+    mapped: outcome.mapping
+      ? `${outcome.mapping} → ep ${outcome.episode}`
+      : undefined,
     aired: date ? `${date.y}-${date.m}-${date.d ?? "?"}` : undefined,
   };
 }
 
 let idShortcuts = 0;
 
-async function blind(m: Media, ep: number, queries: string[], target: MatchTarget): Promise<Outcome> {
-  const attempts = queries.slice(0, 6).flatMap((query) => [1, 2, 3].map((nth) => ({ query, nth })));
+async function blind(
+  m: Media,
+  ep: number,
+  queries: string[],
+  target: MatchTarget,
+): Promise<Outcome> {
+  const attempts = queries
+    .slice(0, 6)
+    .flatMap((query) => [1, 2, 3].map((nth) => ({ query, nth })));
   const runs = attempts.map(async ({ query, nth }) => {
     aniCliRuns++;
     const listing = (await search(query))[nth - 1];
     if (!listing) return null;
-    if (!(await episodes(listing.id)).has(String(ep))) throw new Error("invalid episode");
+    if (!(await episodes(listing.id)).has(String(ep)))
+      throw new Error("invalid episode");
     return { listing, matchedTitle: `${listing.title} Episode ${ep}` };
   });
   for (const r of runs) r.catch(() => undefined);
   const chosen = await chooseHit(runs, target, () => undefined);
   if (!chosen) return { kind: "none", reason: "blind: nothing played" };
   const { listing } = chosen.hit;
-  const kind = listing.anilistId != null ? (listing.anilistId === m.id ? "ok" : "wrong") : "unverified";
-  return { kind, listing, query: attempts[chosen.index].query, nth: attempts[chosen.index].nth };
+  const kind =
+    listing.anilistId != null
+      ? listing.anilistId === m.id
+        ? "ok"
+        : "wrong"
+      : "unverified";
+  return {
+    kind,
+    listing,
+    query: attempts[chosen.index].query,
+    nth: attempts[chosen.index].nth,
+  };
 }
 
 /** When the pick is wrong/missing: which listing in any result set is the right one? */
 async function findCorrect(m: Media): Promise<Listing | null> {
-  const queries = titleQueryCandidates({ ...m.title, synonyms: m.synonyms }, defaultQueryFromTitles(m.title));
+  const queries = titleQueryCandidates(
+    { ...m.title, synonyms: m.synonyms },
+    defaultQueryFromTitles(m.title),
+  );
   const seen = new Map<string, Listing>();
   for (const q of queries) for (const l of await search(q)) seen.set(l.id, l);
-  if (PROVIDER === "miruro") return [...seen.values()].find((l) => l.anilistId === m.id) ?? null;
+  if (PROVIDER === "miruro")
+    return [...seen.values()].find((l) => l.anilistId === m.id) ?? null;
   // Same start date *and* a title that resembles it — a date alone finds whatever else aired that day.
-  const target: MatchTarget = { ...m.title, synonyms: m.synonyms, format: m.format };
+  const target: MatchTarget = {
+    ...m.title,
+    synonyms: m.synonyms,
+    format: m.format,
+  };
   for (const l of seen.values()) {
-    const fits = Math.max(matchScore(`${l.title} Episode 1`, target), l.jname ? matchScore(l.jname, target) : 0);
+    const fits = Math.max(
+      matchScore(`${l.title} Episode 1`, target),
+      l.jname ? matchScore(l.jname, target) : 0,
+    );
     if (fits < 40) continue;
     const d = await aired(l.id);
     if (d && sameStart(d, m)) return l;
@@ -566,24 +755,42 @@ async function debug(ids: number[]) {
   for (const m of all.filter((x) => ids.includes(x.id))) {
     const ep = lastEpisode(m);
     const target: MatchTarget = {
-      ...m.title, synonyms: m.synonyms, format: m.format, year: m.startDate.year, episodes: m.episodes, episode: ep,
+      ...m.title,
+      synonyms: m.synonyms,
+      format: m.format,
+      year: m.startDate.year,
+      episodes: m.episodes,
+      episode: ep,
       start: m.startDate,
     };
-    const queries = titleQueryCandidates({ ...m.title, synonyms: m.synonyms }, defaultQueryFromTitles(m.title));
-    console.log(`\n#${m.id} ${m.title.english ?? m.title.romaji} | romaji ${m.title.romaji} | ${m.format} ${m.episodes} eps | start ${m.startDate.year}-${m.startDate.month}-${m.startDate.day} | likely ep ${ep}`);
+    const queries = titleQueryCandidates(
+      { ...m.title, synonyms: m.synonyms },
+      defaultQueryFromTitles(m.title),
+    );
+    console.log(
+      `\n#${m.id} ${m.title.english ?? m.title.romaji} | romaji ${m.title.romaji} | ${m.format} ${m.episodes} eps | start ${m.startDate.year}-${m.startDate.month}-${m.startDate.day} | likely ep ${ep}`,
+    );
     console.log(`  synonyms: ${JSON.stringify(m.synonyms)}`);
     console.log(`  queries: ${JSON.stringify(queries)}`);
-    const results = await Promise.all(queries.map(async (q) => ({ query: q, listings: (await search(q)).map((l, i) => ({ index: i + 1, ...l })) })));
+    const results = await Promise.all(
+      queries.map(async (q) => ({
+        query: q,
+        listings: (await search(q)).map((l, i) => ({ index: i + 1, ...l })),
+      })),
+    );
     for (const c of rankListings(results, target).slice(0, 8)) {
       const l = results.flatMap((r) => r.listings).find((x) => x.id === c.id)!;
       const d = await aired(c.id);
-      console.log(`  ${String(Math.round(c.score)).padStart(4)}  ${c.title} | ${l.jname} | ${l.kind} ${l.episodes} eps | aired ${d ? `${d.y}-${d.m}-${d.d}` : "?"} | via “${c.query}” #${c.selectNth} | exact=${c.exact} title=${c.titleScore} distinct=${c.hasAllDistinct} rare=${c.missesRare}`);
+      console.log(
+        `  ${String(Math.round(c.score)).padStart(4)}  ${c.title} | ${l.jname} | ${l.kind} ${l.episodes} eps | aired ${d ? `${d.y}-${d.m}-${d.d}` : "?"} | via “${c.query}” #${c.selectNth} | exact=${c.exact} title=${c.titleScore} distinct=${c.hasAllDistinct} rare=${c.missesRare}`,
+      );
     }
   }
 }
 
 async function main() {
-  if (process.env.TOKI_DEBUG_IDS) return debug(process.env.TOKI_DEBUG_IDS.split(",").map(Number));
+  if (process.env.TOKI_DEBUG_IDS)
+    return debug(process.env.TOKI_DEBUG_IDS.split(",").map(Number));
   const media = await topAnime(COUNT);
   console.error(`AniList: ${media.length} titles`);
   const rows: Row[] = [];
@@ -605,9 +812,19 @@ async function main() {
             start: `${m.startDate.year}-${m.startDate.month}-${m.startDate.day}`,
             ...(o.kind === "none"
               ? { reason: o.reason }
-              : { picked: o.listing.title, query: o.query, nth: o.nth, aired: o.aired, score: o.score, titleScore: o.titleScore, dateFit: o.dateFit, mapped: o.mapped }),
+              : {
+                  picked: o.listing.title,
+                  query: o.query,
+                  nth: o.nth,
+                  aired: o.aired,
+                  score: o.score,
+                  titleScore: o.titleScore,
+                  dateFit: o.dateFit,
+                  mapped: o.mapped,
+                }),
           };
-          if (o.kind !== "ok") row.correct = (await findCorrect(m))?.title ?? null;
+          if (o.kind !== "ok")
+            row.correct = (await findCorrect(m))?.title ?? null;
           // Nothing played and no listing in any search result has AniList's start date:
           // the provider likely doesn't carry it under any name we search. Checked by hand.
           if (o.kind === "none" && row.correct === null) row.kind = "absent";
@@ -615,15 +832,34 @@ async function main() {
           // "Aired" is often the TV date vs AniList's premiere/streaming date. Count apart.
           // Only for a (near-)identical title: a different-looking listing within months is suspect.
           const sameTitle = o.kind !== "none" && (o.score ?? 0) >= 100;
-          if (o.kind === "wrong" && row.correct === null && o.aired && m.startDate.year && sameTitle) {
+          if (
+            o.kind === "wrong" &&
+            row.correct === null &&
+            o.aired &&
+            m.startDate.year &&
+            sameTitle
+          ) {
             const [y, mo, d] = o.aired.split("-").map(Number);
             const diff = Math.abs(
-              Date.UTC(y, mo - 1, d || 1) - Date.UTC(m.startDate.year, (m.startDate.month ?? 1) - 1, m.startDate.day ?? 1),
+              Date.UTC(y, mo - 1, d || 1) -
+                Date.UTC(
+                  m.startDate.year,
+                  (m.startDate.month ?? 1) - 1,
+                  m.startDate.day ?? 1,
+                ),
             );
             if (diff <= 120 * 86_400_000) row.kind = "ok-date-fuzzy";
           }
         } catch (e) {
-          row = { rank: FROM + i + 1, id: m.id, title: m.title.english ?? m.title.romaji ?? "", format: m.format, ep, kind: "error", reason: String(e) };
+          row = {
+            rank: FROM + i + 1,
+            id: m.id,
+            title: m.title.english ?? m.title.romaji ?? "",
+            format: m.format,
+            ep,
+            kind: "error",
+            reason: String(e),
+          };
         }
         rows.push(row);
       }
@@ -633,7 +869,10 @@ async function main() {
   rows.sort((a, b) => a.rank - b.rank || a.ep - b.ep);
   // Hand-checked cases the date oracle can't settle (scripts/match-verdicts.json).
   const verdictFile = join(import.meta.dirname, "match-verdicts.json");
-  const verdicts: Record<string, { verdict: string; note: string; picked?: string }> = existsSync(verdictFile)
+  const verdicts: Record<
+    string,
+    { verdict: string; note: string; picked?: string }
+  > = existsSync(verdictFile)
     ? JSON.parse(readFileSync(verdictFile, "utf8"))
     : {};
   for (const r of rows) {
@@ -641,8 +880,10 @@ async function main() {
     if (!v || r.kind === "ok") continue;
     r.reason = `${r.reason ? `${r.reason}; ` : ""}hand-checked: ${v.note}`;
     // A verdict covers the listing it was checked against, not whatever plays now.
-    if (v.verdict === "ok" && r.picked && (!v.picked || v.picked === r.picked)) r.kind = "ok-by-hand";
-    else if (v.verdict === "absent" && r.kind !== "wrong" && !r.picked) r.kind = "absent";
+    if (v.verdict === "ok" && r.picked && (!v.picked || v.picked === r.picked))
+      r.kind = "ok-by-hand";
+    else if (v.verdict === "absent" && r.kind !== "wrong" && !r.picked)
+      r.kind = "absent";
     else if (v.verdict === "provider-mismatch" && !r.picked) r.kind = "absent";
   }
   writeFileSync(join(OUT, "results.json"), JSON.stringify(rows, null, 1));
@@ -662,7 +903,11 @@ async function main() {
           (r.picked
             ? ` → picked “${r.picked}” via “${r.query}” #${r.nth}${r.mapped ? ` (${r.mapped})` : ""} [aired ${r.aired} vs ${r.start}]`
             : ` → ${r.reason}`) +
-          (r.kind === "error" ? "" : r.correct ? ` | correct: “${r.correct}”` : " | correct: not in results"),
+          (r.kind === "error"
+            ? ""
+            : r.correct
+              ? ` | correct: “${r.correct}”`
+              : " | correct: not in results"),
       ),
   ];
   writeFileSync(join(OUT, "summary.txt"), lines.join("\n") + "\n");

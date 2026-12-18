@@ -25,7 +25,13 @@ async function tauri() {
 }
 
 export async function embedderStatus(): Promise<EmbedderStatus> {
-  if (!inTauri()) return { supported: false, installed: false, downloadBytes: 0, installing: false };
+  if (!inTauri())
+    return {
+      supported: false,
+      installed: false,
+      downloadBytes: 0,
+      installing: false,
+    };
   const { invoke } = await tauri();
   return invoke<EmbedderStatus>("embedder_status");
 }
@@ -43,12 +49,18 @@ export async function removeEmbedder(): Promise<void> {
 }
 
 /** Vectors for `texts`, in order (cached on disk; only new texts hit the model). */
-export async function embedTexts(texts: string[], onProgress?: (p: Progress) => void): Promise<Float32Array[]> {
+export async function embedTexts(
+  texts: string[],
+  onProgress?: (p: Progress) => void,
+): Promise<Float32Array[]> {
   if (!texts.length) return [];
   const { invoke, Channel } = await tauri();
   const channel = new Channel<Progress>();
   if (onProgress) channel.onmessage = onProgress;
-  const buf = await invoke<ArrayBuffer>("embedder_embed", { texts, onProgress: channel });
+  const buf = await invoke<ArrayBuffer>("embedder_embed", {
+    texts,
+    onProgress: channel,
+  });
   const all = new Float32Array(buf);
   return texts.map((_, i) => all.subarray(i * DIM, (i + 1) * DIM));
 }
@@ -88,7 +100,11 @@ export async function startEmbedderInstall(): Promise<void> {
     setInstall({ phase: "done", progress: install.progress, error: null });
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
-    setInstall({ phase: error === "Download cancelled" ? "idle" : "error", progress: null, error });
+    setInstall({
+      phase: error === "Download cancelled" ? "idle" : "error",
+      progress: null,
+      error,
+    });
   }
 }
 
@@ -113,7 +129,11 @@ export function cleanDescription(raw: string | null | undefined): string {
 }
 
 export type DocMedia = {
-  title: { english?: string | null; romaji?: string | null; userPreferred?: string | null };
+  title: {
+    english?: string | null;
+    romaji?: string | null;
+    userPreferred?: string | null;
+  };
   description?: string | null;
   genres: string[] | null;
   tags: MediaTag[] | null;
@@ -134,11 +154,15 @@ const TAG_GROUPS: Record<string, string> = {
 /** Strong non-spoiler tags grouped by category: "Setting: Urban. Cast: Ensemble Cast." */
 function groupedTags(tags: MediaTag[] | null, minTagRank: number): string {
   const groups = new Map<string, string[]>();
-  for (const t of (tags ?? []).filter((t) => !t.isMediaSpoiler && (t.rank ?? 0) >= minTagRank).slice(0, 12)) {
+  for (const t of (tags ?? [])
+    .filter((t) => !t.isMediaSpoiler && (t.rank ?? 0) >= minTagRank)
+    .slice(0, 12)) {
     const label = TAG_GROUPS[(t.category ?? "").split("-")[0]] ?? "Themes";
     groups.set(label, [...(groups.get(label) ?? []), t.name]);
   }
-  return [...groups].map(([label, names]) => `${label}: ${names.join(", ")}.`).join(" ");
+  return [...groups]
+    .map(([label, names]) => `${label}: ${names.join(", ")}.`)
+    .join(" ");
 }
 
 /**

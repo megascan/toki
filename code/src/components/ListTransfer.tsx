@@ -3,37 +3,39 @@
  * to AniList. Plus the upload progress those share with onboarding's
  * move-to-AniList step. The formats and the upload job are lib/list-transfer.ts.
  */
-import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
+
 import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { Check, Download, FolderOpen, Loader2, Upload } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
 import { useAllEntries } from "@/lib/anilist/hooks";
 import type { MediaListEntry } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
 import { loadDiscover, updateDiscover } from "@/lib/discover/store";
-import { getLocalEntries, mergeLocalEntries } from "@/lib/local-list";
 import {
   buildBackup,
   buildMalXml,
   cancelUpload,
   exportFileName,
+  type ParsedImport,
   parseImportFile,
   resetUpload,
   revealFile,
   saveExportFile,
   startUpload,
-  useUploadState,
-  type ParsedImport,
   type UploadState,
+  useUploadState,
 } from "@/lib/list-transfer";
+import { getLocalEntries, mergeLocalEntries } from "@/lib/local-list";
 import { getPrefs, setPrefs } from "@/lib/prefs";
 import { copyProfileLocal } from "@/lib/profiles";
 import { inTauri } from "@/lib/secrets";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
-const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const plural = (n: number, one: string, many = `${one}s`) =>
+  `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 function useRefreshLists() {
   const queryClient = useQueryClient();
@@ -49,7 +51,10 @@ export function ListDataSettings() {
   const { viewer, isLocal, activeProfile } = useAuth();
   const navigate = useNavigate();
   const lists = useAllEntries();
-  const [saved, setSaved] = useState<{ path: string | null; note: string } | null>(null);
+  const [saved, setSaved] = useState<{
+    path: string | null;
+    note: string;
+  } | null>(null);
   const [exporting, setExporting] = useState<"json" | "xml" | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   if (!activeProfile || !viewer) return null;
@@ -61,17 +66,40 @@ export function ListDataSettings() {
     setSaved(null);
     try {
       // A local list is read straight from disk; an AniList one from the synced list.
-      const entries: MediaListEntry[] = isLocal ? await getLocalEntries(activeProfile!.id) : lists.all;
-      if (!entries.length) throw new Error("Your list is empty — nothing to export yet.");
+      const entries: MediaListEntry[] = isLocal
+        ? await getLocalEntries(activeProfile!.id)
+        : lists.all;
+      if (!entries.length)
+        throw new Error("Your list is empty — nothing to export yet.");
       const name = activeProfile!.name;
       if (kind === "json") {
-        const backup = buildBackup({ name, kind: isLocal ? "local" : "anilist", entries, scoreFormat, prefs: getPrefs() });
-        const path = await saveExportFile(exportFileName(name, "json"), JSON.stringify(backup, null, 2), "application/json");
-        setSaved({ path, note: `Backed up ${plural(entries.length, "anime")}.` });
+        const backup = buildBackup({
+          name,
+          kind: isLocal ? "local" : "anilist",
+          entries,
+          scoreFormat,
+          prefs: getPrefs(),
+        });
+        const path = await saveExportFile(
+          exportFileName(name, "json"),
+          JSON.stringify(backup, null, 2),
+          "application/json",
+        );
+        setSaved({
+          path,
+          note: `Backed up ${plural(entries.length, "anime")}.`,
+        });
       } else {
         const { xml, included, skipped } = buildMalXml(entries, scoreFormat);
-        if (!included) throw new Error("None of these shows are on MyAnimeList, so there's nothing to put in a MAL export.");
-        const path = await saveExportFile(exportFileName(name, "xml"), xml, "application/xml");
+        if (!included)
+          throw new Error(
+            "None of these shows are on MyAnimeList, so there's nothing to put in a MAL export.",
+          );
+        const path = await saveExportFile(
+          exportFileName(name, "xml"),
+          xml,
+          "application/xml",
+        );
         setSaved({
           path,
           note: `Exported ${plural(included, "anime")}${skipped ? ` · ${skipped} not on MyAnimeList, so left out (they're in the Toki backup)` : ""}.`,
@@ -91,7 +119,11 @@ export function ListDataSettings() {
       disabled={exporting !== null || (!isLocal && !lists.data)}
       className="toki-btn inline-flex h-8 items-center gap-1.5 text-xs"
     >
-      {exporting === kind ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : <Download className="size-3.5" aria-hidden />}
+      {exporting === kind ? (
+        <Loader2 className="size-3.5 animate-spin" aria-hidden />
+      ) : (
+        <Download className="size-3.5" aria-hidden />
+      )}
       Export
     </button>
   );
@@ -119,7 +151,10 @@ export function ListDataSettings() {
           {exportButton("xml")}
         </SettingsRow>
         {saved || exportError ? (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3" role="status">
+          <div
+            className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3"
+            role="status"
+          >
             {exportError ? (
               <p className="text-sm text-error">{exportError}</p>
             ) : saved ? (
@@ -127,15 +162,21 @@ export function ListDataSettings() {
                 <p className="min-w-0 flex-1 text-sm text-success">
                   {saved.note}{" "}
                   {saved.path ? (
-                    <span className="break-all text-text-muted">Saved to {saved.path}</span>
+                    <span className="break-all text-text-muted">
+                      Saved to {saved.path}
+                    </span>
                   ) : (
-                    <span className="text-text-muted">Check your downloads.</span>
+                    <span className="text-text-muted">
+                      Check your downloads.
+                    </span>
                   )}
                 </p>
                 {saved.path && inTauri() ? (
                   <button
                     type="button"
-                    onClick={() => void revealFile(saved.path!).catch(() => undefined)}
+                    onClick={() =>
+                      void revealFile(saved.path!).catch(() => undefined)
+                    }
                     className="toki-btn inline-flex h-8 items-center gap-1.5 text-xs"
                   >
                     <FolderOpen className="size-3.5" aria-hidden />
@@ -160,7 +201,12 @@ export function ListDataSettings() {
           >
             <button
               type="button"
-              onClick={() => void navigate({ to: "/profiles/add", search: { upgrade: activeProfile.id } })}
+              onClick={() =>
+                void navigate({
+                  to: "/profiles/add",
+                  search: { upgrade: activeProfile.id },
+                })
+              }
               className="toki-btn inline-flex h-8 items-center gap-1.5 text-xs"
             >
               <Upload className="size-3.5" aria-hidden />
@@ -196,7 +242,8 @@ function ImportRow() {
     resetUpload();
     try {
       const p = await parseImportFile(file);
-      if (!p.entries.length) throw new Error("Nothing in that file matched a show Toki knows.");
+      if (!p.entries.length)
+        throw new Error("Nothing in that file matched a show Toki knows.");
       setParsed(p);
       setReplace(false);
       setWithPrefs(false);
@@ -215,7 +262,9 @@ function ImportRow() {
     try {
       if (withPrefs && parsed.prefs) setPrefs(parsed.prefs);
       if (isLocal) {
-        const r = await mergeLocalEntries(activeProfile.id, parsed.entries, { replace });
+        const r = await mergeLocalEntries(activeProfile.id, parsed.entries, {
+          replace,
+        });
         setResult(
           [
             `Added ${plural(r.added, "anime")}`,
@@ -229,7 +278,12 @@ function ImportRow() {
         refresh();
       } else if (token) {
         setParsed(null);
-        await startUpload({ token, userId: viewer.id, entries: parsed.entries, replace });
+        await startUpload({
+          token,
+          userId: viewer.id,
+          entries: parsed.entries,
+          replace,
+        });
         refresh();
       }
     } catch (e) {
@@ -264,7 +318,11 @@ function ImportRow() {
           disabled={reading || busy || upload.status === "running"}
           className="toki-btn inline-flex h-8 items-center gap-1.5 text-xs"
         >
-          {reading ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : <Upload className="size-3.5" aria-hidden />}
+          {reading ? (
+            <Loader2 className="size-3.5 animate-spin" aria-hidden />
+          ) : (
+            <Upload className="size-3.5" aria-hidden />
+          )}
           {reading ? "Reading…" : "Choose file…"}
         </button>
       </SettingsRow>
@@ -273,9 +331,14 @@ function ImportRow() {
         <div className="toki-step-in space-y-3 px-4 py-4">
           <p className="text-sm text-text">
             {parsed.source === "toki" ? "Toki backup" : "MyAnimeList export"}
-            {parsed.profileName ? ` from ${parsed.profileName}` : ""}: {plural(parsed.entries.length, "anime")}
+            {parsed.profileName ? ` from ${parsed.profileName}` : ""}:{" "}
+            {plural(parsed.entries.length, "anime")}
             {parsed.unmatched ? (
-              <span className="text-text-muted"> · {parsed.unmatched} couldn't be matched to a show and will be skipped</span>
+              <span className="text-text-muted">
+                {" "}
+                · {parsed.unmatched} couldn't be matched to a show and will be
+                skipped
+              </span>
             ) : null}
           </p>
           <OptionRow
@@ -296,14 +359,25 @@ function ImportRow() {
           ) : null}
           {!isLocal ? (
             <p className="text-xs text-text-muted">
-              Uploads one show at a time to stay within AniList's limits — a big list can take a few minutes. You can keep using Toki meanwhile.
+              Uploads one show at a time to stay within AniList's limits — a big
+              list can take a few minutes. You can keep using Toki meanwhile.
             </p>
           ) : null}
           <div className="flex gap-2">
-            <button type="button" onClick={() => void onImport()} disabled={busy} className="toki-btn-primary h-8 text-xs">
+            <button
+              type="button"
+              onClick={() => void onImport()}
+              disabled={busy}
+              className="toki-btn-primary h-8 text-xs"
+            >
               {isLocal ? "Import" : "Upload to AniList"}
             </button>
-            <button type="button" onClick={() => setParsed(null)} disabled={busy} className="toki-btn h-8 text-xs">
+            <button
+              type="button"
+              onClick={() => setParsed(null)}
+              disabled={busy}
+              className="toki-btn h-8 text-xs"
+            >
               Cancel
             </button>
           </div>
@@ -317,7 +391,13 @@ function ImportRow() {
       ) : null}
 
       {result || error ? (
-        <p className={cn("px-4 py-3 text-sm", error ? "text-error" : "text-success")} role={error ? "alert" : "status"}>
+        <p
+          className={cn(
+            "px-4 py-3 text-sm",
+            error ? "text-error" : "text-success",
+          )}
+          role={error ? "alert" : "status"}
+        >
           {error ?? result}
         </p>
       ) : null}
@@ -342,7 +422,9 @@ function OptionRow({
     <div className="flex items-start justify-between gap-4">
       <label htmlFor={id} className="min-w-0">
         <span className="block text-[13px] font-medium text-text">{label}</span>
-        {hint ? <span className="block text-xs text-text-muted">{hint}</span> : null}
+        {hint ? (
+          <span className="block text-xs text-text-muted">{hint}</span>
+        ) : null}
       </label>
       <Switch id={id} label={label} checked={checked} onChange={onChange} />
     </div>
@@ -351,15 +433,25 @@ function OptionRow({
 
 // ─── Upload progress ────────────────────────────────────────────────────────
 
-export function UploadProgress({ state, onDismiss }: { state: UploadState; onDismiss?: () => void }) {
+export function UploadProgress({
+  state,
+  onDismiss,
+}: {
+  state: UploadState;
+  onDismiss?: () => void;
+}) {
   const pct = state.total ? Math.round((state.done / state.total) * 100) : 0;
   const running = state.status === "running";
   return (
     <div className="space-y-3" role="status" aria-live="polite">
       <div className="flex items-center justify-between gap-3 text-sm">
         <span className="flex items-center gap-2 text-text">
-          {running ? <Loader2 className="size-4 animate-spin text-accent" aria-hidden /> : null}
-          {state.status === "done" && !state.failed.length ? <Check className="size-4 text-success" aria-hidden /> : null}
+          {running ? (
+            <Loader2 className="size-4 animate-spin text-accent" aria-hidden />
+          ) : null}
+          {state.status === "done" && !state.failed.length ? (
+            <Check className="size-4 text-success" aria-hidden />
+          ) : null}
           {running
             ? `Uploading to AniList… ${state.done} of ${state.total}`
             : state.status === "done"
@@ -373,7 +465,10 @@ export function UploadProgress({ state, onDismiss }: { state: UploadState; onDis
         <span className="font-mono text-xs text-text-muted">{pct}%</span>
       </div>
       <div className="h-1.5 overflow-hidden rounded-full bg-surface-active">
-        <div className="h-full rounded-full bg-accent transition-[width] duration-300" style={{ width: `${pct}%` }} />
+        <div
+          className="h-full rounded-full bg-accent transition-[width] duration-300"
+          style={{ width: `${pct}%` }}
+        />
       </div>
       <p className="text-xs text-text-muted">
         {[
@@ -388,10 +483,12 @@ export function UploadProgress({ state, onDismiss }: { state: UploadState; onDis
       {state.error ? <p className="text-sm text-error">{state.error}</p> : null}
       {state.failed.length ? (
         <details className="rounded-md border border-border bg-bg px-3 py-2 text-xs">
-          <summary className="cursor-pointer text-text-secondary">Couldn't upload {plural(state.failed.length, "show")}</summary>
+          <summary className="cursor-pointer text-text-secondary">
+            Couldn't upload {plural(state.failed.length, "show")}
+          </summary>
           <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
-            {state.failed.map((f, i) => (
-              <li key={i} className="text-text-muted">
+            {state.failed.map((f) => (
+              <li key={`${f.title}:${f.error}`} className="text-text-muted">
                 <span className="text-text">{f.title}</span> — {f.error}
               </li>
             ))}
@@ -399,11 +496,19 @@ export function UploadProgress({ state, onDismiss }: { state: UploadState; onDis
         </details>
       ) : null}
       {running ? (
-        <button type="button" onClick={cancelUpload} className="toki-btn h-8 text-xs">
+        <button
+          type="button"
+          onClick={cancelUpload}
+          className="toki-btn h-8 text-xs"
+        >
           Stop
         </button>
       ) : onDismiss ? (
-        <button type="button" onClick={onDismiss} className="toki-btn h-8 text-xs">
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="toki-btn h-8 text-xs"
+        >
           Dismiss
         </button>
       ) : null}
@@ -417,7 +522,13 @@ export function UploadProgress({ state, onDismiss }: { state: UploadState; onDis
  * Upload local profile `fromId` to the AniList account that just signed in,
  * then hand over its preferences and picks, and (by default) remove it.
  */
-export function MoveToAniListPanel({ fromId, onDone }: { fromId: number; onDone: () => void }) {
+export function MoveToAniListPanel({
+  fromId,
+  onDone,
+}: {
+  fromId: number;
+  onDone: () => void;
+}) {
   const { token, viewer, removeProfile, profiles } = useAuth();
   const refresh = useRefreshLists();
   const upload = useUploadState();
@@ -430,7 +541,9 @@ export function MoveToAniListPanel({ fromId, onDone }: { fromId: number; onDone:
 
   useEffect(() => {
     resetUpload();
-    void getLocalEntries(fromId).then(setEntries, (e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+    void getLocalEntries(fromId).then(setEntries, (e: unknown) =>
+      setError(e instanceof Error ? e.message : String(e)),
+    );
   }, [fromId]);
 
   async function finish(remove: boolean) {
@@ -438,12 +551,24 @@ export function MoveToAniListPanel({ fromId, onDone }: { fromId: number; onDone:
     setFinishing(true);
     try {
       copyProfileLocal(fromId, viewer.id);
-      const [from, to] = await Promise.all([loadDiscover(fromId), loadDiscover(viewer.id)]);
-      if (!to.lastScan && !to.picks.length && (from.lastScan || from.picks.length)) await updateDiscover(viewer.id, () => from);
+      const [from, to] = await Promise.all([
+        loadDiscover(fromId),
+        loadDiscover(viewer.id),
+      ]);
+      if (
+        !to.lastScan &&
+        !to.picks.length &&
+        (from.lastScan || from.picks.length)
+      )
+        await updateDiscover(viewer.id, () => from);
       if (remove) await removeProfile(fromId);
       resetUpload();
       refresh();
-      toast(remove ? `${source?.name ?? "Your list"} moved to AniList.` : "List uploaded to AniList.");
+      toast(
+        remove
+          ? `${source?.name ?? "Your list"} moved to AniList.`
+          : "List uploaded to AniList.",
+      );
       onDone();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -454,35 +579,53 @@ export function MoveToAniListPanel({ fromId, onDone }: { fromId: number; onDone:
   async function start() {
     if (!token || !viewer || !entries) return;
     setError(null);
-    const result = await startUpload({ token, userId: viewer.id, entries, replace });
+    const result = await startUpload({
+      token,
+      userId: viewer.id,
+      entries,
+      replace,
+    });
     // Only clean up automatically when every show made it.
-    if (result.status === "done" && !result.failed.length) await finish(removeLocal);
+    if (result.status === "done" && !result.failed.length)
+      await finish(removeLocal);
   }
 
   if (!viewer || !token) return null;
   if (!source) {
-    return <p className="text-sm text-text-secondary">That local profile isn't on this computer anymore.</p>;
+    return (
+      <p className="text-sm text-text-secondary">
+        That local profile isn't on this computer anymore.
+      </p>
+    );
   }
   if (!entries) {
     return error ? (
       <p className="text-sm text-error">{error}</p>
     ) : (
       <p className="flex items-center gap-2 text-sm text-text-muted">
-        <Loader2 className="size-4 animate-spin" aria-hidden /> Reading {source.name}'s list…
+        <Loader2 className="size-4 animate-spin" aria-hidden /> Reading{" "}
+        {source.name}'s list…
       </p>
     );
   }
 
   const started = upload.status !== "idle";
-  const partial = upload.status !== "running" && started && !(upload.status === "done" && !upload.failed.length);
+  const partial =
+    upload.status !== "running" &&
+    started &&
+    !(upload.status === "done" && !upload.failed.length);
 
   return (
     <div className="space-y-4">
       {!started ? (
         <>
           <div className="rounded-lg border border-border bg-surface p-4 text-sm text-text-secondary">
-            <span className="font-medium text-text">{plural(entries.length, "anime")}</span> from {source.name} will be added to{" "}
-            <span className="font-medium text-text">{viewer.name}</span>'s AniList list.
+            <span className="font-medium text-text">
+              {plural(entries.length, "anime")}
+            </span>{" "}
+            from {source.name} will be added to{" "}
+            <span className="font-medium text-text">{viewer.name}</span>'s
+            AniList list.
           </div>
           <div className="space-y-3 rounded-lg border border-border bg-surface p-4">
             <OptionRow
@@ -501,7 +644,8 @@ export function MoveToAniListPanel({ fromId, onDone }: { fromId: number; onDone:
             />
           </div>
           <p className="text-xs text-text-muted">
-            AniList limits how fast apps can save, so this goes one show at a time — about a minute per 30–90 shows.
+            AniList limits how fast apps can save, so this goes one show at a
+            time — about a minute per 30–90 shows.
           </p>
         </>
       ) : (
@@ -514,22 +658,41 @@ export function MoveToAniListPanel({ fromId, onDone }: { fromId: number; onDone:
 
       <div className="flex flex-wrap gap-2">
         {!started ? (
-          <button type="button" onClick={() => void start()} disabled={!entries.length} className="toki-btn-primary h-10 px-5 text-sm">
+          <button
+            type="button"
+            onClick={() => void start()}
+            disabled={!entries.length}
+            className="toki-btn-primary h-10 px-5 text-sm"
+          >
             Upload {plural(entries.length, "show")}
           </button>
         ) : null}
         {!started && !entries.length ? (
-          <button type="button" onClick={() => void finish(removeLocal)} disabled={finishing} className="toki-btn h-10 px-4 text-sm">
+          <button
+            type="button"
+            onClick={() => void finish(removeLocal)}
+            disabled={finishing}
+            className="toki-btn h-10 px-4 text-sm"
+          >
             Nothing to upload — continue
           </button>
         ) : null}
         {partial ? (
           <>
-            <button type="button" onClick={() => void start()} className="toki-btn-primary h-10 px-5 text-sm">
+            <button
+              type="button"
+              onClick={() => void start()}
+              className="toki-btn-primary h-10 px-5 text-sm"
+            >
               Try again
             </button>
             {/* Something didn't make it: keep the local profile so nothing is lost. */}
-            <button type="button" onClick={() => void finish(false)} disabled={finishing} className="toki-btn h-10 px-4 text-sm">
+            <button
+              type="button"
+              onClick={() => void finish(false)}
+              disabled={finishing}
+              className="toki-btn h-10 px-4 text-sm"
+            >
               Continue and keep {source.name}
             </button>
           </>

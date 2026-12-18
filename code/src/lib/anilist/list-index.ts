@@ -6,7 +6,11 @@
  * optimistic mutations, profile switches) naturally invalidate the cache while
  * every hook consumer reading the same snapshot shares O(1) cached references.
  */
-import type { MediaListCollection, MediaListEntry, MediaListStatus } from "./types";
+import type {
+  MediaListCollection,
+  MediaListEntry,
+  MediaListStatus,
+} from "./types";
 
 export const STATUS_ORDER: MediaListStatus[] = [
   "CURRENT",
@@ -95,7 +99,9 @@ function buildListIndex(data: AnimeListsData): DerivedListIndex {
   return { byStatus, all, byMediaId };
 }
 
-export function deriveListIndex(data: AnimeListsData | undefined): DerivedListIndex {
+export function deriveListIndex(
+  data: AnimeListsData | undefined,
+): DerivedListIndex {
   if (!data) return EMPTY_INDEX;
   const cached = indexCache.get(data);
   if (cached) return cached;

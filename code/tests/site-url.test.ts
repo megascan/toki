@@ -4,7 +4,11 @@ import { mediaSummary, sanitizeAniListUrl } from "@/lib/anilist/api";
 import { openExternal } from "@/lib/anilist/auth";
 import type { Media } from "@/lib/anilist/types";
 import { BACKUP_FORMAT, parseImportFile } from "@/lib/list-transfer";
-import { clearLocalList, getLocalEntry, mergeLocalEntries } from "@/lib/local-list";
+import {
+  clearLocalList,
+  getLocalEntry,
+  mergeLocalEntries,
+} from "@/lib/local-list";
 
 class MemoryStorage implements Storage {
   private map = new Map<string, string>();
@@ -31,7 +35,10 @@ class MemoryStorage implements Storage {
 const openedUrls: string[] = [];
 
 const storage = new MemoryStorage();
-Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });
+Object.defineProperty(globalThis, "localStorage", {
+  value: storage,
+  configurable: true,
+});
 Object.defineProperty(globalThis, "window", {
   value: {
     open(url: string) {
@@ -59,7 +66,12 @@ function sampleMedia(siteUrl: string | null): Media {
     seasonYear: 1998,
     siteUrl,
     bannerImage: null,
-    title: { romaji: "Cowboy Bebop", english: "Cowboy Bebop", native: "カウボーイビバップ", userPreferred: "Cowboy Bebop" },
+    title: {
+      romaji: "Cowboy Bebop",
+      english: "Cowboy Bebop",
+      native: "カウボーイビバップ",
+      userPreferred: "Cowboy Bebop",
+    },
     synonyms: null,
     coverImage: { large: null, medium: null, color: null },
     nextAiringEpisode: null,
@@ -68,12 +80,18 @@ function sampleMedia(siteUrl: string | null): Media {
 
 describe("sanitizeAniListUrl", () => {
   it("accepts canonical https://anilist.co URLs", () => {
-    assert.equal(sanitizeAniListUrl("https://anilist.co/anime/1"), "https://anilist.co/anime/1");
+    assert.equal(
+      sanitizeAniListUrl("https://anilist.co/anime/1"),
+      "https://anilist.co/anime/1",
+    );
     assert.equal(
       sanitizeAniListUrl("  https://anilist.co/anime/1/Cowboy-Bebop  "),
       "https://anilist.co/anime/1/Cowboy-Bebop",
     );
-    assert.equal(sanitizeAniListUrl("https://anilist.co/"), "https://anilist.co/");
+    assert.equal(
+      sanitizeAniListUrl("https://anilist.co/"),
+      "https://anilist.co/",
+    );
   });
 
   it("rejects non-AniList origins, non-HTTPS schemes, ports, credentials, and invalid inputs", () => {
@@ -96,7 +114,11 @@ describe("sanitizeAniListUrl", () => {
       { href: "https://anilist.co/anime/1" },
     ];
     for (const value of rejected) {
-      assert.equal(sanitizeAniListUrl(value), null, `expected null for ${String(value)}`);
+      assert.equal(
+        sanitizeAniListUrl(value),
+        null,
+        `expected null for ${String(value)}`,
+      );
     }
   });
 });
@@ -109,9 +131,19 @@ describe("mediaSummary and backup import sanitization", () => {
   });
 
   it("strips untrusted siteUrl in mediaSummary and preserves valid AniList URLs", () => {
-    assert.equal(mediaSummary(sampleMedia("https://example.invalid/toki-redirect-marker")).siteUrl, null);
-    assert.equal(mediaSummary(sampleMedia("javascript:alert(1)")).siteUrl, null);
-    assert.equal(mediaSummary(sampleMedia("https://anilist.co/anime/1")).siteUrl, "https://anilist.co/anime/1");
+    assert.equal(
+      mediaSummary(sampleMedia("https://example.invalid/toki-redirect-marker"))
+        .siteUrl,
+      null,
+    );
+    assert.equal(
+      mediaSummary(sampleMedia("javascript:alert(1)")).siteUrl,
+      null,
+    );
+    assert.equal(
+      mediaSummary(sampleMedia("https://anilist.co/anime/1")).siteUrl,
+      "https://anilist.co/anime/1",
+    );
   });
 
   it("strips untrusted siteUrl from imported Toki backups and falls back to https://anilist.co/anime/<id>", async () => {
@@ -134,7 +166,9 @@ describe("mediaSummary and backup import sanitization", () => {
         },
       ],
     };
-    const file = new File([JSON.stringify(backup)], "backup.json", { type: "application/json" });
+    const file = new File([JSON.stringify(backup)], "backup.json", {
+      type: "application/json",
+    });
 
     const parsed = await parseImportFile(file);
     assert.equal(parsed.entries.length, 1);
@@ -145,7 +179,9 @@ describe("mediaSummary and backup import sanitization", () => {
     assert.ok(stored);
     assert.equal(stored.media.siteUrl, null);
 
-    const targetUrl = sanitizeAniListUrl(stored.media.siteUrl) ?? `https://anilist.co/anime/${stored.media.id}`;
+    const targetUrl =
+      sanitizeAniListUrl(stored.media.siteUrl) ??
+      `https://anilist.co/anime/${stored.media.id}`;
     await openExternal(targetUrl);
 
     assert.equal(openedUrls.length, 1);
@@ -202,9 +238,14 @@ describe("mediaSummary and backup import sanitization", () => {
         },
       ],
     };
-    const file = new File([JSON.stringify(backup)], "backup.json", { type: "application/json" });
+    const file = new File([JSON.stringify(backup)], "backup.json", {
+      type: "application/json",
+    });
     const parsed = await parseImportFile(file);
-    assert.equal(parsed.entries[0].media.siteUrl, "https://anilist.co/anime/1/Cowboy-Bebop");
+    assert.equal(
+      parsed.entries[0].media.siteUrl,
+      "https://anilist.co/anime/1/Cowboy-Bebop",
+    );
   });
 });
 
@@ -216,7 +257,10 @@ describe("openExternal scheme guard", () => {
   it("allows https and http URLs", async () => {
     await openExternal("https://anilist.co/anime/1");
     await openExternal("http://example.com/test");
-    assert.deepEqual(openedUrls, ["https://anilist.co/anime/1", "http://example.com/test"]);
+    assert.deepEqual(openedUrls, [
+      "https://anilist.co/anime/1",
+      "http://example.com/test",
+    ]);
   });
 
   it("blocks non-http(s) schemes and malformed URLs", async () => {

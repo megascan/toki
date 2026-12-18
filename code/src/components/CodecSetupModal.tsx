@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, Loader2, MonitorPlay, RotateCw, X } from "lucide-react";
-import { codecProbe, restartApp, webviewCanPlayStreams, type CodecProbe } from "@/lib/codecs";
+import { useCallback, useEffect, useState } from "react";
+import {
+  type CodecProbe,
+  codecProbe,
+  restartApp,
+  webviewCanPlayStreams,
+} from "@/lib/codecs";
 import { cn } from "@/lib/utils";
 
 const POLL_MS = 3000;
@@ -133,10 +138,16 @@ export function CodecSetupModal() {
           <div
             className={cn(
               "flex size-9 shrink-0 items-center justify-center rounded-md",
-              installed && !stuck ? "bg-success/15 text-success" : "bg-accent/10 text-accent",
+              installed && !stuck
+                ? "bg-success/15 text-success"
+                : "bg-accent/10 text-accent",
             )}
           >
-            {installed && !stuck ? <Check className="size-5" aria-hidden /> : <MonitorPlay className="size-5" aria-hidden />}
+            {installed && !stuck ? (
+              <Check className="size-5" aria-hidden />
+            ) : (
+              <MonitorPlay className="size-5" aria-hidden />
+            )}
           </div>
           <div className="min-w-0 flex-1">
             <h2 id="codec-title" className="text-base font-semibold text-text">
@@ -150,8 +161,8 @@ export function CodecSetupModal() {
               {stuck
                 ? "GStreamer is probably still using its old plugin cache. Clear it, then restart Toki."
                 : installed
-                ? "Everything's in place. Restart Toki so the player can load them."
-                : "Toki plays episodes through your system's GStreamer, which is missing the H.264/AAC decoders these streams use. Install them once and Toki will notice."}
+                  ? "Everything's in place. Restart Toki so the player can load them."
+                  : "Toki plays episodes through your system's GStreamer, which is missing the H.264/AAC decoders these streams use. Install them once and Toki will notice."}
             </p>
           </div>
           <button
@@ -165,16 +176,26 @@ export function CodecSetupModal() {
         </div>
 
         {probe?.applies && probe.components.length ? (
-          <ul className="mt-4 grid grid-cols-2 gap-x-4 gap-y-1.5" aria-label="Required components">
+          <ul
+            className="mt-4 grid grid-cols-2 gap-x-4 gap-y-1.5"
+            aria-label="Required components"
+          >
             {probe.components.map((c) => (
               <li key={c.id} className="flex items-center gap-2 text-[13px]">
                 {c.found ? (
-                  <Check className="size-3.5 shrink-0 text-success" aria-hidden />
+                  <Check
+                    className="size-3.5 shrink-0 text-success"
+                    aria-hidden
+                  />
                 ) : (
                   <X className="size-3.5 shrink-0 text-error" aria-hidden />
                 )}
-                <span className={c.found ? "text-text-secondary" : "text-text"}>{c.label}</span>
-                <span className="sr-only">{c.found ? "installed" : "missing"}</span>
+                <span className={c.found ? "text-text-secondary" : "text-text"}>
+                  {c.label}
+                </span>
+                <span className="sr-only">
+                  {c.found ? "installed" : "missing"}
+                </span>
               </li>
             ))}
           </ul>
@@ -199,14 +220,19 @@ export function CodecSetupModal() {
                   onClick={() => void copy()}
                   className="flex h-7 shrink-0 items-center gap-1.5 rounded px-2 text-xs text-text-secondary transition-colors hover:bg-surface-hover hover:text-text"
                 >
-                  {copied ? <Check className="size-3.5 text-success" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
+                  {copied ? (
+                    <Check className="size-3.5 text-success" aria-hidden />
+                  ) : (
+                    <Copy className="size-3.5" aria-hidden />
+                  )}
                   {copied ? "Copied" : "Copy"}
                 </button>
               </div>
             ) : probe.guideUrl ? (
               <p className="mt-1.5 text-sm text-text-secondary">
-                On {probe.distroName ?? "this distribution"}, H.264 and AAC come from extra repositories that are
-                set up differently per release, so Toki won't guess a command.{" "}
+                On {probe.distroName ?? "this distribution"}, H.264 and AAC come
+                from extra repositories that are set up differently per release,
+                so Toki won't guess a command.{" "}
                 <a
                   href={probe.guideUrl}
                   target="_blank"
@@ -218,16 +244,18 @@ export function CodecSetupModal() {
               </p>
             ) : (
               <p className="mt-1.5 text-sm text-text-secondary">
-                Install the GStreamer plugins that provide the missing pieces — usually your distribution's{" "}
-                <span className="text-text">libav</span>, <span className="text-text">good</span> and{" "}
+                Install the GStreamer plugins that provide the missing pieces —
+                usually your distribution's{" "}
+                <span className="text-text">libav</span>,{" "}
+                <span className="text-text">good</span> and{" "}
                 <span className="text-text">bad</span> plugin packages.
               </p>
             )}
             {!stuck ? (
               <>
                 <p className="mt-2 text-[11px] text-text-muted">
-                  {command ? "Suggested packages. " : ""}Toki checks for the codecs themselves, so any packages that
-                  provide them work.
+                  {command ? "Suggested packages. " : ""}Toki checks for the
+                  codecs themselves, so any packages that provide them work.
                 </p>
                 <MissingElements components={probe.components} />
               </>
@@ -237,15 +265,22 @@ export function CodecSetupModal() {
 
         {!probe?.applies && probe ? (
           <p className="mt-4 text-sm text-text-secondary">
-            This system's WebView can't decode H.264/AAC video. Use Open in mpv to watch.
+            This system's WebView can't decode H.264/AAC video. Use Open in mpv
+            to watch.
           </p>
         ) : null}
 
         <div className="mt-5 flex items-center justify-between gap-3">
           {installed ? (
-            <span className="text-xs text-text-muted">Open in mpv works in the meantime.</span>
+            <span className="text-xs text-text-muted">
+              Open in mpv works in the meantime.
+            </span>
           ) : probe?.applies ? (
-            <span className="flex items-center gap-2 text-xs text-text-muted" role="status" aria-live="polite">
+            <span
+              className="flex items-center gap-2 text-xs text-text-muted"
+              role="status"
+              aria-live="polite"
+            >
               <Loader2 className="size-3.5 animate-spin" aria-hidden />
               Waiting for install…
             </span>
@@ -253,25 +288,29 @@ export function CodecSetupModal() {
             <span />
           )}
           <div className="flex gap-2">
-            <button type="button" autoFocus={!installed} onClick={dismiss} className="toki-btn">
+            <button type="button" onClick={dismiss} className="toki-btn">
               Not now
             </button>
             {installed ? (
               <button
                 type="button"
-                autoFocus
                 disabled={restarting}
                 onClick={() => void restart()}
                 className="toki-btn-primary flex items-center gap-1.5"
               >
-                <RotateCw className={cn("size-3.5", restarting && "animate-spin")} aria-hidden />
+                <RotateCw
+                  className={cn("size-3.5", restarting && "animate-spin")}
+                  aria-hidden
+                />
                 Restart Toki
               </button>
             ) : null}
           </div>
         </div>
         {!installed && probe?.applies ? (
-          <p className="mt-3 text-[11px] text-text-muted">Open in mpv works without these.</p>
+          <p className="mt-3 text-[11px] text-text-muted">
+            Open in mpv works without these.
+          </p>
         ) : null}
       </div>
     </div>
@@ -279,7 +318,11 @@ export function CodecSetupModal() {
 }
 
 /** The exact GStreamer elements behind each missing piece, for anyone mapping them to other packages. */
-function MissingElements({ components }: { components: CodecProbe["components"] }) {
+function MissingElements({
+  components,
+}: {
+  components: CodecProbe["components"];
+}) {
   const missing = components.filter((c) => !c.found);
   if (!missing.length) return null;
   return (

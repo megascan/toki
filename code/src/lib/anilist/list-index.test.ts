@@ -1,8 +1,18 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
 import test from "node:test";
-import { STATUS_ORDER, deriveListIndex, type AnimeListsData, type DerivedListIndex } from "./list-index.ts";
-import type { Media, MediaListEntry, MediaListGroup, MediaListStatus } from "./types.ts";
+import {
+  type AnimeListsData,
+  type DerivedListIndex,
+  deriveListIndex,
+  STATUS_ORDER,
+} from "./list-index.ts";
+import type {
+  Media,
+  MediaListEntry,
+  MediaListGroup,
+  MediaListStatus,
+} from "./types.ts";
 
 function makeMedia(id: number): Media {
   return {
@@ -19,7 +29,12 @@ function makeMedia(id: number): Media {
     meanScore: 80,
     season: "SPRING",
     seasonYear: 2024,
-    title: { romaji: `Show ${id}`, english: `Show ${id}`, native: null, userPreferred: `Show ${id}` },
+    title: {
+      romaji: `Show ${id}`,
+      english: `Show ${id}`,
+      native: null,
+      userPreferred: `Show ${id}`,
+    },
     coverImage: { large: null, medium: null, color: null },
     siteUrl: null,
   };
@@ -61,7 +76,9 @@ function makeData(lists: MediaListGroup[]): AnimeListsData {
 }
 
 /** Exact legacy implementation for equivalence testing. */
-function legacyDeriveListIndex(data: AnimeListsData | undefined): DerivedListIndex {
+function legacyDeriveListIndex(
+  data: AnimeListsData | undefined,
+): DerivedListIndex {
   const byStatus = new Map<MediaListStatus, MediaListEntry[]>();
   for (const status of STATUS_ORDER) byStatus.set(status, []);
 
@@ -83,13 +100,19 @@ function legacyDeriveListIndex(data: AnimeListsData | undefined): DerivedListInd
   return { byStatus, all, byMediaId };
 }
 
-function assertIndexEquivalent(actual: DerivedListIndex, expected: DerivedListIndex) {
+function assertIndexEquivalent(
+  actual: DerivedListIndex,
+  expected: DerivedListIndex,
+) {
   assert.deepEqual([...actual.byStatus.keys()], [...expected.byStatus.keys()]);
   for (const [status, expectedEntries] of expected.byStatus) {
     assert.deepEqual(actual.byStatus.get(status), expectedEntries);
   }
   assert.deepEqual(actual.all, expected.all);
-  assert.deepEqual([...actual.byMediaId.entries()], [...expected.byMediaId.entries()]);
+  assert.deepEqual(
+    [...actual.byMediaId.entries()],
+    [...expected.byMediaId.entries()],
+  );
 }
 
 test("deriveListIndex returns shared empty index for undefined data", () => {

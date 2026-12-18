@@ -7,24 +7,32 @@
  * Usage: `const hover = useAnimeHoverCard(media)`, spread `hover.trigger` on the
  * element to watch, render `hover.card` anywhere inside the component.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
-import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Cover, StatusLabel, episodeText } from "@/components/anime";
+import {
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
+import { Cover, episodeText, StatusLabel } from "@/components/anime";
 import { Img } from "@/components/Img";
 import { fetchMediaPreviewById, mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
 import { formatScore, userScore10 } from "@/lib/anilist/derive";
 import type { Media } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
-import { cleanDescription } from "@/lib/discover/embedder";
 import { mediaStatusLabel } from "@/lib/discover/discord";
+import { cleanDescription } from "@/lib/discover/embedder";
 import { useListedMap } from "@/lib/discover/hooks";
 import { formatTimeUntil } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 /** Anything with an id, title and cover; the rest is filled in from AniList when the card opens. */
-export type HoverMedia = Pick<Media, "id" | "title" | "coverImage"> & Partial<Omit<Media, "id" | "title" | "coverImage">>;
+export type HoverMedia = Pick<Media, "id" | "title" | "coverImage"> &
+  Partial<Omit<Media, "id" | "title" | "coverImage">>;
 
 const OPEN_DELAY = 450;
 /** Moving from one card straight to the next opens it almost at once. */
@@ -56,10 +64,12 @@ export function useHoverAnchor() {
   const onPointerEnter = useCallback((e: PointerEvent<HTMLElement>) => {
     if (e.pointerType !== "mouse") return;
     const el = e.currentTarget;
-    const delay = Date.now() - lastClosedAt < WARM_WINDOW ? WARM_DELAY : OPEN_DELAY;
+    const delay =
+      Date.now() - lastClosedAt < WARM_WINDOW ? WARM_DELAY : OPEN_DELAY;
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
-      if (el.isConnected && el.matches(":hover")) setAnchor(el.getBoundingClientRect());
+      if (el.isConnected && el.matches(":hover"))
+        setAnchor(el.getBoundingClientRect());
     }, delay);
   }, []);
 
@@ -78,14 +88,22 @@ export function useHoverAnchor() {
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
-  return { anchor, trigger: { onPointerEnter, onPointerLeave: close, onPointerDown: close } };
+  return {
+    anchor,
+    trigger: { onPointerEnter, onPointerLeave: close, onPointerDown: close },
+  };
 }
 
 export function useAnimeHoverCard(media: HoverMedia) {
   const { anchor, trigger } = useHoverAnchor();
   return {
     trigger,
-    card: anchor ? createPortal(<AnimeHoverPanel media={media} anchor={anchor} />, document.body) : null,
+    card: anchor
+      ? createPortal(
+          <AnimeHoverPanel media={media} anchor={anchor} />,
+          document.body,
+        )
+      : null,
   };
 }
 
@@ -96,8 +114,12 @@ export function placeBeside(el: HTMLElement, anchor: DOMRect, width: number) {
   const h = el.offsetHeight;
   let left = anchor.right + GAP;
   if (left + width > vw - MARGIN) left = anchor.left - GAP - width;
-  if (left < MARGIN) left = Math.min(vw - width - MARGIN, Math.max(MARGIN, anchor.left));
-  const top = Math.min(Math.max(MARGIN, anchor.top), Math.max(MARGIN, vh - h - MARGIN));
+  if (left < MARGIN)
+    left = Math.min(vw - width - MARGIN, Math.max(MARGIN, anchor.left));
+  const top = Math.min(
+    Math.max(MARGIN, anchor.top),
+    Math.max(MARGIN, vh - h - MARGIN),
+  );
   el.style.left = `${left}px`;
   el.style.top = `${top}px`;
   el.style.visibility = "visible";
@@ -113,11 +135,21 @@ export function hasCompletePreview(media: HoverMedia): boolean {
   );
 }
 
-function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: DOMRect }) {
+function AnimeHoverPanel({
+  media: base,
+  anchor,
+}: {
+  media: HoverMedia;
+  anchor: DOMRect;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   const { token } = useAuth();
   const queryClient = useQueryClient();
-  const cachedDetail = queryClient.getQueryData<Media>(["anilist", "media", base.id]);
+  const cachedDetail = queryClient.getQueryData<Media>([
+    "anilist",
+    "media",
+    base.id,
+  ]);
   const needsPreview = !cachedDetail && !hasCompletePreview(base);
   const preview = useQuery({
     queryKey: ["anilist", "media-preview", base.id],
@@ -135,14 +167,18 @@ function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: D
   });
 
   const title = mediaDisplayTitle(m);
-  const altTitle = [m.title.romaji, m.title.native].find((t) => t && t !== title);
+  const altTitle = [m.title.romaji, m.title.native].find(
+    (t) => t && t !== title,
+  );
   const studio = m.studios?.nodes[0]?.name;
   const synopsis = cleanDescription(m.description);
   const next = m.nextAiringEpisode;
   const score = entry ? userScore10(entry) : null;
   const meta = [
     m.format?.replace(/_/g, " "),
-    m.season && m.seasonYear ? seasonLabel(m.season, m.seasonYear) : m.seasonYear,
+    m.season && m.seasonYear
+      ? seasonLabel(m.season, m.seasonYear)
+      : m.seasonYear,
     m.episodes ? `${m.episodes} eps` : null,
     m.duration ? `${m.duration} min` : null,
   ].filter(Boolean);
@@ -161,12 +197,24 @@ function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: D
         </div>
       ) : null}
 
-      <div className={cn("space-y-2.5 p-3.5", m.bannerImage && "-mt-8 relative")}>
+      <div
+        className={cn("space-y-2.5 p-3.5", m.bannerImage && "-mt-8 relative")}
+      >
         <div className="flex gap-3">
-          <Cover entry={{ media: m }} size="medium" className="h-[72px] w-12 shrink-0 rounded-md ring-1 ring-border" />
+          <Cover
+            entry={{ media: m }}
+            size="medium"
+            className="h-[72px] w-12 shrink-0 rounded-md ring-1 ring-border"
+          />
           <div className="min-w-0 flex-1 space-y-1 self-end">
-            <div className="line-clamp-2 text-sm font-semibold leading-snug text-text">{title}</div>
-            {altTitle ? <div className="truncate text-[11px] text-text-muted">{altTitle}</div> : null}
+            <div className="line-clamp-2 text-sm font-semibold leading-snug text-text">
+              {title}
+            </div>
+            {altTitle ? (
+              <div className="truncate text-[11px] text-text-muted">
+                {altTitle}
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -175,7 +223,9 @@ function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: D
             <span
               className={cn(
                 "rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
-                m.status === "RELEASING" ? "bg-accent/15 text-accent" : "bg-info/15 text-info",
+                m.status === "RELEASING"
+                  ? "bg-accent/15 text-accent"
+                  : "bg-info/15 text-info",
               )}
             >
               {mediaStatusLabel(m.status)}
@@ -183,7 +233,8 @@ function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: D
           ) : null}
           {m.averageScore ? (
             <span>
-              <span className="text-accent">★</span> {(m.averageScore / 10).toFixed(1)}
+              <span className="text-accent">★</span>{" "}
+              {(m.averageScore / 10).toFixed(1)}
             </span>
           ) : null}
           {next?.episode && next.timeUntilAiring != null ? (
@@ -195,13 +246,19 @@ function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: D
 
         {meta.length || studio ? (
           <div className="space-y-0.5 text-[11px] tabular-nums text-text-muted">
-            {meta.length ? <div className="truncate">{meta.join(" · ")}</div> : null}
-            {studio ? <div className="truncate text-text-secondary">{studio}</div> : null}
+            {meta.length ? (
+              <div className="truncate">{meta.join(" · ")}</div>
+            ) : null}
+            {studio ? (
+              <div className="truncate text-text-secondary">{studio}</div>
+            ) : null}
           </div>
         ) : null}
 
         {synopsis ? (
-          <p className="line-clamp-4 text-xs leading-relaxed text-text-secondary">{synopsis}</p>
+          <p className="line-clamp-4 text-xs leading-relaxed text-text-secondary">
+            {synopsis}
+          </p>
         ) : preview.isLoading ? (
           <div className="space-y-1.5" aria-hidden>
             <div className="h-2.5 w-full animate-pulse rounded bg-surface-active" />
@@ -213,7 +270,10 @@ function AnimeHoverPanel({ media: base, anchor }: { media: HoverMedia; anchor: D
         {m.genres?.length ? (
           <div className="flex flex-wrap gap-1">
             {m.genres.slice(0, 4).map((g) => (
-              <span key={g} className="rounded bg-surface-active px-1.5 py-0.5 text-[11px] text-text-secondary">
+              <span
+                key={g}
+                className="rounded bg-surface-active px-1.5 py-0.5 text-[11px] text-text-secondary"
+              >
                 {g}
               </span>
             ))}

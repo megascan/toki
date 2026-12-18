@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Settings2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import { TOUCH_QUERY, useMediaQuery } from "@/lib/media-query";
 import { cn } from "@/lib/utils";
 
@@ -70,16 +70,20 @@ export function PlaybackMenu({
   const [view, setView] = useState<View>("main");
   const sheet = useMediaQuery(TOUCH_QUERY);
 
-  const setOpen = (next: boolean) => {
-    setOpenState(next);
-    setView("main");
-    onOpenChange?.(next);
-  };
+  const setOpen = useCallback(
+    (next: boolean) => {
+      setOpenState(next);
+      setView("main");
+      onOpenChange?.(next);
+    },
+    [onOpenChange],
+  );
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
-      if (!(e.target as HTMLElement).closest("[data-playback-menu]")) setOpen(false);
+      if (!(e.target as HTMLElement).closest("[data-playback-menu]"))
+        setOpen(false);
     };
     // Capture phase so Escape closes the menu before the player sees it (fullscreen exit).
     const onKey = (e: KeyboardEvent) => {
@@ -94,7 +98,7 @@ export function PlaybackMenu({
       window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, view]);
+  }, [open, view, setOpen]);
 
   const pick = (fn: () => void) => {
     fn();
@@ -134,7 +138,11 @@ export function PlaybackMenu({
       )}
 
       {open && sheet ? (
-        <div className="fixed inset-0 z-[79] bg-black/50" onClick={() => setOpen(false)} aria-hidden />
+        <div
+          className="fixed inset-0 z-[79] bg-black/50"
+          onClick={() => setOpen(false)}
+          aria-hidden
+        />
       ) : null}
       {open ? (
         <div
@@ -147,13 +155,30 @@ export function PlaybackMenu({
               : "absolute bottom-full right-0 z-20 mb-2 w-64 rounded-lg border bg-black/85 py-1 text-[13px]",
           )}
         >
-          {sheet ? <div className="mx-auto mb-1 mt-2 h-1 w-10 rounded-full bg-white/25" aria-hidden /> : null}
+          {sheet ? (
+            <div
+              className="mx-auto mb-1 mt-2 h-1 w-10 rounded-full bg-white/25"
+              aria-hidden
+            />
+          ) : null}
           {view === "main" ? (
             <>
-              <Row label="Quality" value={qualityText(quality, qualityLabel)} onClick={() => setView("quality")} />
-              <Row label="Audio" value={dub ? "Dub" : "Sub"} onClick={() => setView("audio")} />
+              <Row
+                label="Quality"
+                value={qualityText(quality, qualityLabel)}
+                onClick={() => setView("quality")}
+              />
+              <Row
+                label="Audio"
+                value={dub ? "Dub" : "Sub"}
+                onClick={() => setView("audio")}
+              />
               {speed != null && onSpeed ? (
-                <Row label="Speed" value={speedText(speed)} onClick={() => setView("speed")} />
+                <Row
+                  label="Speed"
+                  value={speedText(speed)}
+                  onClick={() => setView("speed")}
+                />
               ) : null}
               <button
                 type="button"
@@ -192,13 +217,21 @@ export function PlaybackMenu({
                 className="mb-1 flex w-full items-center gap-1.5 border-b border-white/10 px-2 py-2 text-left font-medium text-text hover:bg-white/10"
               >
                 <ChevronLeft className="size-4" aria-hidden />
-                {view === "quality" ? "Quality" : view === "audio" ? "Audio" : "Speed"}
+                {view === "quality"
+                  ? "Quality"
+                  : view === "audio"
+                    ? "Audio"
+                    : "Speed"}
               </button>
               {view === "quality"
                 ? QUALITIES.map((q) => (
                     <Option
                       key={q.value}
-                      label={q.value === "best" && qualityLabel ? `Best · ${qualityLabel}p` : q.label}
+                      label={
+                        q.value === "best" && qualityLabel
+                          ? `Best · ${qualityLabel}p`
+                          : q.label
+                      }
                       selected={quality === q.value}
                       onClick={() => pick(() => onQuality(q.value))}
                     />
@@ -208,7 +241,11 @@ export function PlaybackMenu({
                       <Option
                         key={String(d)}
                         label={d ? "Dub" : "Sub"}
-                        hint={d ? "English audio when available" : "Original audio + subtitles"}
+                        hint={
+                          d
+                            ? "English audio when available"
+                            : "Original audio + subtitles"
+                        }
                         selected={dub === d}
                         onClick={() => pick(() => onDub(d))}
                       />
@@ -229,7 +266,15 @@ export function PlaybackMenu({
   );
 }
 
-function Row({ label, value, onClick }: { label: string; value: string; onClick: () => void }) {
+function Row({
+  label,
+  value,
+  onClick,
+}: {
+  label: string;
+  value: string;
+  onClick: () => void;
+}) {
   return (
     <button
       type="button"
@@ -265,10 +310,20 @@ function Option({
       onClick={onClick}
       className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-white/10"
     >
-      <Check className={cn("size-3.5 shrink-0", selected ? "text-accent" : "invisible")} aria-hidden />
+      <Check
+        className={cn(
+          "size-3.5 shrink-0",
+          selected ? "text-accent" : "invisible",
+        )}
+        aria-hidden
+      />
       <span className="min-w-0">
-        <span className={selected ? "text-text" : "text-text-secondary"}>{label}</span>
-        {hint ? <span className="block text-[11px] text-text-muted">{hint}</span> : null}
+        <span className={selected ? "text-text" : "text-text-secondary"}>
+          {label}
+        </span>
+        {hint ? (
+          <span className="block text-[11px] text-text-muted">{hint}</span>
+        ) : null}
       </span>
     </button>
   );

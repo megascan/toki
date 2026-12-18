@@ -29,7 +29,8 @@ export type CodecProbe = {
  */
 export function webviewCanPlayStreams(): boolean {
   const mse =
-    window.MediaSource ?? (window as { ManagedMediaSource?: typeof MediaSource }).ManagedMediaSource;
+    window.MediaSource ??
+    (window as { ManagedMediaSource?: typeof MediaSource }).ManagedMediaSource;
   return Boolean(mse?.isTypeSupported(STREAM_MIME));
 }
 

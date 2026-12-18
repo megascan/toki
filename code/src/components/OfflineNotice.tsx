@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { CloudOff, RefreshCw } from "lucide-react";
+import { useState } from "react";
 import { formatTimeAgo } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -23,7 +23,10 @@ export function OfflineNotice({
   const busy = retrying || held;
   async function retry() {
     setHeld(true);
-    await Promise.all([onRetry().catch(() => undefined), new Promise((r) => setTimeout(r, 600))]);
+    await Promise.all([
+      onRetry().catch(() => undefined),
+      new Promise((r) => setTimeout(r, 600)),
+    ]);
     setHeld(false);
   }
 
@@ -38,7 +41,8 @@ export function OfflineNotice({
       <div className="min-w-0 flex-1">
         <p className="text-sm font-semibold text-text">Can't reach AniList</p>
         <p className="truncate text-[13px] text-text-secondary">
-          Showing your list from the last sync{cachedAt ? `, ${formatTimeAgo(cachedAt / 1000)}` : ""}.
+          Showing your list from the last sync
+          {cachedAt ? `, ${formatTimeAgo(cachedAt / 1000)}` : ""}.
         </p>
       </div>
       <button
@@ -47,7 +51,10 @@ export function OfflineNotice({
         disabled={busy}
         className="inline-flex h-8 pointer-coarse:h-10 shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface-hover px-3 text-xs font-medium text-text transition-colors hover:bg-surface-active disabled:opacity-60"
       >
-        <RefreshCw className={cn("size-3.5", busy && "animate-spin")} aria-hidden />
+        <RefreshCw
+          className={cn("size-3.5", busy && "animate-spin")}
+          aria-hidden
+        />
         {busy ? "Trying…" : "Try again"}
       </button>
     </div>

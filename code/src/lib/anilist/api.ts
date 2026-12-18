@@ -236,7 +236,11 @@ mutation DeleteMediaListEntry($id: Int) {
 `;
 
 export async function fetchViewer(token: string): Promise<Viewer> {
-  const data = await anilistRequest<{ Viewer: Viewer }>(VIEWER_QUERY, undefined, token);
+  const data = await anilistRequest<{ Viewer: Viewer }>(
+    VIEWER_QUERY,
+    undefined,
+    token,
+  );
   return data.Viewer;
 }
 
@@ -244,21 +248,25 @@ export async function fetchAnimeListCollection(
   token: string,
   userId: number,
 ): Promise<MediaListCollection> {
-  const data = await anilistRequest<{ MediaListCollection: MediaListCollection }>(
-    MEDIA_LIST_COLLECTION_QUERY,
-    { userId, type: "ANIME" },
-    token,
-  );
+  const data = await anilistRequest<{
+    MediaListCollection: MediaListCollection;
+  }>(MEDIA_LIST_COLLECTION_QUERY, { userId, type: "ANIME" }, token);
   return data.MediaListCollection;
 }
 
-export type TrendingCover = Pick<Media, "id" | "title" | "synonyms" | "coverImage">;
+export type TrendingCover = Pick<
+  Media,
+  "id" | "title" | "synonyms" | "coverImage"
+>;
 
 /**
  * Trending artwork (onboarding backdrop, empty Home). Works without a token;
  * with one, `userPreferred` follows the viewer's AniList title setting.
  */
-export async function fetchTrendingCovers(token: string | null = null, perPage = 18): Promise<TrendingCover[]> {
+export async function fetchTrendingCovers(
+  token: string | null = null,
+  perPage = 18,
+): Promise<TrendingCover[]> {
   const data = await anilistRequest<{ Page: { media: TrendingCover[] } }>(
     TRENDING_COVERS_QUERY,
     { perPage },
@@ -267,8 +275,15 @@ export async function fetchTrendingCovers(token: string | null = null, perPage =
   return data.Page.media ?? [];
 }
 
-export async function fetchHotAiring(token: string | null, perPage = 15): Promise<Media[]> {
-  const data = await anilistRequest<{ Page: { media: Media[] } }>(HOT_AIRING_QUERY, { perPage }, token);
+export async function fetchHotAiring(
+  token: string | null,
+  perPage = 15,
+): Promise<Media[]> {
+  const data = await anilistRequest<{ Page: { media: Media[] } }>(
+    HOT_AIRING_QUERY,
+    { perPage },
+    token,
+  );
   return data.Page.media ?? [];
 }
 
@@ -346,7 +361,10 @@ export type ImportListInput = {
   completedAt: FuzzyDate | null;
 };
 
-export async function importMediaListEntry(token: string, input: ImportListInput): Promise<void> {
+export async function importMediaListEntry(
+  token: string,
+  input: ImportListInput,
+): Promise<void> {
   await anilistRequest(IMPORT_MEDIA_LIST_ENTRY, input, token);
 }
 
@@ -355,8 +373,13 @@ export async function importMediaListEntry(token: string, input: ImportListInput
  * when importing a MAL export. Never sends a token: local profiles use this,
  * and it's the same public data any show page loads.
  */
-export async function fetchMediaSummaries(ids: number[], by: "anilist" | "mal" = "anilist"): Promise<Media[]> {
-  const unique = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+export async function fetchMediaSummaries(
+  ids: number[],
+  by: "anilist" | "mal" = "anilist",
+): Promise<Media[]> {
+  const unique = [
+    ...new Set(ids.filter((id) => Number.isInteger(id) && id > 0)),
+  ];
   const out: Media[] = [];
   for (let i = 0; i < unique.length; i += 50) {
     const chunk = unique.slice(i, i + 50);
@@ -421,12 +444,13 @@ export function mediaSummary(m: Media): Media {
   };
 }
 
-export async function deleteMediaListEntry(token: string, id: number): Promise<boolean> {
-  const data = await anilistRequest<{ DeleteMediaListEntry: { deleted: boolean } }>(
-    DELETE_MEDIA_LIST_ENTRY,
-    { id },
-    token,
-  );
+export async function deleteMediaListEntry(
+  token: string,
+  id: number,
+): Promise<boolean> {
+  const data = await anilistRequest<{
+    DeleteMediaListEntry: { deleted: boolean };
+  }>(DELETE_MEDIA_LIST_ENTRY, { id }, token);
   return Boolean(data.DeleteMediaListEntry?.deleted);
 }
 
@@ -437,13 +461,106 @@ export async function deleteMediaListEntry(token: string, id: number): Promise<b
 // languages, so only accept one that reads as English.
 
 /** One Hepburn mora: (consonant/digraph)? + vowel, syllabic n, or a doubled consonant (sokuon). */
-const ROMAJI_WORD = /^(?:(?:[kgsztdnhbpmr]y|sh|ch|ts|[jf]|[kgsztdnhbpmyrwv])?[aeiou]|n|m(?=[bp])|t(?=ch)|([kstpgdbcz])(?=\1))+$/;
+const ROMAJI_WORD =
+  /^(?:(?:[kgsztdnhbpmr]y|sh|ch|ts|[jf]|[kgsztdnhbpmyrwv])?[aeiou]|n|m(?=[bp])|t(?=ch)|([kstpgdbcz])(?=\1))+$/;
 /** Words that say nothing about the language (and appear in every naming scheme). */
-const NEUTRAL = new Set(["season", "part", "cour", "arc", "movie", "film", "special", "specials", "ova", "ona", "tv", "final", "new", "edition", "version", "series", "chapter", "nd", "rd", "th", "st", "ii", "iii", "iv", "vi"]);
-const ENGLISH = new Set(["the", "of", "a", "an", "and", "in", "on", "to", "my", "is", "with", "from", "for", "i", "you", "your", "me", "we", "at", "as", "be", "not", "how", "why", "what", "who", "this", "that", "into", "world", "story", "love", "life", "lord", "king", "hero", "girl", "girls", "boy", "demon", "sword", "magic", "school", "academy", "beyond", "end"]);
+const NEUTRAL = new Set([
+  "season",
+  "part",
+  "cour",
+  "arc",
+  "movie",
+  "film",
+  "special",
+  "specials",
+  "ova",
+  "ona",
+  "tv",
+  "final",
+  "new",
+  "edition",
+  "version",
+  "series",
+  "chapter",
+  "nd",
+  "rd",
+  "th",
+  "st",
+  "ii",
+  "iii",
+  "iv",
+  "vi",
+]);
+const ENGLISH = new Set([
+  "the",
+  "of",
+  "a",
+  "an",
+  "and",
+  "in",
+  "on",
+  "to",
+  "my",
+  "is",
+  "with",
+  "from",
+  "for",
+  "i",
+  "you",
+  "your",
+  "me",
+  "we",
+  "at",
+  "as",
+  "be",
+  "not",
+  "how",
+  "why",
+  "what",
+  "who",
+  "this",
+  "that",
+  "into",
+  "world",
+  "story",
+  "love",
+  "life",
+  "lord",
+  "king",
+  "hero",
+  "girl",
+  "girls",
+  "boy",
+  "demon",
+  "sword",
+  "magic",
+  "school",
+  "academy",
+  "beyond",
+  "end",
+]);
 /** Function words of other languages AniList synonyms commonly use. */
-const FOREIGN = new Set(["le", "la", "les", "des", "du", "de", "el", "los", "las", "und", "der", "die", "das", "il", "di", "del", "une", "un"]);
-const NON_LATIN = /[^\u0000-ɏ‘-‟…]/;
+const FOREIGN = new Set([
+  "le",
+  "la",
+  "les",
+  "des",
+  "du",
+  "de",
+  "el",
+  "los",
+  "las",
+  "und",
+  "der",
+  "die",
+  "das",
+  "il",
+  "di",
+  "del",
+  "une",
+  "un",
+]);
+const NON_LATIN = /[^\t\n\r\x20-\x7e\u00a0-\u024f‘-‟…]/;
 
 const words = (s: string) =>
   s
@@ -453,8 +570,14 @@ const words = (s: string) =>
     .filter(Boolean);
 
 /** The synonym most clearly in English, or null. */
-export function englishSynonym(media: Pick<Media, "title" | "synonyms">): string | null {
-  const known = new Set(words([media.title.romaji, media.title.userPreferred].filter(Boolean).join(" ")));
+export function englishSynonym(
+  media: Pick<Media, "title" | "synonyms">,
+): string | null {
+  const known = new Set(
+    words(
+      [media.title.romaji, media.title.userPreferred].filter(Boolean).join(" "),
+    ),
+  );
   let best: string | null = null;
   let bestScore = 0;
   for (const raw of media.synonyms ?? []) {
@@ -462,11 +585,18 @@ export function englishSynonym(media: Pick<Media, "title" | "synonyms">): string
     if (!syn || NON_LATIN.test(syn)) continue;
     const ws = words(syn);
     if (ws.some((w) => FOREIGN.has(w))) continue;
-    const novel = ws.filter((w) => !known.has(w) && !NEUTRAL.has(w) && !/^\d+$/.test(w));
-    const englishLike = novel.filter((w) => ENGLISH.has(w) || !ROMAJI_WORD.test(w)).length;
+    const novel = ws.filter(
+      (w) => !known.has(w) && !NEUTRAL.has(w) && !/^\d+$/.test(w),
+    );
+    const englishLike = novel.filter(
+      (w) => ENGLISH.has(w) || !ROMAJI_WORD.test(w),
+    ).length;
     const common = ws.some((w) => ENGLISH.has(w));
     // One odd word could be pinyin or a nickname; two, or a common English word, is English.
-    if ((englishLike >= 2 || (englishLike >= 1 && common)) && englishLike > bestScore) {
+    if (
+      (englishLike >= 2 || (englishLike >= 1 && common)) &&
+      englishLike > bestScore
+    ) {
       best = syn;
       bestScore = englishLike;
     }
@@ -475,12 +605,19 @@ export function englishSynonym(media: Pick<Media, "title" | "synonyms">): string
 }
 
 /** Title in the user's chosen language (prefs), falling back through the others. */
-export function mediaDisplayTitle(media: Pick<Media, "title"> & { synonyms?: string[] | null }): string {
+export function mediaDisplayTitle(
+  media: Pick<Media, "title"> & { synonyms?: string[] | null },
+): string {
   const t = media.title;
   const lang = getPrefs().titleLanguage;
   const order: Array<string | null | undefined> =
     lang === "english"
-      ? [t.english, t.english ? null : englishSynonym(media), t.romaji, t.native]
+      ? [
+          t.english,
+          t.english ? null : englishSynonym(media),
+          t.romaji,
+          t.native,
+        ]
       : lang === "romaji"
         ? [t.romaji, t.english, t.native]
         : lang === "native"

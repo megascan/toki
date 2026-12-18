@@ -7,25 +7,51 @@
  * With the taste model installed (embedder.ts), ranking blends tag matches
  * with synopsis similarity (similarity.ts); otherwise it's tags alone.
  */
-import { buildTagProfile, entryProgressFactor, rankCandidates, type Scored, type TagWeight } from "./engine";
-import { docTitle, embedderReady, embedTexts, showDocument, type Progress } from "./embedder";
-import { exploreCandidates, genreShares, matchCeiling, pickExploreGenres } from "./explore";
+
+import type { MediaListEntry } from "@/lib/anilist/types";
+import { formatAllowed } from "@/lib/prefs";
+import { formatTimeAgo } from "@/lib/time";
+import { sendDiscordPicks } from "./discord";
 import {
+  docTitle,
+  embedderReady,
+  embedTexts,
+  type Progress,
+  showDocument,
+} from "./embedder";
+import {
+  buildTagProfile,
+  entryProgressFactor,
+  rankCandidates,
+  type Scored,
+  type TagWeight,
+} from "./engine";
+import {
+  exploreCandidates,
+  genreShares,
+  matchCeiling,
+  pickExploreGenres,
+} from "./explore";
+import {
+  type CandidateMedia,
   fetchCandidates,
   fetchGenreStandouts,
   fetchTasteList,
   localTasteList,
-  type CandidateMedia,
   type TasteNode,
 } from "./fetch";
-import type { MediaListEntry } from "@/lib/anilist/types";
-import { blendRank, type Because, type Blended } from "./similarity";
-import { sendDiscordPicks } from "./discord";
-import { formatAllowed } from "@/lib/prefs";
-import { formatTimeAgo } from "@/lib/time";
-import { getWebhookUrl, loadDiscover, updateDiscover, type ExplorePick, type Pick, type ScanRecord } from "./store";
+import { type Because, type Blended, blendRank } from "./similarity";
+import {
+  type ExplorePick,
+  getWebhookUrl,
+  loadDiscover,
+  type Pick,
+  type ScanRecord,
+  updateDiscover,
+} from "./store";
 
-export type ScanPhase = "taste" | "candidates" | "learning" | "ranking" | "delivering";
+export type ScanPhase =
+  "taste" | "candidates" | "learning" | "ranking" | "delivering";
 
 export const PHASE_TEXT: Record<ScanPhase, string> = {
   taste: "Reading your taste…",
@@ -71,16 +97,24 @@ async function rankByTasteModel(
     const sources = taste.filter((t) => t.media && entryProgressFactor(t) > 0);
     const pool = candidates.filter((m) => !options.excludeIds.has(m.id));
     const vecs = await embedTexts(
-      [...sources.map((t) => showDocument(t.media!, options.minTagRank)), ...pool.map((m) => showDocument(m, options.minTagRank))],
+      [
+        ...sources.map((t) => showDocument(t.media!, options.minTagRank)),
+        ...pool.map((m) => showDocument(m, options.minTagRank)),
+      ],
       onProgress,
     );
     const tasteVecs = sources.map((t, i) => ({
       mediaId: t.mediaId,
       title: docTitle(t.media!),
-      weight: entryProgressFactor(t) * (typeof t.score === "number" && t.score > 0 ? t.score / 10 : 1),
+      weight:
+        entryProgressFactor(t) *
+        (typeof t.score === "number" && t.score > 0 ? t.score / 10 : 1),
       vec: vecs[i],
     }));
-    const scored = pool.map((media, i) => ({ media, vec: vecs[sources.length + i] }));
+    const scored = pool.map((media, i) => ({
+      media,
+      vec: vecs[sources.length + i],
+    }));
     return blendRank(scored, profile, tasteVecs, options);
   } catch (e) {
     console.warn("toki: taste model unavailable, ranking by tags only", e);
@@ -117,7 +151,9 @@ export async function runScan(input: {
     await updateDiscover(input.userId, (prev) => ({
       ...prev,
       picks: [...picks, ...prev.picks],
-      pickedIds: [...new Set([...picks.map((p) => p.media.id), ...prev.pickedIds])],
+      pickedIds: [
+        ...new Set([...picks.map((p) => p.media.id), ...prev.pickedIds]),
+      ],
       explore: explore ?? prev.explore,
       lastScan: record,
     }));
@@ -158,7 +194,13 @@ export async function runScan(input: {
     const wanted = candidates.filter((m) => formatAllowed(m.format));
     const rankOptions = { minTagRank: settings.minTagRank, excludeIds };
     input.onPhase?.("learning");
-    const blended = await rankByTasteModel(taste, wanted, profile, rankOptions, (p) => input.onProgress?.(p));
+    const blended = await rankByTasteModel(
+      taste,
+      wanted,
+      profile,
+      rankOptions,
+      (p) => input.onProgress?.(p),
+    );
     input.onPhase?.("ranking");
     const top: Array<Scored<CandidateMedia> & { because?: Because | null }> =
       blended ?? rankCandidates(wanted, profile, rankOptions);
@@ -176,28 +218,46 @@ export async function runScan(input: {
 
     // Outside your usual: the scan's pool plus standouts from a few genres you
     // rarely watch, minus anything listed or just picked.
-    const exploreGenres = pickExploreGenres(genreShares(taste), { includeAdult: settings.includeAdult });
+    const exploreGenres = pickExploreGenres(genreShares(taste), {
+      includeAdult: settings.includeAdult,
+    });
     const standouts = await fetchGenreStandouts(input.token, exploreGenres, {
       includeAdult: settings.includeAdult,
     });
     const pool = new Map<number, CandidateMedia>();
-    for (const m of [...wanted, ...standouts.filter((s) => formatAllowed(s.format))]) pool.set(m.id, m);
-    const explore: ExplorePick[] = exploreCandidates([...pool.values()], taste, {
-      profile,
-      minTagRank: settings.minTagRank,
-      excludeIds: new Set([...excludeIds, ...picks.map((p) => p.media.id)]),
-      matchCeiling: matchCeiling(top.map((t) => t.score)),
-      includeAdult: settings.includeAdult,
-    }).map(({ media: { tags: _tags, description: _description, ...media }, quality, reason }) => ({
-      media,
-      quality,
-      reason,
-      foundAt: startedAt,
-    }));
+    for (const m of [
+      ...wanted,
+      ...standouts.filter((s) => formatAllowed(s.format)),
+    ])
+      pool.set(m.id, m);
+    const explore: ExplorePick[] = exploreCandidates(
+      [...pool.values()],
+      taste,
+      {
+        profile,
+        minTagRank: settings.minTagRank,
+        excludeIds: new Set([...excludeIds, ...picks.map((p) => p.media.id)]),
+        matchCeiling: matchCeiling(top.map((t) => t.score)),
+        includeAdult: settings.includeAdult,
+      },
+    ).map(
+      ({
+        media: { tags: _tags, description: _description, ...media },
+        quality,
+        reason,
+      }) => ({
+        media,
+        quality,
+        reason,
+        foundAt: startedAt,
+      }),
+    );
 
     let sent = 0;
     let deliveryError: string | undefined;
-    const webhook = picks.length ? await getWebhookUrl(input.userId).catch(() => null) : null;
+    const webhook = picks.length
+      ? await getWebhookUrl(input.userId).catch(() => null)
+      : null;
     if (webhook) {
       input.onPhase?.("delivering");
       try {

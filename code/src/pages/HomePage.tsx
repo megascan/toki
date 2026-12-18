@@ -1,5 +1,3 @@
-import { useMemo } from "react";
-import { animeTarget } from "@/components/AnimeMenu";
 import { Link } from "@tanstack/react-router";
 import {
   ArrowRight,
@@ -7,25 +5,36 @@ import {
   CheckCircle2,
   Flame,
   History,
+  type LucideIcon,
   Play,
   Search,
   Trophy,
-  type LucideIcon,
 } from "lucide-react";
+import { useMemo } from "react";
+import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
+import { animeTarget } from "@/components/AnimeMenu";
 import {
   Cover,
+  episodeText,
   NewBadge,
   PosterCard,
   ProgressBar,
-  episodeText,
 } from "@/components/anime";
-import { useAnimeHoverCard } from "@/components/AnimeHoverCard";
+import { ForYouSection, OutsideUsualSection } from "@/components/ForYou";
+import { HotHero } from "@/components/HotHero";
 import { Img } from "@/components/Img";
-import { formatClock, useResumes, type ResumePoint } from "@/lib/player/resume";
-import { MarkWatchedButton, canMarkNext } from "@/components/MarkWatched";
+import { InstallHint } from "@/components/InstallHint";
+import { canMarkNext, MarkWatchedButton } from "@/components/MarkWatched";
+import { OfflineNotice } from "@/components/OfflineNotice";
+import { Rise } from "@/components/Rise";
+import { SetupBanner } from "@/components/SetupBanner";
 import { SectionHeading, Shelf } from "@/components/Shelf";
 import { mediaDisplayTitle, type TrendingCover } from "@/lib/anilist/api";
-import { seasonLabel, seasonOf, type BrowseFilters } from "@/lib/anilist/browse";
+import {
+  type BrowseFilters,
+  seasonLabel,
+  seasonOf,
+} from "@/lib/anilist/browse";
 import {
   activityText,
   clockTime,
@@ -34,28 +43,22 @@ import {
   formatWatchTime,
   greeting,
   groupByDay,
+  type ListStats,
   listStats,
+  type Milestone,
   newEpisodes,
   nextMilestone,
   progressRatio,
+  type ScheduleDay,
   topGenres,
   weekSchedule,
-  type ListStats,
-  type Milestone,
-  type ScheduleDay,
 } from "@/lib/anilist/derive";
 import { useAllEntries, useTrendingCovers } from "@/lib/anilist/hooks";
-import { ForYouSection, OutsideUsualSection } from "@/components/ForYou";
-import { HotHero } from "@/components/HotHero";
-import { InstallHint } from "@/components/InstallHint";
-import { OfflineNotice } from "@/components/OfflineNotice";
-import { Rise } from "@/components/Rise";
-import { SetupBanner } from "@/components/SetupBanner";
 import type { MediaListEntry, Viewer } from "@/lib/anilist/types";
 import { useAuth } from "@/lib/auth-context";
+import { formatClock, type ResumePoint, useResumes } from "@/lib/player/resume";
 import { formatTimeUntil } from "@/lib/time";
 import { cn } from "@/lib/utils";
-
 
 const PAGE = "mx-auto w-full max-w-[1440px] px-6 @5xl:px-8";
 
@@ -67,22 +70,44 @@ const PAGE = "mx-auto w-full max-w-[1440px] px-6 @5xl:px-8";
  */
 export function HomePage() {
   const { viewer } = useAuth();
-  const { all, isLoading, isError, error, data, fromCache, cachedAt, isFetching, refetch } = useAllEntries();
+  const {
+    all,
+    isLoading,
+    isError,
+    error,
+    data,
+    fromCache,
+    cachedAt,
+    isFetching,
+    refetch,
+  } = useAllEntries();
 
   const continueRows = useMemo(() => continueOrder(all), [all]);
-  const planning = useMemo(() => all.filter((e) => e.status === "PLANNING"), [all]);
+  const planning = useMemo(
+    () => all.filter((e) => e.status === "PLANNING"),
+    [all],
+  );
   const stats = useMemo(() => listStats(all), [all]);
   const genres = useMemo(() => topGenres(all), [all]);
   const week = useMemo(() => weekSchedule(all), [all]);
   const recent = useMemo(
-    () => [...all].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, 6),
+    () =>
+      [...all]
+        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+        .slice(0, 6),
     [all],
   );
 
   // Nothing in progress → offer the backlog instead, so Home still has a next step.
   const continueList = continueRows.length ? continueRows : planning;
-  const visibleContinue = useMemo(() => continueList.slice(0, 24), [continueList]);
-  const continueMediaIds = useMemo(() => visibleContinue.map((e) => e.media.id), [visibleContinue]);
+  const visibleContinue = useMemo(
+    () => continueList.slice(0, 24),
+    [continueList],
+  );
+  const continueMediaIds = useMemo(
+    () => visibleContinue.map((e) => e.media.id),
+    [visibleContinue],
+  );
   const { data: resumes } = useResumes(continueMediaIds);
 
   const waiting = continueRows.reduce((n, e) => n + newEpisodes(e), 0);
@@ -100,7 +125,6 @@ export function HomePage() {
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-
       {/* The page's focal point: what's hot right now, full height. */}
       <HotHero />
 
@@ -109,10 +133,17 @@ export function HomePage() {
         <InstallHint />
         <SetupBanner />
         {fromCache && data ? (
-          <OfflineNotice cachedAt={cachedAt} retrying={isFetching} onRetry={refetch} />
+          <OfflineNotice
+            cachedAt={cachedAt}
+            retrying={isFetching}
+            onRetry={refetch}
+          />
         ) : null}
         {isError && !data ? (
-          <p className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error" role="alert">
+          <p
+            className="rounded-md border border-error/40 bg-error/10 px-3 py-2 text-sm text-error"
+            role="alert"
+          >
             {(error as Error)?.message ?? "Couldn't load your list."}
           </p>
         ) : null}
@@ -127,12 +158,24 @@ export function HomePage() {
               <Greeting viewer={viewer} subtitle={subtitle} />
               {continueList.length ? (
                 <Shelf
-                  title={continueRows.length ? "Continue watching" : "Start something from your list"}
+                  title={
+                    continueRows.length
+                      ? "Continue watching"
+                      : "Start something from your list"
+                  }
                   count={continueList.length}
-                  action={<ViewAll status={continueRows.length ? "CURRENT" : "PLANNING"} />}
+                  action={
+                    <ViewAll
+                      status={continueRows.length ? "CURRENT" : "PLANNING"}
+                    />
+                  }
                 >
                   {visibleContinue.map((e) => (
-                    <ContinueCard key={e.id} entry={e} resume={resumes?.[e.media.id] ?? null} />
+                    <ContinueCard
+                      key={e.id}
+                      entry={e}
+                      resume={resumes?.[e.media.id] ?? null}
+                    />
                   ))}
                 </Shelf>
               ) : null}
@@ -147,8 +190,15 @@ export function HomePage() {
                 <ThisWeek days={week} />
               </Rise>
 
-              <Rise i={4} className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 @4xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
-                <WatchingStats stats={stats} milestone={nextMilestone(stats)} genres={genres} />
+              <Rise
+                i={4}
+                className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 @4xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]"
+              >
+                <WatchingStats
+                  stats={stats}
+                  milestone={nextMilestone(stats)}
+                  genres={genres}
+                />
                 <RecentActivity entries={recent} />
               </Rise>
 
@@ -157,7 +207,11 @@ export function HomePage() {
 
               {planning.length ? (
                 <Rise i={7}>
-                  <Shelf title="Plan to watch" count={planning.length} action={<ViewAll status="PLANNING" />}>
+                  <Shelf
+                    title="Plan to watch"
+                    count={planning.length}
+                    action={<ViewAll status="PLANNING" />}
+                  >
                     {planning.slice(0, 16).map((e) => (
                       <div key={e.id} className="w-[148px] shrink-0">
                         <PosterCard entry={e} />
@@ -187,11 +241,23 @@ function ViewAll({ status }: { status: "CURRENT" | "PLANNING" }) {
   );
 }
 
-function Greeting({ viewer, subtitle }: { viewer: Viewer | null; subtitle: string }) {
+function Greeting({
+  viewer,
+  subtitle,
+}: {
+  viewer: Viewer | null;
+  subtitle: string;
+}) {
   const avatar = viewer?.avatar.medium ?? viewer?.avatar.large;
   return (
     <header className="toki-rise flex items-center gap-3">
-      {avatar ? <Img src={avatar} fade={false} className="size-10 shrink-0 rounded-lg object-cover ring-1 ring-border" /> : null}
+      {avatar ? (
+        <Img
+          src={avatar}
+          fade={false}
+          className="size-10 shrink-0 rounded-lg object-cover ring-1 ring-border"
+        />
+      ) : null}
       <div className="min-w-0">
         <h1 className="truncate text-[17px] font-semibold tracking-tight text-text">
           {greeting()}
@@ -205,7 +271,13 @@ function Greeting({ viewer, subtitle }: { viewer: Viewer | null; subtitle: strin
 
 // ─── Continue watching shelf ────────────────────────────────────────────────────
 
-function ContinueCard({ entry, resume }: { entry: MediaListEntry; resume: ResumePoint | null }) {
+function ContinueCard({
+  entry,
+  resume,
+}: {
+  entry: MediaListEntry;
+  resume: ResumePoint | null;
+}) {
   const title = mediaDisplayTitle(entry.media);
   const ratio = progressRatio(entry);
   const fresh = newEpisodes(entry);
@@ -213,10 +285,16 @@ function ContinueCard({ entry, resume }: { entry: MediaListEntry; resume: Resume
   const art = entry.media.bannerImage ?? entry.media.coverImage.large;
   const hover = useAnimeHoverCard(entry.media);
   // Mid-way through the next episode (here or on another device)?
-  const midway = resume && resume.episode > entry.progress && resume.duration > 0 ? resume : null;
+  const midway =
+    resume && resume.episode > entry.progress && resume.duration > 0
+      ? resume
+      : null;
 
   return (
-    <article {...animeTarget(entry.media)} className="group flex w-[272px] shrink-0 flex-col overflow-hidden rounded-lg border border-border bg-surface transition-[background-color,border-color,transform] duration-150 hover:-translate-y-0.5 hover:border-text-muted/30 hover:bg-surface-hover">
+    <article
+      {...animeTarget(entry.media)}
+      className="group flex w-[272px] shrink-0 flex-col overflow-hidden rounded-lg border border-border bg-surface transition-[background-color,border-color,transform] duration-150 hover:-translate-y-0.5 hover:border-text-muted/30 hover:bg-surface-hover"
+    >
       <Link
         to="/media/$id"
         params={{ id: String(entry.media.id) }}
@@ -243,8 +321,16 @@ function ContinueCard({ entry, resume }: { entry: MediaListEntry; resume: Resume
           {title}
         </div>
         {midway ? (
-          <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20" aria-hidden>
-            <div className="h-full bg-accent" style={{ width: `${Math.min(100, (midway.at / midway.duration) * 100)}%` }} />
+          <div
+            className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20"
+            aria-hidden
+          >
+            <div
+              className="h-full bg-accent"
+              style={{
+                width: `${Math.min(100, (midway.at / midway.duration) * 100)}%`,
+              }}
+            />
           </div>
         ) : null}
       </Link>
@@ -258,12 +344,18 @@ function ContinueCard({ entry, resume }: { entry: MediaListEntry; resume: Resume
               : episodeText(entry)}
           </span>
           {airing?.episode != null && airing.timeUntilAiring != null ? (
-            <span className="text-text-muted">next in {formatTimeUntil(airing.timeUntilAiring)}</span>
+            <span className="text-text-muted">
+              next in {formatTimeUntil(airing.timeUntilAiring)}
+            </span>
           ) : null}
         </div>
         <div className="flex items-center gap-2">
           <div className="flex-1">
-            {ratio != null ? <ProgressBar ratio={ratio} label={`${title} progress`} /> : <div className="h-1 rounded-full bg-border" />}
+            {ratio != null ? (
+              <ProgressBar ratio={ratio} label={`${title} progress`} />
+            ) : (
+              <div className="h-1 rounded-full bg-border" />
+            )}
           </div>
           {canMarkNext(entry) ? <MarkWatchedButton entry={entry} /> : null}
         </div>
@@ -281,13 +373,23 @@ function WeekAgenda({ days }: { days: ScheduleDay[] }) {
       {days
         .filter((d) => d.items.length)
         .map((d) => (
-          <li key={d.date.getTime()} className={cn("p-2", d.isToday && "bg-accent/[0.06]")}>
+          <li
+            key={d.date.getTime()}
+            className={cn("p-2", d.isToday && "bg-accent/[0.06]")}
+          >
             <div className="flex items-baseline gap-1.5 px-1 pb-1">
-              <span className={cn("toki-section-title", d.isToday && "text-accent")}>
-                {d.isToday ? "Today" : d.date.toLocaleDateString(undefined, { weekday: "long" })}
+              <span
+                className={cn("toki-section-title", d.isToday && "text-accent")}
+              >
+                {d.isToday
+                  ? "Today"
+                  : d.date.toLocaleDateString(undefined, { weekday: "long" })}
               </span>
               <span className="text-xs tabular-nums text-text-muted">
-                {d.date.toLocaleDateString(undefined, { month: "short", day: "numeric" })}
+                {d.date.toLocaleDateString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                })}
               </span>
             </div>
             <ul>
@@ -321,22 +423,35 @@ function ThisWeek({ days }: { days: ScheduleDay[] }) {
             : "Nothing you're watching or planning airs in the next 7 days."
         }
       />
-      {count ? (
-        <WeekAgenda days={days} />
-      ) : null}
+      {count ? <WeekAgenda days={days} /> : null}
       {count ? (
         <div className="hidden overflow-x-auto rounded-lg border border-border @3xl:block">
           <ol className="grid min-w-[56rem] grid-cols-7">
             {days.map((d, i) => (
               <li
                 key={d.date.getTime()}
-                className={cn("min-h-[148px] p-2", i > 0 && "border-l border-border", d.isToday ? "bg-accent/[0.06]" : "bg-surface")}
+                className={cn(
+                  "min-h-[148px] p-2",
+                  i > 0 && "border-l border-border",
+                  d.isToday ? "bg-accent/[0.06]" : "bg-surface",
+                )}
               >
                 <div className="mb-1.5 flex items-baseline gap-1.5 px-1">
-                  <span className={cn("toki-section-title", d.isToday && "text-accent")}>
-                    {d.isToday ? "Today" : d.date.toLocaleDateString(undefined, { weekday: "short" })}
+                  <span
+                    className={cn(
+                      "toki-section-title",
+                      d.isToday && "text-accent",
+                    )}
+                  >
+                    {d.isToday
+                      ? "Today"
+                      : d.date.toLocaleDateString(undefined, {
+                          weekday: "short",
+                        })}
                   </span>
-                  <span className="text-xs tabular-nums text-text-muted">{d.date.getDate()}</span>
+                  <span className="text-xs tabular-nums text-text-muted">
+                    {d.date.getDate()}
+                  </span>
                 </div>
                 {d.items.length ? (
                   <ul className="space-y-0.5">
@@ -347,8 +462,9 @@ function ThisWeek({ days }: { days: ScheduleDay[] }) {
                     ))}
                   </ul>
                 ) : (
-                  <p className="px-1 text-xs text-text-muted" aria-label="Nothing airing">
-                    —
+                  <p className="px-1 text-xs text-text-muted">
+                    <span aria-hidden>—</span>
+                    <span className="sr-only">Nothing airing</span>
                   </p>
                 )}
               </li>
@@ -372,10 +488,18 @@ function AiringItem({ entry }: { entry: MediaListEntry }) {
       {...hover.trigger}
     >
       {hover.card}
-      <Cover entry={entry} size="medium" className="h-12 w-8 shrink-0 rounded-sm" />
+      <Cover
+        entry={entry}
+        size="medium"
+        className="h-12 w-8 shrink-0 rounded-sm"
+      />
       <span className="min-w-0 flex-1">
-        <span className="block text-xs font-semibold tabular-nums text-text-secondary">{clockTime(next.airingAt!)}</span>
-        <span className="line-clamp-2 text-xs leading-snug text-text">{mediaDisplayTitle(entry.media)}</span>
+        <span className="block text-xs font-semibold tabular-nums text-text-secondary">
+          {clockTime(next.airingAt!)}
+        </span>
+        <span className="line-clamp-2 text-xs leading-snug text-text">
+          {mediaDisplayTitle(entry.media)}
+        </span>
         <span className="block truncate text-xs tabular-nums text-text-muted">
           Ep {next.episode}
           {entry.status === "PLANNING" ? " · planned" : ""}
@@ -404,16 +528,26 @@ function WatchingStats({
   const time = formatWatchTime(stats.minutes);
   const supporting = [
     { label: "Watch time", value: time.value, unit: time.unit },
-    { label: "Completed", value: stats.completed.toLocaleString(), unit: "anime" },
+    {
+      label: "Completed",
+      value: stats.completed.toLocaleString(),
+      unit: "anime",
+    },
     {
       label: "Mean score",
-      value: stats.meanScore != null ? formatScore(Math.round(stats.meanScore * 10) / 10) : "—",
+      value:
+        stats.meanScore != null
+          ? formatScore(Math.round(stats.meanScore * 10) / 10)
+          : "—",
       unit: stats.meanScore != null ? "/ 10" : "",
     },
   ];
 
   return (
-    <section className="flex flex-col rounded-lg border border-border bg-surface p-5" aria-labelledby="stats-title">
+    <section
+      className="flex flex-col rounded-lg border border-border bg-surface p-5"
+      aria-labelledby="stats-title"
+    >
       <h2 id="stats-title" className="toki-section-title">
         Your watching
       </h2>
@@ -424,7 +558,8 @@ function WatchingStats({
             {stats.episodes.toLocaleString()}
           </div>
           <div className="mt-2 text-sm text-text-secondary">
-            episodes across {stats.total.toLocaleString()} {stats.total === 1 ? "title" : "titles"}
+            episodes across {stats.total.toLocaleString()}{" "}
+            {stats.total === 1 ? "title" : "titles"}
           </div>
         </div>
         <dl className="flex flex-wrap gap-x-6 gap-y-4 @6xl:gap-x-8">
@@ -432,8 +567,12 @@ function WatchingStats({
             <div key={s.label}>
               <dt className="toki-label">{s.label}</dt>
               <dd className="mt-1.5 flex items-baseline gap-1">
-                <span className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-text">{s.value}</span>
-                {s.unit ? <span className="text-xs text-text-muted">{s.unit}</span> : null}
+                <span className="text-[22px] font-bold leading-none tracking-tight tabular-nums text-text">
+                  {s.value}
+                </span>
+                {s.unit ? (
+                  <span className="text-xs text-text-muted">{s.unit}</span>
+                ) : null}
               </dd>
             </div>
           ))}
@@ -471,7 +610,9 @@ function MilestoneBar({ milestone: m }: { milestone: Milestone }) {
           <Trophy className="size-4 text-accent" aria-hidden />
           Next up: {m.target.toLocaleString()} {unit}
         </span>
-        <span className="text-xs tabular-nums text-text-secondary">{toGo.toLocaleString()} to go</span>
+        <span className="text-xs tabular-nums text-text-secondary">
+          {toGo.toLocaleString()} to go
+        </span>
       </div>
       <ProgressBar
         ratio={(m.current - m.previous) / (m.target - m.previous)}
@@ -495,8 +636,14 @@ function RecentActivity({ entries }: { entries: MediaListEntry[] }) {
     (e) => e.updatedAt!,
   );
   return (
-    <section className="rounded-lg border border-border bg-surface p-5" aria-labelledby="activity-title">
-      <h2 id="activity-title" className="toki-section-title flex items-center gap-1.5">
+    <section
+      className="rounded-lg border border-border bg-surface p-5"
+      aria-labelledby="activity-title"
+    >
+      <h2
+        id="activity-title"
+        className="toki-section-title flex items-center gap-1.5"
+      >
         <History className="size-3.5" aria-hidden />
         Recently
       </h2>
@@ -504,7 +651,9 @@ function RecentActivity({ entries }: { entries: MediaListEntry[] }) {
         <div className="mt-3 space-y-3">
           {groups.map((g) => (
             <div key={g.label}>
-              <div className="mb-1 text-xs font-medium text-text-secondary">{g.label}</div>
+              <div className="mb-1 text-xs font-medium text-text-secondary">
+                {g.label}
+              </div>
               <ul className="space-y-0.5">
                 {g.items.map((e) => (
                   <RecentItem key={e.id} entry={e} />
@@ -514,7 +663,9 @@ function RecentActivity({ entries }: { entries: MediaListEntry[] }) {
           ))}
         </div>
       ) : (
-        <p className="mt-3 text-sm text-text-muted">Changes to your list show up here.</p>
+        <p className="mt-3 text-sm text-text-muted">
+          Changes to your list show up here.
+        </p>
       )}
     </section>
   );
@@ -525,15 +676,35 @@ function RecentActivity({ entries }: { entries: MediaListEntry[] }) {
 /** First visit with an empty list: the onboarding's voice and cover wall, pointing at three ways in. */
 function EmptyHome() {
   const now = seasonOf();
-  const ways: { icon: LucideIcon; title: string; body: string; search: BrowseFilters }[] = [
-    { icon: Flame, title: "See what's trending", body: "What everyone's watching right now.", search: { sort: "trending" } },
+  const ways: {
+    icon: LucideIcon;
+    title: string;
+    body: string;
+    search: BrowseFilters;
+  }[] = [
+    {
+      icon: Flame,
+      title: "See what's trending",
+      body: "What everyone's watching right now.",
+      search: { sort: "trending" },
+    },
     {
       icon: CalendarDays,
       title: `Browse ${seasonLabel(now.season, now.year)}`,
       body: "Everything airing this season.",
-      search: { season: now.season, yearFrom: now.year, yearTo: now.year, sort: "popularity" },
+      search: {
+        season: now.season,
+        yearFrom: now.year,
+        yearTo: now.year,
+        sort: "popularity",
+      },
     },
-    { icon: Search, title: "Look something up", body: "Already have a show in mind?", search: {} },
+    {
+      icon: Search,
+      title: "Look something up",
+      body: "Already have a show in mind?",
+      search: {},
+    },
   ];
 
   return (
@@ -545,7 +716,8 @@ function EmptyHome() {
             Your list is empty — let's fix that.
           </h2>
           <p className="text-[15px] leading-relaxed text-text-secondary">
-            Add a few shows and Home fills up with what's next, what airs this week, and picks made for you.
+            Add a few shows and Home fills up with what's next, what airs this
+            week, and picks made for you.
           </p>
         </header>
         <ul className="space-y-3">
@@ -560,10 +732,17 @@ function EmptyHome() {
                   <Icon className="size-[18px]" aria-hidden />
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block text-sm font-semibold text-text">{title}</span>
-                  <span className="block text-[13px] text-text-secondary">{body}</span>
+                  <span className="block text-sm font-semibold text-text">
+                    {title}
+                  </span>
+                  <span className="block text-[13px] text-text-secondary">
+                    {body}
+                  </span>
                 </span>
-                <ArrowRight className="size-4 shrink-0 text-text-muted transition-colors group-hover:text-accent" aria-hidden />
+                <ArrowRight
+                  className="size-4 shrink-0 text-text-muted transition-colors group-hover:text-accent"
+                  aria-hidden
+                />
               </Link>
             </li>
           ))}
@@ -584,12 +763,22 @@ function RecentItem({ entry }: { entry: MediaListEntry }) {
         className="-mx-1.5 flex items-center gap-2.5 rounded-md p-1.5 transition-colors hover:bg-surface-hover"
         {...hover.trigger}
       >
-        <Cover entry={entry} size="medium" className="h-9 w-6 shrink-0 rounded-sm" />
+        <Cover
+          entry={entry}
+          size="medium"
+          className="h-9 w-6 shrink-0 rounded-sm"
+        />
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] text-text">{mediaDisplayTitle(entry.media)}</div>
-          <div className="truncate text-xs text-text-muted">{activityText(entry)}</div>
+          <div className="truncate text-[13px] text-text">
+            {mediaDisplayTitle(entry.media)}
+          </div>
+          <div className="truncate text-xs text-text-muted">
+            {activityText(entry)}
+          </div>
         </div>
-        <span className="shrink-0 text-xs tabular-nums text-text-muted">{clockTime(entry.updatedAt!)}</span>
+        <span className="shrink-0 text-xs tabular-nums text-text-muted">
+          {clockTime(entry.updatedAt!)}
+        </span>
       </Link>
       {hover.card}
     </li>
@@ -601,13 +790,20 @@ function TrendingWall() {
   const { data } = useTrendingCovers();
   const covers = (data ?? []).filter((m) => m.coverImage.large).slice(0, 12);
   if (!covers.length) return null;
-  const columns = [0, 1, 2].map((c) => covers.filter((_, i) => i % 3 === c));
+  const columns = [0, 1, 2].map((c) => ({
+    id: `trending-col-${c}`,
+    offset: c === 1,
+    items: covers.filter((_, i) => i % 3 === c),
+  }));
   return (
     <div className="relative hidden min-h-[420px] overflow-hidden border-l border-border bg-nav @4xl:block">
       <div className="absolute inset-0 grid grid-cols-3 gap-3 p-3">
-        {columns.map((col, c) => (
-          <div key={c} className={cn("flex flex-col gap-3", c === 1 && "-mt-20")}>
-            {col.map((m) => (
+        {columns.map((col) => (
+          <div
+            key={col.id}
+            className={cn("flex flex-col gap-3", col.offset && "-mt-20")}
+          >
+            {col.items.map((m) => (
               <TrendingTile key={m.id} media={m} />
             ))}
           </div>
@@ -654,9 +850,14 @@ function HomeSkeleton() {
           </div>
         </div>
         <div className="flex gap-3 overflow-hidden">
-          {Array.from({ length: 4 }, (_, i) => (
-            <div key={i} className="h-[214px] w-[272px] shrink-0 animate-pulse rounded-lg bg-surface" />
-          ))}
+          {Array.from({ length: 4 }, (_, idx) => `home-skeleton-${idx}`).map(
+            (skeletonKey) => (
+              <div
+                key={skeletonKey}
+                className="h-[214px] w-[272px] shrink-0 animate-pulse rounded-lg bg-surface"
+              />
+            ),
+          )}
         </div>
       </div>
       <div className="space-y-3">

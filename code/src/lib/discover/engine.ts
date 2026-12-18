@@ -155,7 +155,9 @@ export type Scored<M> = { media: M; score: number; matchedTags: string[] };
  * Rank candidates: drop anything listed or already recommended, keep matches
  * ≥ MIN_MATCH_SCORE with at least one shared tag, best first, capped.
  */
-export function rankCandidates<M extends { id: number; tags: MediaTag[] | null }>(
+export function rankCandidates<
+  M extends { id: number; tags: MediaTag[] | null },
+>(
   candidates: M[],
   profile: TagWeight[],
   options: { minTagRank: number; excludeIds: Set<number>; limit?: number },
@@ -163,7 +165,11 @@ export function rankCandidates<M extends { id: number; tags: MediaTag[] | null }
   const scored: Scored<M>[] = [];
   for (const media of candidates) {
     if (options.excludeIds.has(media.id)) continue;
-    const { score, matchedTags } = scoreMediaAgainstProfile(media, profile, options.minTagRank);
+    const { score, matchedTags } = scoreMediaAgainstProfile(
+      media,
+      profile,
+      options.minTagRank,
+    );
     if (score < MIN_MATCH_SCORE || matchedTags.length === 0) continue;
     scored.push({ media, score, matchedTags });
   }

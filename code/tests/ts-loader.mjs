@@ -26,7 +26,10 @@ export async function resolve(specifier, context, nextResolve) {
     const resolved = tryResolveFile(resolvePath(SRC_ROOT, specifier.slice(2)));
     if (resolved) return { url: resolved, shortCircuit: true };
   }
-  if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+  if (
+    (specifier.startsWith("./") || specifier.startsWith("../")) &&
+    context.parentURL?.startsWith("file:")
+  ) {
     const parentDir = dirname(fileURLToPath(context.parentURL));
     const resolved = tryResolveFile(resolvePath(parentDir, specifier));
     if (resolved) return { url: resolved, shortCircuit: true };
@@ -35,9 +38,15 @@ export async function resolve(specifier, context, nextResolve) {
 }
 
 export async function load(url, context, nextLoad) {
-  if (url.startsWith("file:") && (url.endsWith(".ts") || url.endsWith(".mts"))) {
+  if (
+    url.startsWith("file:") &&
+    (url.endsWith(".ts") || url.endsWith(".mts"))
+  ) {
     const raw = await readFile(fileURLToPath(url), "utf8");
-    const patched = raw.replaceAll("import.meta.env", "(import.meta.env ?? {})");
+    const patched = raw.replaceAll(
+      "import.meta.env",
+      "(import.meta.env ?? {})",
+    );
     return {
       format: "module-typescript",
       source: patched,

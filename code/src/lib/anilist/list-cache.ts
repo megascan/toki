@@ -28,7 +28,11 @@ function storeKey(userId: number): string {
 function parseSnapshot(raw: unknown): ListCacheSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
   const s = raw as Partial<ListCacheSnapshot>;
-  if (typeof s.userId !== "number" || !s.collection || typeof s.collection !== "object") {
+  if (
+    typeof s.userId !== "number" ||
+    !s.collection ||
+    typeof s.collection !== "object"
+  ) {
     return null;
   }
   return {
@@ -39,7 +43,9 @@ function parseSnapshot(raw: unknown): ListCacheSnapshot | null {
 }
 
 /** Read a durable snapshot of MediaListCollection for a user (Tauri store or localStorage). */
-export async function getListCache(userId: number): Promise<ListCacheSnapshot | null> {
+export async function getListCache(
+  userId: number,
+): Promise<ListCacheSnapshot | null> {
   if (!Number.isFinite(userId)) return null;
   try {
     const store = await getStore();
