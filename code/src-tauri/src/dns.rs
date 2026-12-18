@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -60,17 +60,144 @@ fn doh_lookup(host: &str) -> Result<Vec<IpAddr>, String> {
     Ok(ips)
 }
 
-/// ureq resolver: DoH for names, system resolver for IPs/localhost or on failure.
-fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
-    if let Some((host, port)) = netloc.rsplit_once(':') {
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        if let (Ok(port), false) = (port.parse::<u16>(), bare.parse::<IpAddr>().is_ok() || bare == "localhost") {
-            if let Ok(ips) = doh_lookup(bare) {
-                return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || a == 0
+        || (a == 100 && (b & 0b1100_0000) == 64)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0))
+}
+
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public_v4(v4),
+            None => is_public_v6(v6),
+        },
+    }
+}
+
+#[cfg(test)]
+static ALLOWED_LOOPBACK_PORTS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) struct AllowLoopbackPortGuard(u16);
+
+#[cfg(test)]
+impl Drop for AllowLoopbackPortGuard {
+    fn drop(&mut self) {
+        if let Some(ports) = ALLOWED_LOOPBACK_PORTS.get() {
+            if let Ok(mut guard) = ports.lock() {
+                if let Some(pos) = guard.iter().position(|&p| p == self.0) {
+                    guard.remove(pos);
+                }
             }
         }
     }
-    netloc.to_socket_addrs().map(|a| a.collect())
+}
+
+#[cfg(test)]
+pub(crate) fn allow_loopback_port_for_test(port: u16) -> AllowLoopbackPortGuard {
+    let ports = ALLOWED_LOOPBACK_PORTS.get_or_init(Default::default);
+    ports.lock().unwrap_or_else(|e| e.into_inner()).push(port);
+    AllowLoopbackPortGuard(port)
+}
+
+#[cfg(test)]
+pub(crate) fn is_loopback_port_allowed_for_test(port: u16) -> bool {
+    ALLOWED_LOOPBACK_PORTS
+        .get()
+        .and_then(|ports| ports.lock().ok())
+        .map(|guard| guard.contains(&port))
+        .unwrap_or(false)
+}
+
+fn is_allowed_addr(ip: IpAddr, #[allow(unused_variables)] port: u16) -> bool {
+    if is_public_ip(ip) {
+        return true;
+    }
+    #[cfg(test)]
+    if ip.is_loopback() && is_loopback_port_allowed_for_test(port) {
+        return true;
+    }
+    false
+}
+
+fn is_localhost(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+/// ureq resolver: DoH for public names, system resolver fallback, blocking non-public IPs.
+fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Some((host, port_str)) = netloc.rsplit_once(':') {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if is_localhost(bare) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("blocked host: {bare}"),
+            ));
+        }
+        if let Ok(port) = port_str.parse::<u16>() {
+            if let Ok(ip) = bare.parse::<IpAddr>() {
+                return if is_allowed_addr(ip, port) {
+                    Ok(vec![SocketAddr::new(ip, port)])
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("blocked non-public address: {ip}"),
+                    ))
+                };
+            }
+            if let Ok(ips) = doh_lookup(bare) {
+                let addrs: Vec<SocketAddr> = ips
+                    .into_iter()
+                    .filter(|&ip| is_allowed_addr(ip, port))
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect();
+                return if addrs.is_empty() {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("blocked non-public address for {bare}"),
+                    ))
+                } else {
+                    Ok(addrs)
+                };
+            }
+        }
+    }
+    let addrs: Vec<SocketAddr> = netloc
+        .to_socket_addrs()?
+        .filter(|a| is_allowed_addr(a.ip(), a.port()))
+        .collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("blocked non-public address for {netloc}"),
+        ));
+    }
+    Ok(addrs)
 }
 
 /// Agent for stream traffic (playlists, segments).
@@ -127,8 +254,68 @@ mod tests {
 
     #[test]
     fn literals_skip_doh() {
-        assert_eq!(resolve("127.0.0.1:80").unwrap(), vec!["127.0.0.1:80".parse().unwrap()]);
-        assert!(resolve("[::1]:80").unwrap().iter().all(|a| a.ip().is_loopback()));
+        assert_eq!(resolve("1.1.1.1:443").unwrap(), vec!["1.1.1.1:443".parse().unwrap()]);
+        assert_eq!(
+            resolve("[2606:4700:4700::1111]:443").unwrap(),
+            vec!["[2606:4700:4700::1111]:443".parse().unwrap()]
+        );
+    }
+
+    #[test]
+    fn is_public_ip_filters_non_public_ranges() {
+        for public in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111", "::ffff:1.1.1.1"] {
+            assert!(is_public_ip(public.parse().unwrap()), "expected public: {public}");
+        }
+        for blocked in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "198.18.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.64.0.1",
+        ] {
+            assert!(!is_public_ip(blocked.parse().unwrap()), "expected blocked: {blocked}");
+        }
+    }
+
+    #[test]
+    fn resolve_blocks_localhost_and_non_public_literals() {
+        for target in [
+            "127.0.0.1:80",
+            "[::1]:80",
+            "[::ffff:127.0.0.1]:80",
+            "10.0.0.1:80",
+            "192.168.1.1:80",
+            "169.254.169.254:80",
+            "100.64.0.1:80",
+            "localhost:80",
+            "LOCALHOST.:80",
+            "sub.localhost:80",
+        ] {
+            let err = resolve(target).expect_err(&format!("expected {target} to be blocked"));
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "target={target} err={err}");
+        }
     }
 
     #[test]

@@ -875,6 +875,7 @@ mod tests {
         // A fake CDN serving a one-segment playlist.
         let cdn = Server::http("127.0.0.1:0").unwrap();
         let cdn_port = cdn.server_addr().to_ip().unwrap().port();
+        let _allow_cdn = crate::dns::allow_loopback_port_for_test(cdn_port);
         thread::spawn(move || {
             for req in cdn.incoming_requests() {
                 let body = if req.url().ends_with(".m3u8") { "#EXTM3U\n#EXTINF:4,\nseg0.ts\n" } else { "SEGMENT" };
