@@ -262,6 +262,104 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn parse_csp(csp: &str) -> HashMap<String, Vec<String>> {
+        csp.split(';')
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(|directive| {
+                let mut parts = directive.split_whitespace();
+                let name = parts.next().unwrap().to_string();
+                let values = parts.map(str::to_string).collect();
+                (name, values)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tauri_csp_is_strict_and_least_privilege() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let csp = conf["app"]["security"]["csp"]
+            .as_str()
+            .expect("app.security.csp must be a non-null string");
+        let directives = parse_csp(csp);
+
+        let default_src = directives.get("default-src").expect("default-src required");
+        assert!(default_src.contains(&"'self'".to_string()));
+        assert!(!default_src.contains(&"*".to_string()));
+
+        let script_src = directives.get("script-src").expect("script-src required");
+        assert!(script_src.contains(&"'self'".to_string()));
+        assert!(!script_src.contains(&"'unsafe-inline'".to_string()));
+        assert!(!script_src.contains(&"'unsafe-eval'".to_string()));
+        assert!(!script_src.contains(&"*".to_string()));
+
+        let img_src = directives.get("img-src").expect("img-src required");
+        for required in [
+            "'self'",
+            "tokiimg:",
+            "http://tokiimg.localhost",
+            "https://tokiimg.localhost",
+            "https://*.anilist.co",
+            "https://anilist.co",
+            "https://*.anili.st",
+            "https://anili.st",
+        ] {
+            assert!(
+                img_src.contains(&required.to_string()),
+                "img-src missing {required}"
+            );
+        }
+
+        let media_src = directives.get("media-src").expect("media-src required");
+        assert!(media_src.contains(&"blob:".to_string()));
+        assert!(media_src.contains(&"http://127.0.0.1:*".to_string()));
+
+        let worker_src = directives.get("worker-src").expect("worker-src required");
+        assert!(worker_src.contains(&"'self'".to_string()));
+        assert!(worker_src.contains(&"blob:".to_string()));
+
+        let connect_src = directives.get("connect-src").expect("connect-src required");
+        assert!(!connect_src.contains(&"*".to_string()));
+        for required in [
+            "'self'",
+            "ipc:",
+            "http://ipc.localhost",
+            "https://graphql.anilist.co",
+            "https://api.aniskip.com",
+            "http://127.0.0.1:*",
+        ] {
+            assert!(
+                connect_src.contains(&required.to_string()),
+                "connect-src missing {required}"
+            );
+        }
+        assert!(
+            !connect_src.iter().any(|s| s.contains("discord")),
+            "Discord webhooks must stay on native discord_post IPC"
+        );
+
+        assert_eq!(directives.get("object-src"), Some(&vec!["'none'".to_string()]));
+        assert_eq!(directives.get("base-uri"), Some(&vec!["'self'".to_string()]));
+        assert_eq!(
+            directives.get("frame-ancestors"),
+            Some(&vec!["'none'".to_string()])
+        );
+    }
+
+    #[test]
+    fn index_html_has_no_inline_scripts() {
+        let html = include_str!("../../index.html");
+        for segment in html.split("<script").skip(1) {
+            let tag_open = segment.split('>').next().unwrap_or("");
+            assert!(
+                tag_open.contains("src="),
+                "index.html must not contain inline <script> blocks: <script{tag_open}>"
+            );
+        }
+    }
 
     #[test]
     fn redacts_oauth_fragment_from_deep_link() {
