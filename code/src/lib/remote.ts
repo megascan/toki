@@ -7,17 +7,14 @@
  */
 import { inTauri } from "@/lib/secrets";
 
-declare global {
-  interface Window {
-    /** Injected into index.html by the LAN server. */
-    __TOKI_REMOTE__?: number;
-  }
-}
-
 const KEY_LS = "toki:remote:key";
 
 export function inRemote(): boolean {
-  return typeof window !== "undefined" && Boolean(window.__TOKI_REMOTE__) && !inTauri();
+  return (
+    typeof document !== "undefined" &&
+    document.querySelector('meta[name="toki-remote"][content="1"]') !== null &&
+    !inTauri()
+  );
 }
 
 export function remoteKey(): string | null {
