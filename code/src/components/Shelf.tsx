@@ -1,6 +1,15 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { ScrollRegion } from "@/components/ScrollRegion";
+import { extractShelfLabel, getScrollBehavior, shelfArrowLabel } from "@/lib/scroll-region";
 import { cn } from "@/lib/utils";
+
+function shelfKeyStep(el: HTMLElement): number {
+  const first = el.firstElementChild as HTMLElement | null;
+  if (!first) return Math.max(200, Math.round(el.clientWidth * 0.5));
+  const gap = Number.parseFloat(getComputedStyle(el).columnGap || "0") || 0;
+  return Math.max(160, Math.round(first.getBoundingClientRect().width + gap));
+}
 
 /**
  * Horizontal, snap-scrolling row of cards with paging arrows in the header
@@ -21,8 +30,11 @@ export function Shelf({
   children: ReactNode;
   className?: string;
 }) {
+  const headingId = useId();
   const ref = useRef<HTMLDivElement>(null);
   const [edges, setEdges] = useState({ start: false, end: false });
+  const overflows = edges.start || edges.end;
+  const shelfLabel = extractShelfLabel(title);
 
   const measure = useCallback(() => {
     const el = ref.current;
@@ -44,7 +56,17 @@ export function Shelf({
   function page(dir: 1 | -1) {
     const el = ref.current;
     if (!el) return;
-    el.scrollBy({ left: dir * el.clientWidth * 0.85, behavior: "smooth" });
+    el.scrollBy({ left: dir * el.clientWidth * 0.85, behavior: getScrollBehavior() });
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (!overflows || e.target !== e.currentTarget || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const el = ref.current;
+    if (!el) return;
+    e.preventDefault();
+    const dir = e.key === "ArrowLeft" ? -1 : 1;
+    el.scrollBy({ left: dir * shelfKeyStep(el), behavior: getScrollBehavior() });
   }
 
   const mask =
@@ -59,28 +81,34 @@ export function Shelf({
   return (
     <section className={cn("min-w-0 space-y-3", className)}>
       <SectionHeading
+        id={headingId}
         title={title}
         count={count}
         subtitle={subtitle}
         action={
           <>
             {action}
-            {edges.start || edges.end ? (
-              <div className="ml-1 flex items-center gap-0.5 pointer-coarse:hidden">
-                <ShelfArrow dir={-1} disabled={!edges.start} onClick={() => page(-1)} />
-                <ShelfArrow dir={1} disabled={!edges.end} onClick={() => page(1)} />
+            {overflows ? (
+              <div className="ml-1 flex items-center gap-0.5">
+                <ShelfArrow dir={-1} shelfLabel={shelfLabel} disabled={!edges.start} onClick={() => page(-1)} />
+                <ShelfArrow dir={1} shelfLabel={shelfLabel} disabled={!edges.end} onClick={() => page(1)} />
               </div>
             ) : null}
           </>
         }
       />
-      <div
-        ref={ref}
-        onScroll={measure}
-        className="toki-shelf -my-2 flex gap-3 overflow-x-auto py-2"
-        style={{ maskImage: mask, WebkitMaskImage: mask }}
-      >
-        {children}
+      <div className="toki-shelf-frame rounded-lg">
+        <ScrollRegion
+          ref={ref}
+          focusable={overflows}
+          aria-labelledby={headingId}
+          onScroll={measure}
+          onKeyDown={onKeyDown}
+          className="toki-shelf -my-2 flex gap-3 overflow-x-auto py-2"
+          style={{ maskImage: mask, WebkitMaskImage: mask }}
+        >
+          {children}
+        </ScrollRegion>
       </div>
     </section>
   );
@@ -114,15 +142,25 @@ export function SectionHeading({
   );
 }
 
-function ShelfArrow({ dir, disabled, onClick }: { dir: 1 | -1; disabled: boolean; onClick: () => void }) {
+function ShelfArrow({
+  dir,
+  shelfLabel,
+  disabled,
+  onClick,
+}: {
+  dir: 1 | -1;
+  shelfLabel?: string;
+  disabled: boolean;
+  onClick: () => void;
+}) {
   const Icon = dir < 0 ? ChevronLeft : ChevronRight;
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={disabled}
-      aria-label={dir < 0 ? "Scroll left" : "Scroll right"}
-      className="flex size-7 items-center justify-center rounded-md border border-border text-text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-text disabled:pointer-events-none disabled:opacity-35"
+      aria-label={shelfArrowLabel(dir, shelfLabel)}
+      className="toki-hit flex size-7 items-center justify-center rounded-md border border-border text-text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-text disabled:pointer-events-none disabled:opacity-35"
     >
       <Icon className="size-4" aria-hidden />
     </button>
