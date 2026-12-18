@@ -24,21 +24,34 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_store::StoreExt;
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::{player, secrets, stream_proxy};
 
 pub const DEFAULT_PORT: u16 = 7330;
 const CONFIG_FILE: &str = "server.json";
 const MAX_BODY: u64 = 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CONCURRENT_REQUESTS: usize = 64;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+const CLAIM_WINDOW: Duration = Duration::from_secs(60);
+const CLAIM_MAX_PER_IP: usize = 10;
+const CLAIM_MAX_GLOBAL: usize = 30;
+const CLAIM_MAX_TRACKED_IPS: usize = 256;
+const CLAIM_MAX_IN_FLIGHT_ANILIST: usize = 4;
+const ANILIST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Shared with the frontend (lib/player/api.ts).
 const PLAYER_STORE: &str = "toki-player-maps.json";
 /// Plaintext token fallback (lib/anilist/auth.ts) when no keyring is usable.
@@ -92,15 +105,168 @@ pub struct HostProfile {
     seed: HashMap<String, String>,
 }
 
+#[derive(Clone, Copy)]
+struct ServerLimits {
+    max_concurrent: usize,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    stream_write_timeout: Duration,
+    claim_window: Duration,
+    claim_max_per_ip: usize,
+    claim_max_global: usize,
+    claim_max_tracked_ips: usize,
+    claim_max_in_flight_anilist: usize,
+}
+
+const DEFAULT_LIMITS: ServerLimits = ServerLimits {
+    max_concurrent: MAX_CONCURRENT_REQUESTS,
+    read_timeout: REQUEST_READ_TIMEOUT,
+    write_timeout: RESPONSE_WRITE_TIMEOUT,
+    stream_write_timeout: STREAM_WRITE_TIMEOUT,
+    claim_window: CLAIM_WINDOW,
+    claim_max_per_ip: CLAIM_MAX_PER_IP,
+    claim_max_global: CLAIM_MAX_GLOBAL,
+    claim_max_tracked_ips: CLAIM_MAX_TRACKED_IPS,
+    claim_max_in_flight_anilist: CLAIM_MAX_IN_FLIGHT_ANILIST,
+};
+
+struct ActiveSlot {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveSlot {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(ActiveSlot { counter: Arc::clone(counter) }),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ClaimRateLimiter {
+    window: Duration,
+    max_per_ip: usize,
+    max_global: usize,
+    max_tracked_ips: usize,
+    global: VecDeque<Instant>,
+    per_ip: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl ClaimRateLimiter {
+    fn new(window: Duration, max_per_ip: usize, max_global: usize, max_tracked_ips: usize) -> Self {
+        ClaimRateLimiter {
+            window,
+            max_per_ip,
+            max_global,
+            max_tracked_ips,
+            global: VecDeque::new(),
+            per_ip: HashMap::new(),
+        }
+    }
+
+    fn prune_queue(queue: &mut VecDeque<Instant>, window: Duration, now: Instant) {
+        while let Some(&ts) = queue.front() {
+            if now.saturating_duration_since(ts) >= window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn retry_after_secs(oldest: Option<&Instant>, window: Duration, now: Instant) -> u64 {
+        let rem = oldest
+            .map(|&ts| window.saturating_sub(now.saturating_duration_since(ts)))
+            .unwrap_or(Duration::from_secs(1));
+        rem.as_secs().max(1)
+    }
+
+    fn check_and_record(&mut self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        Self::prune_queue(&mut self.global, self.window, now);
+        self.per_ip.retain(|_, queue| {
+            Self::prune_queue(queue, self.window, now);
+            !queue.is_empty()
+        });
+
+        if self.global.len() >= self.max_global {
+            return Err(Self::retry_after_secs(self.global.front(), self.window, now));
+        }
+        if let Some(queue) = self.per_ip.get(&ip) {
+            if queue.len() >= self.max_per_ip {
+                return Err(Self::retry_after_secs(queue.front(), self.window, now));
+            }
+        } else if self.per_ip.len() >= self.max_tracked_ips {
+            // Evict the least recently active IP so rotating LAN IPs cannot grow memory unboundedly.
+            if let Some(evict_ip) = self
+                .per_ip
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied())
+                .map(|(&addr, _)| addr)
+            {
+                self.per_ip.remove(&evict_ip);
+            }
+        }
+
+        self.global.push_back(now);
+        self.per_ip.entry(ip).or_default().push_back(now);
+        Ok(())
+    }
+}
+
+struct ServerContext {
+    limits: ServerLimits,
+    active: Arc<AtomicUsize>,
+    claim_limiter: Mutex<ClaimRateLimiter>,
+    anilist_in_flight: Arc<AtomicUsize>,
+}
+
+impl ServerContext {
+    fn new(limits: ServerLimits) -> Self {
+        ServerContext {
+            limits,
+            active: Arc::new(AtomicUsize::new(0)),
+            claim_limiter: Mutex::new(ClaimRateLimiter::new(
+                limits.claim_window,
+                limits.claim_max_per_ip,
+                limits.claim_max_global,
+                limits.claim_max_tracked_ips,
+            )),
+            anilist_in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
 struct Running {
     port: u16,
-    server: Arc<Server>,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+    #[cfg(test)]
+    active: Arc<AtomicUsize>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        // Ends the accept loop; in-flight requests finish on their own threads.
-        self.server.unblock();
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking accept() call so the accept thread exits promptly.
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(200),
+        );
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -197,6 +363,55 @@ fn lan_ip() -> Option<IpAddr> {
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
+fn spawn_http_server(listener: TcpListener, limits: ServerLimits) -> Result<Running, String> {
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("server addr: {e}"))?
+        .port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctx = Arc::new(ServerContext::new(limits));
+    let accept_stop = Arc::clone(&stop);
+    let accept_ctx = Arc::clone(&ctx);
+    let join = thread::Builder::new()
+        .name("toki-lan-server".into())
+        .spawn(move || {
+            loop {
+                let accepted = listener.accept();
+                if accept_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                match accepted {
+                    Ok((mut stream, peer)) => {
+                        let Some(slot) = ActiveSlot::try_acquire(&accept_ctx.active, accept_ctx.limits.max_concurrent) else {
+                            let _ = stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT));
+                            let reply = Reply::error(503, "Server is busy. Try again shortly.").with_retry_after(1);
+                            let _ = write_http_response(&mut stream, &reply, false);
+                            continue;
+                        };
+                        let req_ctx = Arc::clone(&accept_ctx);
+                        // `slot` moves into the closure and drops automatically on spawn failure or exit.
+                        let _ = thread::Builder::new()
+                            .name("toki-lan-req".into())
+                            .spawn(move || {
+                                let _slot = slot;
+                                handle_connection(stream, Some(peer), &req_ctx);
+                            });
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("spawn server thread: {e}"))?;
+    Ok(Running {
+        port,
+        stop,
+        join: Some(join),
+        #[cfg(test)]
+        active: Arc::clone(&ctx.active),
+    })
+}
+
 fn start(port: u16) -> Result<(), String> {
     let mut slot = RUNNING.lock().map_err(|_| "server lock poisoned")?;
     if slot.as_ref().is_some_and(|r| r.port == port) {
@@ -210,19 +425,8 @@ fn start(port: u16) -> Result<(), String> {
             format!("Couldn't open port {port}: {e}")
         }
     })?;
-    let server = Arc::new(Server::from_listener(listener, None).map_err(|e| format!("server: {e}"))?);
-    let accept = Arc::clone(&server);
-    thread::Builder::new()
-        .name("toki-lan-server".into())
-        .spawn(move || {
-            for req in accept.incoming_requests() {
-                // ani-cli resolves take seconds and segments stream in
-                // parallel, so every request gets its own thread.
-                let _ = thread::Builder::new().name("toki-lan-req".into()).spawn(move || handle(req));
-            }
-        })
-        .map_err(|e| format!("spawn server thread: {e}"))?;
-    *slot = Some(Running { port, server });
+    let running = spawn_http_server(listener, DEFAULT_LIMITS)?;
+    *slot = Some(running);
     println!("toki: server mode on port {port}");
     Ok(())
 }
@@ -361,6 +565,7 @@ struct Reply {
     content_type: String,
     body: Vec<u8>,
     cache: &'static str,
+    retry_after: Option<u64>,
 }
 
 impl Reply {
@@ -370,18 +575,34 @@ impl Reply {
             content_type: "application/json".into(),
             body: serde_json::to_vec(v).unwrap_or_default(),
             cache: "no-store",
+            retry_after: None,
         }
     }
     fn error(status: u16, msg: impl Into<String>) -> Self {
         Reply::json(status, &json!({ "error": msg.into() }))
     }
+    fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs.max(1));
+        self
+    }
 }
 
-fn header(req: &Request, name: &str) -> Option<String> {
-    req.headers()
+struct HttpRequest {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    remote_addr: Option<SocketAddr>,
+    stream: TcpStream,
+    leftover: Vec<u8>,
+    leftover_pos: usize,
+    read_timeout: Duration,
+}
+
+fn header(req: &HttpRequest, name: &str) -> Option<String> {
+    req.headers
         .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
 }
 
 fn query_param(query: &str, name: &str) -> Option<String> {
@@ -390,58 +611,312 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-fn handle(mut req: Request) {
-    let url = req.url().to_string();
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Status",
+    }
+}
+
+fn write_http_response(stream: &mut TcpStream, reply: &Reply, head_only: bool) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reply.status,
+        status_reason(reply.status),
+        reply.content_type,
+        reply.cache,
+        reply.body.len(),
+    );
+    if let Some(secs) = reply.retry_after {
+        head.push_str(&format!("Retry-After: {secs}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !head_only && !reply.body.is_empty() {
+        stream.write_all(&reply.body)?;
+    }
+    stream.flush()
+}
+
+fn read_chunk_with_deadline(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "read deadline exceeded"));
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_request_head(
+    mut stream: TcpStream,
+    peer: Option<SocketAddr>,
+    read_timeout: Duration,
+) -> Result<Option<HttpRequest>, (TcpStream, Reply)> {
+    let deadline = Instant::now() + read_timeout;
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err((stream, Reply::error(431, "request headers too large")));
+        }
+        let max_read = (MAX_HEADER_BYTES - buf.len()).min(tmp.len());
+        match read_chunk_with_deadline(&mut stream, &mut tmp[..max_read], deadline) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err((stream, Reply::error(400, "incomplete request")));
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err((stream, Reply::error(408, "request timeout")));
+            }
+            Err(_) => return Ok(None),
+        }
+    };
+
+    let head_str = match std::str::from_utf8(&buf[..header_end]) {
+        Ok(s) => s,
+        Err(_) => return Err((stream, Reply::error(400, "invalid headers"))),
+    };
+    let mut lines = head_str.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return Err((stream, Reply::error(400, "missing request line")));
+    };
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(url), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err((stream, Reply::error(400, "bad request line")));
+    };
+    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+        return Err((stream, Reply::error(400, "unsupported HTTP version")));
+    }
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err((stream, Reply::error(400, "malformed header")));
+        };
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+
+    let leftover = buf[header_end + 4..].to_vec();
+    Ok(Some(HttpRequest {
+        method: method.to_ascii_uppercase(),
+        url: url.to_string(),
+        headers,
+        remote_addr: peer,
+        stream,
+        leftover,
+        leftover_pos: 0,
+        read_timeout,
+    }))
+}
+
+fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, ctx: &ServerContext) {
+    let _ = stream.set_read_timeout(Some(ctx.limits.read_timeout));
+    let _ = stream.set_write_timeout(Some(ctx.limits.write_timeout));
+
+    let mut req = match parse_request_head(stream, peer, ctx.limits.read_timeout) {
+        Ok(Some(req)) => req,
+        Ok(None) => return,
+        Err((mut stream, reply)) => {
+            let _ = write_http_response(&mut stream, &reply, false);
+            return;
+        }
+    };
+
+    let head_only = req.method == "HEAD";
+    let is_stream_proxy = req.url.starts_with("/p/");
+    let reply = handle(&mut req, ctx);
+
+    if is_stream_proxy {
+        // Streaming responses can carry multi-megabyte media segments over slow Wi-Fi.
+        let _ = req.stream.set_write_timeout(Some(ctx.limits.stream_write_timeout));
+    }
+    let _ = write_http_response(&mut req.stream, &reply, head_only);
+}
+
+fn handle(req: &mut HttpRequest, ctx: &ServerContext) -> Reply {
+    let url = req.url.clone();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let path = path.to_string();
     let query = query.to_string();
     // The phone reached us by this name; URLs we hand back must use it too.
-    let host = header(&req, "Host").unwrap_or_else(|| "localhost".into());
+    let host = header(req, "Host").unwrap_or_else(|| "localhost".into());
 
-    let reply = if let Some(rest) = path.strip_prefix("/p/") {
+    if let Some(rest) = path.strip_prefix("/p/") {
         let r = stream_proxy::lan_reply(&format!("/{rest}?{query}"), &format!("http://{host}/p"));
         Reply {
             status: r.status,
             content_type: r.content_type.unwrap_or_else(|| "text/plain".into()),
             body: r.body,
             cache: "no-store",
+            retry_after: None,
         }
     } else if path == "/api/profiles" {
         Reply::json(200, &host_profiles())
     } else if path == "/api/claim" {
-        claim(&mut req)
+        claim(req, ctx)
     } else if path.starts_with("/api/") {
-        match header(&req, "X-Toki-Key").and_then(|k| pairing_for(&k)) {
+        match header(req, "X-Toki-Key").and_then(|k| pairing_for(&k)) {
             None => Reply::error(401, "This device isn't paired with Toki."),
-            Some(pairing) => api(&mut req, &path, &host, &pairing),
+            Some(pairing) => api(req, &path, &host, &pairing),
         }
     } else if path == "/manifest.webmanifest" {
         manifest(query_param(&query, "key").as_deref())
-    } else if req.method() == &Method::Get || req.method() == &Method::Head {
+    } else if req.method == "GET" || req.method == "HEAD" {
         asset(&path)
     } else {
         Reply::error(405, "method not allowed")
-    };
-
-    let mut response = Response::from_data(reply.body).with_status_code(StatusCode(reply.status));
-    for (k, v) in [
-        ("Content-Type", reply.content_type.as_str()),
-        ("Cache-Control", reply.cache),
-        ("X-Content-Type-Options", "nosniff"),
-        ("Referrer-Policy", "no-referrer"),
-    ] {
-        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
-            response.add_header(h);
-        }
     }
-    let _ = req.respond(response);
 }
 
-fn read_json(req: &mut Request) -> Result<Value, Reply> {
-    let mut body = Vec::new();
-    if req.as_reader().take(MAX_BODY).read_to_end(&mut body).is_err() {
-        return Err(Reply::error(400, "bad body"));
+fn read_body_bytes(req: &mut HttpRequest, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+    if req.leftover_pos < req.leftover.len() {
+        let avail = &req.leftover[req.leftover_pos..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        req.leftover_pos += n;
+        return Ok(n);
     }
+    read_chunk_with_deadline(&mut req.stream, buf, deadline)
+}
+
+fn read_exact_bounded(req: &mut HttpRequest, len: usize, deadline: Instant) -> Result<Vec<u8>, Reply> {
+    let mut out = vec![0u8; len];
+    let mut read = 0;
+    while read < len {
+        match read_body_bytes(req, &mut out[read..], deadline) {
+            Ok(0) => return Err(Reply::error(400, "incomplete body")),
+            Ok(n) => read += n,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(Reply::error(408, "request timeout"));
+            }
+            Err(_) => return Err(Reply::error(400, "bad body")),
+        }
+    }
+    Ok(out)
+}
+
+fn read_line_crlf(req: &mut HttpRequest, max_len: usize, deadline: Instant) -> Result<String, Reply> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if line.len() > max_len {
+            return Err(Reply::error(400, "bad chunked body"));
+        }
+        match read_body_bytes(req, &mut byte, deadline) {
+            Ok(0) => return Err(Reply::error(400, "incomplete body")),
+            Ok(_) => {
+                line.push(byte[0]);
+                if line.ends_with(b"\r\n") {
+                    line.truncate(line.len() - 2);
+                    return String::from_utf8(line).map_err(|_| Reply::error(400, "bad chunked body"));
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(Reply::error(408, "request timeout"));
+            }
+            Err(_) => return Err(Reply::error(400, "bad body")),
+        }
+    }
+}
+
+fn read_chunked_body(req: &mut HttpRequest, deadline: Instant) -> Result<Vec<u8>, Reply> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = read_line_crlf(req, 64, deadline)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| Reply::error(400, "bad chunk size"))?;
+        if chunk_len == 0 {
+            // Drain trailing headers until empty line.
+            loop {
+                if read_line_crlf(req, 1024, deadline)?.is_empty() {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if (out.len() as u64).saturating_add(chunk_len as u64) > MAX_BODY {
+            return Err(Reply::error(413, "request body too large"));
+        }
+        let chunk = read_exact_bounded(req, chunk_len, deadline)?;
+        out.extend_from_slice(&chunk);
+        let crlf = read_exact_bounded(req, 2, deadline)?;
+        if crlf != b"\r\n" {
+            return Err(Reply::error(400, "bad chunk terminator"));
+        }
+    }
+}
+
+fn read_json(req: &mut HttpRequest) -> Result<Value, Reply> {
+    if header(req, "Expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
+        let _ = req.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = req.stream.flush();
+    }
+
+    let is_chunked = req
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_ascii_lowercase().contains("chunked"));
+    let deadline = Instant::now() + req.read_timeout;
+
+    let body = if is_chunked {
+        read_chunked_body(req, deadline)?
+    } else {
+        let mut content_length: Option<u64> = None;
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("Content-Length") {
+                let parsed = v
+                    .parse::<u64>()
+                    .map_err(|_| Reply::error(400, "bad Content-Length"))?;
+                if content_length.is_some_and(|prev| prev != parsed) {
+                    return Err(Reply::error(400, "conflicting Content-Length"));
+                }
+                content_length = Some(parsed);
+            }
+        }
+        match content_length {
+            None | Some(0) => Vec::new(),
+            Some(len) if len > MAX_BODY => return Err(Reply::error(413, "request body too large")),
+            Some(len) => read_exact_bounded(req, len as usize, deadline)?,
+        }
+    };
+
     if body.is_empty() {
         return Ok(json!({}));
     }
@@ -459,9 +934,20 @@ fn host_profiles() -> Value {
 }
 
 /// Pair this device as a profile, given an AniList token for that account.
-fn claim(req: &mut Request) -> Reply {
-    if req.method() != &Method::Post {
+fn claim(req: &mut HttpRequest, ctx: &ServerContext) -> Reply {
+    if req.method != "POST" {
         return Reply::error(405, "use POST");
+    }
+    let ip = req
+        .remote_addr
+        .map(|a| a.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    {
+        let mut limiter = ctx.claim_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(retry_after) = limiter.check_and_record(ip, Instant::now()) {
+            return Reply::error(429, "Too many sign-in attempts. Wait a moment and try again.")
+                .with_retry_after(retry_after);
+        }
     }
     let args = match read_json(req) {
         Ok(v) => v,
@@ -476,6 +962,10 @@ fn claim(req: &mut Request) -> Reply {
     if host.local || id <= 0 {
         return Reply::error(403, format!("{} is a local profile, so it only opens on the computer.", host.name));
     }
+    let Some(_anilist_slot) = ActiveSlot::try_acquire(&ctx.anilist_in_flight, ctx.limits.claim_max_in_flight_anilist) else {
+        return Reply::error(429, "Too many sign-in checks in progress. Try again shortly.")
+            .with_retry_after(1);
+    };
     match anilist_viewer_id(token) {
         Ok(v) if v == id => {}
         Ok(_) => {
@@ -496,7 +986,7 @@ fn claim(req: &mut Request) -> Reply {
 /// Whose token this is, according to AniList (never the unverified JWT `sub`).
 fn anilist_viewer_id(token: &str) -> Result<i64, String> {
     let res = ureq::post("https://graphql.anilist.co")
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(ANILIST_TIMEOUT)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
         .send_string(r#"{"query":"{ Viewer { id } }"}"#);
@@ -511,7 +1001,7 @@ fn anilist_viewer_id(token: &str) -> Result<i64, String> {
     }
 }
 
-fn api(req: &mut Request, path: &str, host: &str, pairing: &Pairing) -> Reply {
+fn api(req: &mut HttpRequest, path: &str, host: &str, pairing: &Pairing) -> Reply {
     if path == "/api/session" {
         return match profile_token(pairing.profile.id) {
             Some(token) => Reply::json(
@@ -524,7 +1014,7 @@ fn api(req: &mut Request, path: &str, host: &str, pairing: &Pairing) -> Reply {
     let Some(cmd) = path.strip_prefix("/api/invoke/") else {
         return Reply::error(404, "not found");
     };
-    if req.method() != &Method::Post {
+    if req.method != "POST" {
         return Reply::error(405, "use POST");
     }
     let args = match read_json(req) {
@@ -715,15 +1205,16 @@ fn asset(path: &str) -> Reply {
         // Marks this as the browser-on-another-device build (lib/remote.ts).
         let html = String::from_utf8_lossy(a.bytes())
             .replacen("<head>", "<head><script>window.__TOKI_REMOTE__=1</script>", 1);
-        return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache" };
+        return Reply { status: 200, content_type: mime, body: html.into_bytes(), cache: "no-cache", retry_after: None };
     }
     let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache }
+    Reply { status: 200, content_type: mime, body: a.bytes().to_vec(), cache, retry_after: None }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tiny_http::{Response, Server};
 
     #[test]
     fn map_keys() {
@@ -907,5 +1398,190 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    fn wait_until(timeout: Duration, cond: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    #[test]
+    fn concurrency_cap_returns_503_and_releases_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limits = ServerLimits {
+            max_concurrent: 2,
+            read_timeout: Duration::from_secs(2),
+            ..DEFAULT_LIMITS
+        };
+        let running = spawn_http_server(listener, limits).expect("spawn");
+        let addr = SocketAddr::from(([127, 0, 0, 1], running.port));
+        let base = format!("http://127.0.0.1:{}", running.port);
+
+        // Occupy both worker slots with stalled connections.
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        s1.write_all(b"GET /api/profiles HTTP/1.1\r\nHost: localhost").unwrap();
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(b"GET /api/profiles HTTP/1.1\r\nHost: localhost").unwrap();
+        assert!(
+            wait_until(Duration::from_secs(1), || running.active.load(Ordering::Acquire) == 2),
+            "expected 2 active worker slots"
+        );
+
+        // Third concurrent request is immediately rejected with 503.
+        let res = ureq::get(&format!("{base}/api/profiles"))
+            .timeout(Duration::from_secs(2))
+            .call();
+        match res {
+            Err(ureq::Error::Status(503, r)) => {
+                assert!(r.header("Retry-After").is_some());
+            }
+            other => panic!("expected 503 Service Unavailable, got {other:?}"),
+        }
+
+        // Dropping the stalled sockets releases the slots and normal requests succeed again.
+        drop(s1);
+        drop(s2);
+        assert!(
+            wait_until(Duration::from_secs(1), || running.active.load(Ordering::Acquire) == 0),
+            "expected worker slots to be released"
+        );
+        let ok = ureq::get(&format!("{base}/api/profiles"))
+            .timeout(Duration::from_secs(2))
+            .call()
+            .expect("request after slot release");
+        assert_eq!(ok.status(), 200);
+    }
+
+    #[test]
+    fn stalled_partial_body_times_out_and_releases_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limits = ServerLimits {
+            max_concurrent: 2,
+            read_timeout: Duration::from_millis(200),
+            ..DEFAULT_LIMITS
+        };
+        let running = spawn_http_server(listener, limits).expect("spawn");
+        let addr = SocketAddr::from(([127, 0, 0, 1], running.port));
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // Advertise 100 bytes of JSON body, send only 11, then stall.
+        client
+            .write_all(b"POST /api/claim HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{\"partial\":")
+            .unwrap();
+
+        let started = Instant::now();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled body did not time out promptly"
+        );
+        assert!(resp.starts_with("HTTP/1.1 408 "), "expected 408 timeout response, got: {resp}");
+        assert!(
+            wait_until(Duration::from_secs(1), || running.active.load(Ordering::Acquire) == 0),
+            "expected worker slot to be released after timeout"
+        );
+    }
+
+    #[test]
+    fn stalled_partial_headers_time_out_and_releases_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limits = ServerLimits {
+            max_concurrent: 2,
+            read_timeout: Duration::from_millis(200),
+            ..DEFAULT_LIMITS
+        };
+        let running = spawn_http_server(listener, limits).expect("spawn");
+        let addr = SocketAddr::from(([127, 0, 0, 1], running.port));
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client.write_all(b"GET /api/profiles HTTP/1.1\r\nHost: loc").unwrap();
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 408 "), "expected 408 timeout response, got: {resp}");
+        assert!(
+            wait_until(Duration::from_secs(1), || running.active.load(Ordering::Acquire) == 0),
+            "expected worker slot to be released after header timeout"
+        );
+    }
+
+    #[test]
+    fn claim_rate_limit_returns_429() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limits = ServerLimits {
+            claim_max_per_ip: 3,
+            claim_max_global: 10,
+            claim_window: Duration::from_secs(60),
+            ..DEFAULT_LIMITS
+        };
+        let running = spawn_http_server(listener, limits).expect("spawn");
+        let url = format!("http://127.0.0.1:{}/api/claim", running.port);
+        let status = |r: Result<ureq::Response, ureq::Error>| match r {
+            Ok(r) => (r.status(), r.header("Retry-After").map(str::to_string)),
+            Err(ureq::Error::Status(c, r)) => (c, r.header("Retry-After").map(str::to_string)),
+            Err(e) => panic!("{e}"),
+        };
+
+        for _ in 0..3 {
+            let (code, _) = status(ureq::post(&url).send_string("{}"));
+            assert_eq!(code, 400);
+        }
+        let (code, retry_after) = status(ureq::post(&url).send_string("{}"));
+        assert_eq!(code, 429);
+        assert!(retry_after.is_some());
+    }
+
+    #[test]
+    fn claim_rate_limiter_enforces_per_ip_global_and_evicts_stale() {
+        let mut limiter = ClaimRateLimiter::new(Duration::from_secs(60), 2, 3, 2);
+        let t0 = Instant::now();
+        let ip1 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12));
+
+        assert!(limiter.check_and_record(ip1, t0).is_ok());
+        assert!(limiter.check_and_record(ip1, t0 + Duration::from_secs(1)).is_ok());
+        // Per-IP cap (2) blocks a 3rd attempt from ip1.
+        assert!(limiter.check_and_record(ip1, t0 + Duration::from_secs(2)).is_err());
+        // Different IP succeeds until global cap (3) is reached.
+        assert!(limiter.check_and_record(ip2, t0 + Duration::from_secs(2)).is_ok());
+        assert!(limiter.check_and_record(ip3, t0 + Duration::from_secs(3)).is_err());
+
+        // After window elapses, stale entries are evicted and requests are allowed again.
+        let t1 = t0 + Duration::from_secs(65);
+        assert!(limiter.check_and_record(ip3, t1).is_ok());
+        assert_eq!(limiter.per_ip.len(), 1);
+        assert!(limiter.per_ip.contains_key(&ip3));
+
+        // Bounded tracked IP map evicts oldest IP when max_tracked_ips (2) is reached.
+        assert!(limiter.check_and_record(ip2, t1 + Duration::from_secs(1)).is_ok());
+        assert_eq!(limiter.per_ip.len(), 2);
+        assert!(limiter.check_and_record(ip1, t1 + Duration::from_secs(2)).is_ok());
+        assert_eq!(limiter.per_ip.len(), 2);
+        assert!(!limiter.per_ip.contains_key(&ip3));
+    }
+
+    #[test]
+    fn claim_in_flight_cap_limits_concurrent_lookups() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..CLAIM_MAX_IN_FLIGHT_ANILIST {
+            guards.push(
+                ActiveSlot::try_acquire(&counter, CLAIM_MAX_IN_FLIGHT_ANILIST)
+                    .expect("slot within cap"),
+            );
+        }
+        assert!(ActiveSlot::try_acquire(&counter, CLAIM_MAX_IN_FLIGHT_ANILIST).is_none());
+        guards.pop();
+        assert!(ActiveSlot::try_acquire(&counter, CLAIM_MAX_IN_FLIGHT_ANILIST).is_some());
     }
 }
