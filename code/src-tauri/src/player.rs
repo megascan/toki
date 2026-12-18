@@ -231,7 +231,7 @@ fn strip_ansi(s: &str) -> String {
             // ESC[ ... letter
             if chars.peek() == Some(&'[') {
                 chars.next();
-                while let Some(n) = chars.next() {
+                for n in chars.by_ref() {
                     if n.is_ascii_alphabetic() {
                         break;
                     }
@@ -739,9 +739,11 @@ fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     Some(&s[at..at + len])
 }
 
+type SearchMetaMap = std::collections::HashMap<String, (Option<String>, Option<String>, Option<u32>)>;
+
 /// Type / episode count / Japanese name per listing slug, from the result cards.
 /// Kept apart from `parse_search` so ani-cli's own `-S` order is untouched.
-fn search_meta(main: &str) -> std::collections::HashMap<String, (Option<String>, Option<String>, Option<u32>)> {
+fn search_meta(main: &str) -> SearchMetaMap {
     let mut out = std::collections::HashMap::new();
     for card in main.split("<div class=\"flw-item").skip(1) {
         let Some(detail) = card.split("<div class=\"film-detail\">").nth(1) else { continue };
@@ -1589,20 +1591,20 @@ pub fn player_session_active() -> bool {
     SESSION
         .lock()
         .ok()
-        .and_then(|mut g| {
+        .map(|mut g| {
             if let Some(s) = g.as_mut() {
                 match s.child.try_wait() {
                     Ok(Some(_)) => {
                         let path = s.ipc_path.clone();
                         let _ = std::fs::remove_file(path);
                         *g = None;
-                        Some(false)
+                        false
                     }
-                    Ok(None) => Some(true),
-                    Err(_) => Some(false),
+                    Ok(None) => true,
+                    Err(_) => false,
                 }
             } else {
-                Some(false)
+                false
             }
         })
         .unwrap_or(false)
