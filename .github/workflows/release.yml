@@ -21,12 +21,16 @@ jobs:
       matrix:
         include:
           - platform: ubuntu-22.04
+            target: ""
             args: ""
           - platform: windows-latest
+            target: ""
             args: ""
           - platform: macos-latest
+            target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
           - platform: macos-latest
+            target: x86_64-apple-darwin
             args: "--target x86_64-apple-darwin"
     runs-on: ${{ matrix.platform }}
 
@@ -49,11 +53,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.target }}
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: code/src-tauri -> target
+          key: ${{ matrix.target }}
 
       - name: Install frontend dependencies
         working-directory: code
