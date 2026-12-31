@@ -86,6 +86,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          components: clippy
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -95,6 +96,11 @@ jobs:
       - name: Install frontend dependencies
         working-directory: code
         run: npm ci
+
+      - name: Lint Rust (clippy)
+        if: runner.os == 'Linux'
+        working-directory: code/src-tauri
+        run: cargo clippy --lib --tests -- -D warnings
 
       - name: Build Tauri bundles
         working-directory: code
