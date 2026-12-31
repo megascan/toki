@@ -15,7 +15,28 @@ permissions:
   contents: write
 
 jobs:
+  lint:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: code/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: code
+        run: npm ci
+
+      - name: Lint frontend
+        working-directory: code
+        run: npm run lint
+
   build:
+    needs: lint
     strategy:
       fail-fast: false
       matrix:

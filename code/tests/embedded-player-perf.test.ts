@@ -126,17 +126,17 @@ class FakeNode extends FakeEventTarget {
   get lastChild() {
     return this.childNodes[this.childNodes.length - 1] ?? null;
   }
-  get nextSibling() {
+  get nextSibling(): FakeNode | null {
     if (!this.parentNode) return null;
     const i = this.parentNode.childNodes.indexOf(this);
     return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
   }
-  get previousSibling() {
+  get previousSibling(): FakeNode | null {
     if (!this.parentNode) return null;
     const i = this.parentNode.childNodes.indexOf(this);
     return i > 0 ? (this.parentNode.childNodes[i - 1] ?? null) : null;
   }
-  get parentElement() {
+  get parentElement(): FakeElement | null {
     return this.parentNode?.nodeType === 1 ? (this.parentNode as FakeElement) : null;
   }
   get textContent(): string {
