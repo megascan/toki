@@ -43,6 +43,7 @@ import { ListCard } from "@/components/show/ListCard";
 import { CastShelf, DetailsCard, RecommendedShelf, RelatedShelf, SourceCard } from "@/components/show/ShowExtras";
 import { ShowHero } from "@/components/show/ShowHero";
 import { useAuth } from "@/lib/auth-context";
+import { useDocumentTitle } from "@/lib/document-title";
 import { toast } from "@/lib/toast";
 
 const EmbeddedPlayer = lazy(() =>
@@ -106,6 +107,7 @@ export function MediaPage() {
 
   const media = mediaQuery.data;
   const entry = entryQuery.data;
+  useDocumentTitle(media ? mediaDisplayTitle(media) : undefined);
   const skipTimes = useSkipTimes(media?.idMal, embed?.episode ?? null).data;
   const scoreFormat = useAuth().viewer?.mediaListOptions?.scoreFormat;
 
