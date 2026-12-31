@@ -28,6 +28,17 @@ npm run tauri dev    # needs system WebView (webkit2gtk on Linux)
 # optional: export VITE_ANILIST_CLIENT_ID=<your own AniList client id>
 ```
 
+## Releases
+
+Automated prereleases (`build-<run number>`) are built by [`.github/workflows/release.yml`](./.github/workflows/release.yml) for Linux (`x86_64`), Windows (`x86_64`), and macOS (`aarch64` and `x86_64`) only when a push to `main` changes:
+
+- `code/**`
+- `.github/workflows/release.yml`
+
+Documentation-only and non-app commits (such as `docs/**`, root `*.md`, `LICENSE`, `assets/**`, `interface-sample/**`, and `.cursor/**`) do not trigger release builds. Newer pushes to `main` cancel superseded in-progress `build` jobs so `main` HEAD starts promptly, while the separate `publish` job uses `cancel-in-progress: false` so active release uploads finish cleanly.
+
+To run an on-demand release build even when no `code/**` files changed, trigger **Release build** manually from the GitHub Actions tab via **Run workflow** (`workflow_dispatch`).
+
 ## Layout
 
 ```text
