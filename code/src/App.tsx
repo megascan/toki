@@ -7,16 +7,17 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  lazyRouteComponent,
   useNavigate,
   useRouterState,
   useSearch,
 } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
-import { AppShell } from "@/components/AppShell";
-import { ServerProfilesSync } from "@/components/DevicesSettings";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { ServerProfilesSync } from "@/components/ServerProfilesSync";
 import { RemoteGate } from "@/components/RemoteGate";
 import { inTauri } from "@/lib/secrets";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
+import { useRouteTitle } from "@/lib/document-title";
 import { parseOAuthCallback } from "@/lib/anilist/auth";
 import { usePrefs } from "@/lib/prefs";
 import { isLocalProfile } from "@/lib/profiles";
@@ -28,17 +29,33 @@ import {
   shouldPersistQuery,
 } from "@/lib/query-cache";
 import { shouldPromptThisSession } from "@/lib/setup";
-import { SetupPage, parseSetupSearch } from "@/pages/onboarding/SetupPage";
-import { ForYouPage } from "@/pages/ForYouPage";
-import { HomePage } from "@/pages/HomePage";
-import { LibraryPage, parseLibrarySearch } from "@/pages/LibraryPage";
-import { OnboardingPage } from "@/pages/onboarding/OnboardingPage";
-import { ProfilesPage } from "@/pages/ProfilesPage";
-import { MediaPage } from "@/pages/MediaPage";
-import { SearchPage } from "@/pages/SearchPage";
 import { parseBrowseFilters } from "@/lib/anilist/browse";
-import { SettingsPage, parseSettingsSearch } from "@/pages/SettingsPage";
+import {
+  parseLibrarySearch,
+  parseSettingsSearch,
+  parseSetupSearch,
+} from "@/lib/route-search";
 import "./index.css";
+
+const AppShell = lazy(() =>
+  import("@/components/AppShell").then((m) => ({ default: m.AppShell })),
+);
+const OnboardingPage = lazy(() =>
+  import("@/pages/onboarding/OnboardingPage").then((m) => ({ default: m.OnboardingPage })),
+);
+const ProfilesPage = lazy(() =>
+  import("@/pages/ProfilesPage").then((m) => ({ default: m.ProfilesPage })),
+);
+const SetupPage = lazy(() =>
+  import("@/pages/onboarding/SetupPage").then((m) => ({ default: m.SetupPage })),
+);
+
+const HomePage = lazyRouteComponent(() => import("@/pages/HomePage"), "HomePage");
+const ForYouPage = lazyRouteComponent(() => import("@/pages/ForYouPage"), "ForYouPage");
+const LibraryPage = lazyRouteComponent(() => import("@/pages/LibraryPage"), "LibraryPage");
+const SearchPage = lazyRouteComponent(() => import("@/pages/SearchPage"), "SearchPage");
+const SettingsPage = lazyRouteComponent(() => import("@/pages/SettingsPage"), "SettingsPage");
+const MediaPage = lazyRouteComponent(() => import("@/pages/MediaPage"), "MediaPage");
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -123,9 +140,11 @@ function AuthedLayout() {
 
   // Remount per profile too: the whole signed-in UI belongs to one person.
   return (
-    <AppShell key={`${activeProfile?.id}:${titleLanguage}`}>
-      <Outlet />
-    </AppShell>
+    <Suspense fallback={<Starting />}>
+      <AppShell key={`${activeProfile?.id}:${titleLanguage}`}>
+        <Outlet />
+      </AppShell>
+    </Suspense>
   );
 }
 
@@ -141,14 +160,22 @@ function LoginGate() {
 
   if (flowActive.current === null) return <Starting />;
   if (!flowActive.current) return <Navigate to={signedIn ? "/" : "/profiles"} />;
-  return <OnboardingPage onFinish={() => void navigate({ to: "/" })} />;
+  return (
+    <Suspense fallback={<Starting />}>
+      <OnboardingPage onFinish={() => void navigate({ to: "/" })} />
+    </Suspense>
+  );
 }
 
 function ProfilesGate() {
   const { ready, profiles } = useAuth();
   if (!ready) return <Starting />;
   if (!profiles.length) return <Navigate to="/login" />;
-  return <ProfilesPage />;
+  return (
+    <Suspense fallback={<Starting />}>
+      <ProfilesPage />
+    </Suspense>
+  );
 }
 
 type AddProfileSearch = { reauth?: number; resetPin?: boolean; upgrade?: number };
@@ -177,32 +204,39 @@ function AddProfileGate() {
   if (!started.current) return <Starting />;
   const toPicker = () => void navigate({ to: "/profiles" });
   return (
-    <OnboardingPage
-      onFinish={() => void navigate({ to: "/" })}
-      mode={
-        upgrade && upgradeName
-          ? {
-              kind: "upgrade",
-              fromId: upgrade,
-              name: upgradeName,
-              onCancel: () => void navigate({ to: "/settings", search: { tab: "account" } }),
-            }
-          : reauth && reauthName
-            ? { kind: "reauth", id: reauth, name: reauthName, resetPin: Boolean(resetPin), onCancel: toPicker }
-            : { kind: "add-profile", onCancel: toPicker }
-      }
-    />
+    <Suspense fallback={<Starting />}>
+      <OnboardingPage
+        onFinish={() => void navigate({ to: "/" })}
+        mode={
+          upgrade && upgradeName
+            ? {
+                kind: "upgrade",
+                fromId: upgrade,
+                name: upgradeName,
+                onCancel: () => void navigate({ to: "/settings", search: { tab: "account" } }),
+              }
+            : reauth && reauthName
+              ? { kind: "reauth", id: reauth, name: reauthName, resetPin: Boolean(resetPin), onCancel: toPicker }
+              : { kind: "add-profile", onCancel: toPicker }
+        }
+      />
+    </Suspense>
   );
 }
 
-const rootRoute = createRootRoute({
-  component: () => (
+function RootLayout() {
+  useRouteTitle();
+  return (
     <>
       <DeepLinkBridge />
       {inTauri() ? <ServerProfilesSync /> : null}
       <Outlet />
     </>
-  ),
+  );
+}
+
+const rootRoute = createRootRoute({
+  component: RootLayout,
 });
 
 /** Setup catch-up / replay: signed-in only, full-screen like onboarding. */
@@ -210,12 +244,17 @@ function SetupGate() {
   const { signedIn, ready, profiles } = useAuth();
   if (!ready) return <Starting />;
   if (!signedIn) return <Navigate to={profiles.length ? "/profiles" : "/login"} />;
-  return <SetupPage />;
+  return (
+    <Suspense fallback={<Starting />}>
+      <SetupPage />
+    </Suspense>
+  );
 }
 
 const setupRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/setup",
+  staticData: { title: "Setup" },
   validateSearch: parseSetupSearch,
   component: SetupGate,
 });
@@ -223,18 +262,21 @@ const setupRoute = createRoute({
 const loginRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/login",
+  staticData: { title: "Sign in" },
   component: LoginGate,
 });
 
 const profilesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/profiles",
+  staticData: { title: "Profiles" },
   component: ProfilesGate,
 });
 
 const addProfileRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/profiles/add",
+  staticData: { title: "Add profile" },
   validateSearch: parseAddProfileSearch,
   component: AddProfileGate,
 });
@@ -248,18 +290,21 @@ const authedRoute = createRoute({
 const homeRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/",
+  staticData: { title: "Home" },
   component: HomePage,
 });
 
 const forYouRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/for-you",
+  staticData: { title: "For you" },
   component: ForYouPage,
 });
 
 const libraryRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/library",
+  staticData: { title: "Library" },
   validateSearch: parseLibrarySearch,
   component: LibraryPage,
 });
@@ -267,6 +312,7 @@ const libraryRoute = createRoute({
 const searchRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/search",
+  staticData: { title: "Browse" },
   validateSearch: parseBrowseFilters,
   component: SearchPage,
 });
@@ -274,6 +320,7 @@ const searchRoute = createRoute({
 const settingsRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/settings",
+  staticData: { title: "Settings" },
   validateSearch: parseSettingsSearch,
   component: SettingsPage,
 });
@@ -281,6 +328,7 @@ const settingsRoute = createRoute({
 const mediaRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/media/$id",
+  staticData: { title: "Show" },
   component: MediaPage,
 });
 
@@ -292,7 +340,7 @@ const routeTree = rootRoute.addChildren([
   authedRoute.addChildren([homeRoute, forYouRoute, libraryRoute, searchRoute, settingsRoute, mediaRoute]),
 ]);
 
-const router = createRouter({ routeTree });
+const router = createRouter({ routeTree, defaultPendingComponent: Starting });
 
 declare module "@tanstack/react-router" {
   interface Register {

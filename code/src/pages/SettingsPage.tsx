@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { Compass, Eye, HardDrive, Info, MonitorPlay, Smartphone, UserRound, type LucideIcon } from "lucide-react";
+import { Check, Compass, Eye, HardDrive, Info, MonitorPlay, Smartphone, UserRound, type LucideIcon } from "lucide-react";
 import { ANILIST_CLIENT_ID, ANILIST_REDIRECT_URI } from "@/lib/anilist/auth";
 import { useAuth } from "@/lib/auth-context";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
-import { DevicesSettings } from "@/components/DevicesSettings";
 import { DiscoverySettings } from "@/components/DiscoverySettings";
 import { ListDataSettings } from "@/components/ListTransfer";
 import { WatchPrefsFields } from "@/components/WatchPrefsFields";
@@ -12,7 +11,7 @@ import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
 import { PageHeader } from "@/components/PageHeader";
 import { PinField } from "@/components/PinField";
 import { webviewCanPlayStreams } from "@/lib/codecs";
-import { setPrefs, usePrefs } from "@/lib/prefs";
+import { setPrefs, usePrefs, type ToastTiming } from "@/lib/prefs";
 import { MAX_NAME_LENGTH, PIN_LENGTH, renameProfile, setProfilePin, verifyProfilePin } from "@/lib/profiles";
 import {
   getPlayerSettings,
@@ -26,7 +25,12 @@ import { inTauri } from "@/lib/secrets";
 import { cn } from "@/lib/utils";
 import { clearImageCache, imageCacheStats, type ImageCacheStats } from "@/lib/images";
 import { clearQueryCache, queryCacheBytes } from "@/lib/query-cache";
+import type { SettingsTab } from "@/lib/route-search";
 import { Img } from "@/components/Img";
+
+const DevicesSettings = lazy(() =>
+  import("@/components/DevicesSettings").then((m) => ({ default: m.DevicesSettings })),
+);
 
 const TABS = [
   { id: "account", label: "Account", icon: UserRound, blurb: "Your profile, your list's data, profile lock, and who else uses this Toki." },
@@ -35,15 +39,7 @@ const TABS = [
   { id: "discovery", label: "Discovery", icon: Compass, blurb: "How For you builds your taste profile and picks new shows." },
   { id: "devices", label: "Devices", icon: Smartphone, blurb: "Open Toki from your phone or tablet, over your home network." },
   { id: "about", label: "About", icon: Info, blurb: "Version, setup, and what's coming." },
-] as const satisfies readonly { id: string; label: string; icon: LucideIcon; blurb: string }[];
-
-export type SettingsTab = (typeof TABS)[number]["id"];
-export type SettingsSearch = { tab?: SettingsTab };
-
-export function parseSettingsSearch(search: Record<string, unknown>): SettingsSearch {
-  const tab = TABS.find((t) => t.id === search.tab);
-  return { tab: tab?.id };
-}
+] as const satisfies readonly { id: SettingsTab; label: string; icon: LucideIcon; blurb: string }[];
 
 /** Tabs that configure this computer (system tools, the LAN server) — not shown on a paired phone. */
 const DESKTOP_TABS: readonly SettingsTab[] = ["player", "devices"];
@@ -105,7 +101,11 @@ export function SettingsPage() {
             {active.id === "watching" ? <WatchingTab /> : null}
             {active.id === "player" ? <PlayerTab /> : null}
             {active.id === "discovery" ? <DiscoverySettings /> : null}
-            {active.id === "devices" ? <DevicesSettings /> : null}
+            {active.id === "devices" ? (
+              <Suspense fallback={null}>
+                <DevicesSettings />
+              </Suspense>
+            ) : null}
             {active.id === "about" ? <AboutTab /> : null}
           </div>
         </div>
@@ -521,15 +521,65 @@ function ProfileLockGroup() {
 
 // ─── Watching ───────────────────────────────────────────────────────────────
 
+const TOAST_TIMING_OPTIONS: { key: ToastTiming; label: string; hint: string }[] = [
+  { key: "default", label: "Default", hint: "3.5s, or 6s with Undo" },
+  { key: "extended", label: "Extended (10x)", hint: "35s, or 60s with Undo" },
+  { key: "persistent", label: "Stay until dismissed", hint: "Never auto-dismisses" },
+];
+
 /** Same controls as onboarding; saves on every change. */
 function WatchingTab() {
   const prefs = usePrefs();
   return (
-    <SettingsGroup description="Formats shape what For you and Outside your usual recommend. Audio is the default for Play — each show can override it. Saved as you change them.">
-      <div className="p-4">
-        <WatchPrefsFields value={prefs} onChange={(next) => setPrefs(next)} />
-      </div>
-    </SettingsGroup>
+    <>
+      <SettingsGroup description="Formats shape what For you and Outside your usual recommend. Audio is the default for Play — each show can override it. Saved as you change them.">
+        <div className="p-4">
+          <WatchPrefsFields value={prefs} onChange={(next) => setPrefs(next)} />
+        </div>
+      </SettingsGroup>
+      <SettingsGroup
+        title="Notifications"
+        description="How long confirmation toasts stay on screen. Hovering or focusing a toast always pauses its timer."
+      >
+        <div className="p-4">
+          <fieldset className="space-y-2">
+            <legend className="toki-label mb-2">Notification timing</legend>
+            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Notification timing">
+              {TOAST_TIMING_OPTIONS.map(({ key, label, hint }) => {
+                const selected = prefs.toastTiming === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => setPrefs({ toastTiming: key })}
+                    className={cn(
+                      "relative flex items-start gap-3 rounded-lg border bg-surface p-3 text-left transition-colors duration-150 hover:bg-surface-hover focus-visible:outline-2",
+                      selected ? "border-accent/60 bg-accent/5 hover:bg-accent/10" : "border-border",
+                    )}
+                  >
+                    <span className="min-w-0">
+                      <span className="block text-sm font-medium text-text">{label}</span>
+                      <span className="block text-xs text-text-muted">{hint}</span>
+                    </span>
+                    <span
+                      className={cn(
+                        "ml-auto flex size-4 shrink-0 items-center justify-center rounded-full transition-colors",
+                        selected ? "bg-accent text-accent-fg" : "border border-border",
+                      )}
+                      aria-hidden
+                    >
+                      {selected ? <Check className="size-3" strokeWidth={3} /> : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </fieldset>
+        </div>
+      </SettingsGroup>
+    </>
   );
 }
 

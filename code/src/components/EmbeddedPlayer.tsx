@@ -8,7 +8,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import Hls from "hls.js";
+import type Hls from "hls.js";
 import {
   Captions,
   CaptionsOff,
@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { pickSegments, type SkipKind, type SkipSegment, type SkipTime } from "@/lib/player/aniskip";
+import { announce } from "@/lib/announcer";
 import { CODEC_HELP_EVENT } from "@/components/CodecSetupModal";
 import { PlaybackMenu, type PlaybackSettings } from "@/components/PlaybackMenu";
 import { webviewCanPlayStreams } from "@/lib/codecs";
@@ -297,103 +298,113 @@ export function EmbeddedPlayer({
     let hls: Hls | null = null;
 
     const nativeHls = video.canPlayType("application/vnd.apple.mpegurl") !== "";
-    const useHlsJs = Hls.isSupported() && !(PREFER_NATIVE_HLS && nativeHls);
     // Native HLS: currentTime set before metadata is dropped on iOS, so seek once it's known.
     const startNative = () => {
       if (startAtRef.current) video.currentTime = startAtRef.current;
       start();
     };
 
-    if (useHlsJs && !webviewCanPlayStreams()) {
-      reportError(CODEC_HINT);
-    } else if (useHlsJs) {
-      let mediaRecoveries = 0;
-      let networkRetries = 0;
-      hls = new Hls({
-        enableWorker: true,
-        startPosition: startAtRef.current ?? -1,
-        lowLatencyMode: false,
-        // Fewer aggressive retries that abort and re-fire errors.
-        manifestLoadingMaxRetry: 2,
-        levelLoadingMaxRetry: 2,
-        fragLoadingMaxRetry: 3,
-        xhrSetup(xhr) {
-          xhr.withCredentials = false;
-        },
-      });
-      hls.loadSource(playlistUrl);
-      hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED, start);
-
-      // Master playlists (several qualities; audio as separate renditions):
-      // keep the quality that was picked rather than hls.js's adaptive guess…
-      hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
-        if (!hls || data.levels.length < 2) return;
-        const heights = data.levels.map((l) => l.height || 0);
-        const want = Number(qualityRef.current);
-        const idx = Number.isFinite(want) && want > 0
-          ? heights.reduce((best, h, i) => (Math.abs(h - want) < Math.abs(heights[best] - want) ? i : best), 0)
-          : heights.indexOf(Math.max(...heights));
-        hls.currentLevel = idx;
-      });
-      // …and the audio language that matches Sub/Dub.
-      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e, data) => {
-        if (!hls || data.audioTracks.length < 2) return;
-        const english = (t: { lang?: string; name: string }) => /^en/i.test(t.lang ?? "") || /english/i.test(t.name);
-        const japanese = (t: { lang?: string; name: string }) => /^ja/i.test(t.lang ?? "") || /japanese/i.test(t.name);
-        const i = data.audioTracks.findIndex(preferDubRef.current ? english : japanese);
-        if (i < 0) return;
-        if (hls.audioTrack !== i) hls.audioTrack = i;
-        if (preferDubRef.current) onDubTrackRef.current?.();
-      });
-
-      hls.on(Hls.Events.ERROR, (_e, data) => {
-        if (cancelled || !data.fatal) return;
-        // Buffer/append aborts during destroy
-        if (
-          data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
-          String(data.details).toLowerCase().includes("abort")
-        ) {
-          return;
-        }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < MAX_MEDIA_RECOVERIES) {
-          mediaRecoveries += 1;
-          try {
-            hls?.recoverMediaError();
-            return;
-          } catch {
-            /* fall through to fatal */
-          }
-        } else if (
-          data.type === Hls.ErrorTypes.NETWORK_ERROR &&
-          networkRetries < MAX_NETWORK_RETRIES
-        ) {
-          networkRetries += 1;
-          try {
-            hls?.startLoad();
-            return;
-          } catch {
-            /* fall through to fatal */
-          }
-        }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          reportError(CODEC_HINT);
-        } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          reportError("Network error loading stream (proxy/CDN). Try again or use Open in mpv.");
-        } else {
-          reportError(`HLS error: ${data.details}`);
-        }
-        try {
-          hls?.destroy();
-        } catch {
-          /* ignore */
-        }
-      });
-    } else if (nativeHls) {
+    if (PREFER_NATIVE_HLS && nativeHls) {
       video.src = playlistUrl;
       video.addEventListener("loadedmetadata", startNative, { once: true });
+    } else if (!webviewCanPlayStreams()) {
+      reportError(CODEC_HINT);
     } else {
-      reportError("HLS not supported in this WebView.");
+      void (async () => {
+        const { default: Hls } = await import("hls.js");
+        if (cancelled) return;
+        if (Hls.isSupported()) {
+          let mediaRecoveries = 0;
+          let networkRetries = 0;
+          hls = new Hls({
+            enableWorker: true,
+            startPosition: startAtRef.current ?? -1,
+            lowLatencyMode: false,
+            // Fewer aggressive retries that abort and re-fire errors.
+            manifestLoadingMaxRetry: 2,
+            levelLoadingMaxRetry: 2,
+            fragLoadingMaxRetry: 3,
+            xhrSetup(xhr) {
+              xhr.withCredentials = false;
+            },
+          });
+          hls.loadSource(playlistUrl);
+          hls.attachMedia(video);
+          hls.on(Hls.Events.MANIFEST_PARSED, start);
+
+          // Master playlists (several qualities; audio as separate renditions):
+          // keep the quality that was picked rather than hls.js's adaptive guess…
+          hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
+            if (!hls || data.levels.length < 2) return;
+            const heights = data.levels.map((l) => l.height || 0);
+            const want = Number(qualityRef.current);
+            const idx = Number.isFinite(want) && want > 0
+              ? heights.reduce((best, h, i) => (Math.abs(h - want) < Math.abs(heights[best] - want) ? i : best), 0)
+              : heights.indexOf(Math.max(...heights));
+            hls.currentLevel = idx;
+          });
+          // …and the audio language that matches Sub/Dub.
+          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e, data) => {
+            if (!hls || data.audioTracks.length < 2) return;
+            const english = (t: { lang?: string; name: string }) => /^en/i.test(t.lang ?? "") || /english/i.test(t.name);
+            const japanese = (t: { lang?: string; name: string }) => /^ja/i.test(t.lang ?? "") || /japanese/i.test(t.name);
+            const i = data.audioTracks.findIndex(preferDubRef.current ? english : japanese);
+            if (i < 0) return;
+            if (hls.audioTrack !== i) hls.audioTrack = i;
+            if (preferDubRef.current) onDubTrackRef.current?.();
+          });
+
+          hls.on(Hls.Events.ERROR, (_e, data) => {
+            if (cancelled || !data.fatal) return;
+            // Buffer/append aborts during destroy
+            if (
+              data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
+              String(data.details).toLowerCase().includes("abort")
+            ) {
+              return;
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < MAX_MEDIA_RECOVERIES) {
+              mediaRecoveries += 1;
+              try {
+                hls?.recoverMediaError();
+                return;
+              } catch {
+                /* fall through to fatal */
+              }
+            } else if (
+              data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+              networkRetries < MAX_NETWORK_RETRIES
+            ) {
+              networkRetries += 1;
+              try {
+                hls?.startLoad();
+                return;
+              } catch {
+                /* fall through to fatal */
+              }
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              reportError(CODEC_HINT);
+            } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              reportError("Network error loading stream (proxy/CDN). Try again or use Open in mpv.");
+            } else {
+              reportError(`HLS error: ${data.details}`);
+            }
+            try {
+              hls?.destroy();
+            } catch {
+              /* ignore */
+            }
+          });
+        } else if (nativeHls) {
+          video.src = playlistUrl;
+          video.addEventListener("loadedmetadata", startNative, { once: true });
+        } else {
+          reportError("HLS not supported in this WebView.");
+        }
+      })().catch((e: unknown) => {
+        reportError(e instanceof Error ? e.message : "Failed to load HLS player.");
+      });
     }
 
     return () => {
@@ -652,9 +663,26 @@ export function EmbeddedPlayer({
 
   useEffect(() => {
     if (!toast) return;
+    announce(toast, "polite");
     const t = window.setTimeout(() => setToast(null), 1800);
     return () => window.clearTimeout(t);
   }, [toast]);
+
+  useEffect(() => {
+    if (!notice) return;
+    announce(notice, "polite");
+  }, [notice]);
+
+  useEffect(() => {
+    if (err) return;
+    if (!ready) {
+      announce("Loading stream…", "polite");
+      return;
+    }
+    if (!waiting) return;
+    const t = window.setTimeout(() => announce("Buffering…", "polite"), 400);
+    return () => window.clearTimeout(t);
+  }, [err, ready, waiting]);
 
   // ── Controls ──────────────────────────────────────────────────────────────
   const togglePlay = useCallback(() => {
@@ -870,8 +898,15 @@ export function EmbeddedPlayer({
 
   useEffect(() => {
     if (!seekFlash) return;
-    const t = window.setTimeout(() => setSeekFlash(null), 650);
-    return () => window.clearTimeout(t);
+    const { side, amount } = seekFlash;
+    const announceTimer = window.setTimeout(() => {
+      announce(side === "left" ? `Seeked back ${amount} seconds` : `Seeked forward ${amount} seconds`, "polite");
+    }, 350);
+    const clearTimer = window.setTimeout(() => setSeekFlash(null), 650);
+    return () => {
+      window.clearTimeout(announceTimer);
+      window.clearTimeout(clearTimer);
+    };
   }, [seekFlash]);
 
   useEffect(() => {

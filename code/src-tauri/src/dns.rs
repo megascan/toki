@@ -20,7 +20,9 @@ const CACHE_TTL: Duration = Duration::from_secs(300);
 /// curl names ani-cli 5.1 tries (`dep_ch_failover`), in its order.
 const CURL_NAMES: [&str; 5] = ["curl_firefox135", "curl_chrome136", "curl_chrome116", "curl_ff117", "curl"];
 
-static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>> = OnceLock::new();
+type DnsCache = HashMap<String, (Instant, Vec<IpAddr>)>;
+
+static CACHE: OnceLock<Mutex<DnsCache>> = OnceLock::new();
 
 fn doh_lookup(host: &str) -> Result<Vec<IpAddr>, String> {
     let cache = CACHE.get_or_init(Default::default);

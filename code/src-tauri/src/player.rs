@@ -231,7 +231,7 @@ fn strip_ansi(s: &str) -> String {
             // ESC[ ... letter
             if chars.peek() == Some(&'[') {
                 chars.next();
-                while let Some(n) = chars.next() {
+                for n in chars.by_ref() {
                     if n.is_ascii_alphabetic() {
                         break;
                     }
@@ -298,6 +298,7 @@ struct DebugLinks {
     url: String,
     audio_url: Option<String>,
     subtitle_url: Option<String>,
+    referrer: Option<String>,
     quality_label: Option<String>,
 }
 
@@ -308,7 +309,7 @@ fn http_url(s: &str) -> Option<&str> {
 
 fn parse_debug_output(text: &str) -> Result<DebugLinks, String> {
     let text = strip_ansi(text);
-    let mut listed: Vec<(String, String)> = Vec::new();
+    let mut listed: Vec<(String, String, Option<String>)> = Vec::new();
     let mut selected: Option<String> = None;
     let mut audio_url: Option<String> = None;
     let mut subtitle_url: Option<String> = None;
@@ -335,8 +336,10 @@ fn parse_debug_output(text: &str) -> Result<DebugLinks, String> {
             "subs" if subtitle_url.is_none() => subtitle_url = http_url(t).map(str::to_string),
             _ => {
                 if let Some((q, rest)) = t.split_once('>') {
-                    if let Some(u) = http_url(rest.split('|').next().unwrap_or(rest)) {
-                        listed.push((q.trim().to_string(), u.to_string()));
+                    let mut cols = rest.split('|');
+                    if let Some(u) = cols.next().and_then(http_url) {
+                        let referrer = cols.next().and_then(http_url).map(str::to_string);
+                        listed.push((q.trim().to_string(), u.to_string(), referrer));
                     }
                 }
             }
@@ -344,14 +347,12 @@ fn parse_debug_output(text: &str) -> Result<DebugLinks, String> {
     }
 
     let url = selected
-        .or_else(|| listed.first().map(|(_, u)| u.clone()))
+        .or_else(|| listed.first().map(|(_, u, _)| u.clone()))
         .ok_or_else(|| String::from("ani-cli did not return a stream URL"))?;
-    let quality_label = listed
-        .iter()
-        .find(|(_, u)| *u == url)
-        .or(listed.first())
-        .map(|(q, _)| q.clone());
-    Ok(DebugLinks { url, audio_url, subtitle_url, quality_label })
+    let matched = listed.iter().find(|(_, u, _)| *u == url).or(listed.first());
+    let quality_label = matched.map(|(q, _, _)| q.clone());
+    let referrer = matched.and_then(|(_, _, r)| r.clone());
+    Ok(DebugLinks { url, audio_url, subtitle_url, referrer, quality_label })
 }
 
 /// Captured mpv argv from a fake player (name must contain "mpv" so ani-cli
@@ -366,12 +367,109 @@ struct CapturedPlayArgs {
     skip_args: Vec<String>,
 }
 
-/// mpv flags ani-skip emits (via ani-cli `--skip`). Only these are forwarded
-/// to Toki's mpv, so the frontend can't smuggle arbitrary options through.
+/// Candidate mpv user scripts directories where `ani-skip`'s `skip.lua` may live.
+fn trusted_mpv_scripts_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(mpv_home) = std::env::var_os("MPV_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(mpv_home).join("scripts"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(xdg).join("mpv").join("scripts"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(home).join(".config").join("mpv").join("scripts"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(appdata).join("mpv").join("scripts"));
+        }
+    }
+    dirs
+}
+
+fn validate_skip_script(raw_path: &str) -> Option<String> {
+    if raw_path.is_empty() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(raw_path).ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    if canonical.file_name().and_then(|n| n.to_str()) != Some("skip.lua") {
+        return None;
+    }
+    let in_trusted_dir = trusted_mpv_scripts_dirs().into_iter().any(|dir| {
+        std::fs::canonicalize(dir)
+            .map(|canon_dir| canonical.starts_with(&canon_dir) && canonical != canon_dir)
+            .unwrap_or(false)
+    });
+    if !in_trusted_dir {
+        return None;
+    }
+    Some(format!("--script={}", canonical.display()))
+}
+
+fn validate_chapters_file(raw_path: &str) -> Option<String> {
+    if raw_path.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw_path);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let canon_temp = std::fs::canonicalize(std::env::temp_dir()).ok()?;
+    if !canonical.is_file() || !canonical.starts_with(&canon_temp) || canonical == canon_temp {
+        return None;
+    }
+    Some(format!("--chapters-file={}", canonical.display()))
+}
+
+fn validate_script_opts(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ',' | '=' | '-'))
+    {
+        return None;
+    }
+    for entry in value.split(',') {
+        let (key, val) = entry.split_once('=')?;
+        if !key.starts_with("skip-") || key.len() <= "skip-".len() || val.is_empty() {
+            return None;
+        }
+    }
+    Some(format!("--script-opts={value}"))
+}
+
+/// Strictly validate an mpv flag emitted by ani-skip (via ani-cli `--skip`).
+/// Returns the canonicalized/validated flag string if allowed, or `None` to drop it.
+fn validate_skip_flag(arg: &str) -> Option<String> {
+    if let Some(path) = arg.strip_prefix("--script=") {
+        return validate_skip_script(path);
+    }
+    if let Some(path) = arg.strip_prefix("--chapters-file=") {
+        return validate_chapters_file(path);
+    }
+    if let Some(opts) = arg.strip_prefix("--script-opts=") {
+        return validate_script_opts(opts);
+    }
+    None
+}
+
+/// mpv flags ani-skip emits (via ani-cli `--skip`). Only strictly validated
+/// flags are forwarded to Toki's mpv, so the frontend or a tampered resolver
+/// can't smuggle arbitrary scripts or options through.
+#[cfg(test)]
 fn is_skip_flag(arg: &str) -> bool {
-    ["--chapters-file=", "--script-opts=", "--script="]
-        .iter()
-        .any(|p| arg.starts_with(p))
+    validate_skip_flag(arg).is_some()
 }
 
 fn parse_captured_mpv_args(text: &str) -> CapturedPlayArgs {
@@ -401,8 +499,8 @@ fn parse_captured_mpv_args(text: &str) -> CapturedPlayArgs {
             out.matched_title = Some(v.to_string());
             continue;
         }
-        if is_skip_flag(line) {
-            out.skip_args.push(line.to_string());
+        if let Some(validated) = validate_skip_flag(line) {
+            out.skip_args.push(validated);
             continue;
         }
         if line.starts_with('-') {
@@ -574,6 +672,58 @@ fn find_max_provider_episode(t: AniTarget, hi_hint: u32) -> Option<u32> {
     Some(best)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_resolve_result(
+    url: String,
+    subtitle_url: Option<String>,
+    audio_url: Option<String>,
+    referrer: Option<String>,
+    matched_title: Option<String>,
+    quality_label: Option<String>,
+    mpv_extra_args: Vec<String>,
+    skip_applied: bool,
+    upgrade_master: impl FnOnce(&str, Option<&str>) -> Option<String>,
+) -> ResolveResult {
+    let (url, audio_url) = match audio_url {
+        Some(a) => (url, Some(a)),
+        None => (upgrade_master(&url, referrer.as_deref()).unwrap_or(url), None),
+    };
+    ResolveResult {
+        url,
+        subtitle_url,
+        audio_url,
+        referrer,
+        matched_title,
+        quality_label,
+        mpv_extra_args,
+        skip_applied,
+        ok: true,
+    }
+}
+
+fn resolve_from_debug(
+    debug: DebugLinks,
+    captured: CapturedPlayArgs,
+    skip: bool,
+    upgrade_master: impl FnOnce(&str, Option<&str>) -> Option<String>,
+) -> ResolveResult {
+    let referrer = debug.referrer.or(captured.referrer);
+    let audio_url = debug.audio_url.or(captured.audio_url);
+    let subtitle_url = debug.subtitle_url.or(captured.subtitle_url);
+    let skip_applied = skip && !captured.skip_args.is_empty();
+    build_resolve_result(
+        debug.url,
+        subtitle_url,
+        audio_url,
+        referrer,
+        captured.matched_title,
+        debug.quality_label,
+        captured.skip_args,
+        skip_applied,
+        upgrade_master,
+    )
+}
+
 fn validate_query(raw: &str) -> Result<&str, String> {
     let query = raw.trim();
     if query.is_empty() {
@@ -640,37 +790,28 @@ pub fn player_resolve(args: ResolveArgs) -> Result<ResolveResult, String> {
         let quality_label = parse_debug_output(&combined)
             .ok()
             .and_then(|d| d.quality_label);
-        let (url, audio_url) = match captured.audio_url {
-            Some(a) => (url, Some(a)),
-            None => (crate::stream_proxy::master_with_audio(&url, captured.referrer.as_deref()).unwrap_or(url), None),
-        };
-        return Ok(ResolveResult {
+        return Ok(build_resolve_result(
             url,
-            subtitle_url: captured.subtitle_url,
-            audio_url,
-            referrer: captured.referrer,
-            matched_title: captured.matched_title,
+            captured.subtitle_url,
+            captured.audio_url,
+            captured.referrer,
+            captured.matched_title,
             quality_label,
-            mpv_extra_args: captured.skip_args,
-            skip_applied: skip,
-            ok: true,
-        });
+            captured.skip_args,
+            skip,
+            crate::stream_proxy::master_with_audio,
+        ));
     }
 
-    // Fallback: debug player (URL only — no referrer).
+    // Fallback: debug player (preserve referrer and any captured metadata).
     let debug_out = run_ani_cli_debug(target, args.episode);
     match parse_debug_output(&debug_out) {
-        Ok(DebugLinks { url, audio_url, subtitle_url, quality_label }) => Ok(ResolveResult {
-            url,
-            subtitle_url,
-            audio_url,
-            referrer: None,
-            matched_title: None,
-            quality_label,
-            mpv_extra_args: Vec::new(),
-            skip_applied: false,
-            ok: true,
-        }),
+        Ok(debug) => Ok(resolve_from_debug(
+            debug,
+            captured,
+            skip,
+            crate::stream_proxy::master_with_audio,
+        )),
         Err(_) => {
             let merged = format!("{combined}\n{debug_out}");
             let mut msg = classify_ani_cli_failure(&merged, args.episode);
@@ -739,9 +880,11 @@ fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     Some(&s[at..at + len])
 }
 
+type SearchMetaMap = std::collections::HashMap<String, (Option<String>, Option<String>, Option<u32>)>;
+
 /// Type / episode count / Japanese name per listing slug, from the result cards.
 /// Kept apart from `parse_search` so ani-cli's own `-S` order is untouched.
-fn search_meta(main: &str) -> std::collections::HashMap<String, (Option<String>, Option<String>, Option<u32>)> {
+fn search_meta(main: &str) -> SearchMetaMap {
     let mut out = std::collections::HashMap::new();
     for card in main.split("<div class=\"flw-item").skip(1) {
         let Some(detail) = card.split("<div class=\"film-detail\">").nth(1) else { continue };
@@ -1002,25 +1145,68 @@ fn installed_provider(ani_cli_path: Option<&str>) -> Result<Provider, String> {
     provider_from_script(&script)
 }
 
-fn provider_fetch(provider: &Provider, path: &str, query: Option<(&str, &str)>) -> Result<String, String> {
+const PROVIDER_MAX_RETRIES: usize = 2;
+const PROVIDER_BACKOFF_BASE_MS: u64 = 250;
+const PROVIDER_RETRY_CAP: Duration = Duration::from_secs(5);
+
+fn is_cloudflare_block(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("<title>just a moment")
+}
+
+fn provider_retry_delay(attempt: usize, retry_after: Option<&str>) -> Duration {
+    if let Some(secs) = retry_after.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Duration::from_secs(secs).min(PROVIDER_RETRY_CAP);
+    }
+    let mult = 1u64.checked_shl(attempt as u32).unwrap_or(u64::MAX);
+    Duration::from_millis(PROVIDER_BACKOFF_BASE_MS.saturating_mul(mult)).min(PROVIDER_RETRY_CAP)
+}
+
+fn provider_fetch_with(
+    provider: &Provider,
+    path: &str,
+    query: Option<(&str, &str)>,
+    max_retries: usize,
+    mut sleep: impl FnMut(Duration),
+) -> Result<String, String> {
     let url = format!("{}{}", provider.base, path);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .user_agent(&provider.agent)
-        .build();
-    let mut req = agent.get(&url);
-    if let Some((k, v)) = query {
-        req = req.query(k, v);
+    for attempt in 0..=max_retries {
+        let mut req = crate::dns::stream_agent()
+            .get(&url)
+            .set("User-Agent", &provider.agent)
+            .timeout(Duration::from_secs(10));
+        if let Some((k, v)) = query {
+            req = req.query(k, v);
+        }
+        match req.call() {
+            Ok(resp) => {
+                let page = resp.into_string().map_err(|e| format!("Search failed: {e}"))?;
+                if is_cloudflare_block(&page) {
+                    return Err("Search blocked by Cloudflare".into());
+                }
+                return Ok(page);
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let retry_after = resp.header("Retry-After").map(str::to_string);
+                let cf_mitigated = resp.header("cf-mitigated").is_some();
+                let body = resp.into_string().unwrap_or_default();
+                if cf_mitigated || is_cloudflare_block(&body) {
+                    return Err("Search blocked by Cloudflare".into());
+                }
+                let retryable = code == 429 || (500..=599).contains(&code);
+                if retryable && attempt < max_retries {
+                    sleep(provider_retry_delay(attempt, retry_after.as_deref()));
+                    continue;
+                }
+                return Err(format!("Search failed: HTTP {code}"));
+            }
+            Err(e) => return Err(format!("Search failed: {e}")),
+        }
     }
-    let page = match req.call() {
-        Ok(resp) => resp.into_string().map_err(|e| format!("Search failed: {e}"))?,
-        Err(ureq::Error::Status(code, _)) => return Err(format!("Search failed: HTTP {code}")),
-        Err(e) => return Err(format!("Search failed: {e}")),
-    };
-    if page.to_ascii_lowercase().contains("<title>just a moment") {
-        return Err("Search blocked by Cloudflare".into());
-    }
-    Ok(page)
+    unreachable!()
+}
+
+fn provider_fetch(provider: &Provider, path: &str, query: Option<(&str, &str)>) -> Result<String, String> {
+    provider_fetch_with(provider, path, query, PROVIDER_MAX_RETRIES, std::thread::sleep)
 }
 
 #[tauri::command(async)]
@@ -1303,6 +1489,19 @@ fn miruro_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> 
     Ok(ListingInfo { aired: parse_miruro_aired(&page), seasons: parse_miruro_seasons(&page), episode_count, episodes })
 }
 
+fn hianime_listing(provider: &Provider, id: &str) -> Result<ListingInfo, String> {
+    let page = provider_fetch(provider, &format!("/{id}"), None)?;
+    let num = id.rsplit('-').next().unwrap_or("");
+    let episodes = if num.is_empty() {
+        Vec::new()
+    } else {
+        let list = provider_fetch(provider, &format!("/api/theme/episode/list/{num}"), None)?;
+        parse_episode_list(&list, id)
+    };
+    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
+    Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+}
+
 #[tauri::command(async)]
 pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
     let id = args.id.trim();
@@ -1316,13 +1515,7 @@ pub fn player_listing(args: SeasonsArgs) -> Result<ListingInfo, String> {
     if id.contains('_') {
         return Err("Bad listing id".into());
     }
-    let page = provider_fetch(&provider, &format!("/{id}"), None)?;
-    let num = id.rsplit('-').next().unwrap_or("");
-    let episodes = provider_fetch(&provider, &format!("/api/theme/episode/list/{num}"), None)
-        .map(|list| parse_episode_list(&list, id))
-        .unwrap_or_default();
-    let episode_count = (!episodes.is_empty()).then_some(episodes.len() as u32);
-    Ok(ListingInfo { aired: parse_aired(&page), seasons: parse_seasons(&page), episode_count, episodes })
+    hianime_listing(&provider, id)
 }
 
 // ─── Playback session (mpv + IPC) ───────────────────────────────────────────
@@ -1422,7 +1615,7 @@ pub fn player_play(args: PlayArgs) -> Result<PlaySession, String> {
     if let Some(audio) = args.audio_url.as_deref().and_then(http_url) {
         cmd.arg(format!("--audio-file={audio}"));
     }
-    for extra in args.mpv_extra_args.iter().filter(|a| is_skip_flag(a)) {
+    for extra in args.mpv_extra_args.iter().filter_map(|a| validate_skip_flag(a)) {
         cmd.arg(extra);
     }
     if let Some(start) = args.start.filter(|s| s.is_finite() && *s > 0.0) {
@@ -1589,20 +1782,20 @@ pub fn player_session_active() -> bool {
     SESSION
         .lock()
         .ok()
-        .and_then(|mut g| {
+        .map(|mut g| {
             if let Some(s) = g.as_mut() {
                 match s.child.try_wait() {
                     Ok(Some(_)) => {
                         let path = s.ipc_path.clone();
                         let _ = std::fs::remove_file(path);
                         *g = None;
-                        Some(false)
+                        false
                     }
-                    Ok(None) => Some(true),
-                    Err(_) => Some(false),
+                    Ok(None) => true,
+                    Err(_) => false,
                 }
             } else {
-                Some(false)
+                false
             }
         })
         .unwrap_or(false)
@@ -1636,22 +1829,173 @@ https://hls.example/index.m3u8
         assert!(c.skip_args.is_empty());
     }
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     #[test]
     fn captures_only_ani_skip_flags() {
-        let sample = r#"
---chapters-file=/tmp/ani-skip.chapters
---script-opts=skip-skip_chapters=op
---script=/home/u/.config/mpv/scripts/skip.lua
---no-terminal
---referrer=https://example.com/
-https://hls.example/index.m3u8
-"#;
-        let c = parse_captured_mpv_args(sample);
-        assert_eq!(c.skip_args.len(), 3);
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let base = std::env::temp_dir().join(format!(
+            "toki-skip-flag-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let scripts_dir = base.join("mpv-home").join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        let valid_chapters = base.join("ani-skip.chapters");
+        std::fs::write(&valid_chapters, ";FFMETADATA1\n").unwrap();
+
+        let valid_script = scripts_dir.join("skip.lua");
+        std::fs::write(&valid_script, "-- valid skip.lua\n").unwrap();
+
+        let wrong_name_script = scripts_dir.join("evil.lua");
+        std::fs::write(&wrong_name_script, "-- evil\n").unwrap();
+
+        let marker_script = std::env::temp_dir().join("toki-marker-script.lua");
+        std::fs::write(&marker_script, "-- marker\n").unwrap();
+
+        let _mpv_home = EnvGuard::set("MPV_HOME", base.join("mpv-home"));
+
+        let sample = format!(
+            "\n--chapters-file={}\n--script-opts=skip-skip_chapters=op,skip-op_start=12.5\n--script={}\n--script=/tmp/toki-marker-script.lua\n--script={}\n--script=~/.config/mpv/scripts/../../tmp/x.lua\n--script={}/../../toki-marker-script.lua\n--script-opts=osc-layout=box\n--script-opts=skip-op=1,osc-x=2\n--script-opts=skip-op=1;rm -rf /\n--chapters-file=/etc/hosts\n--no-terminal\n--referrer=https://example.com/\nhttps://hls.example/index.m3u8\n",
+            valid_chapters.display(),
+            valid_script.display(),
+            wrong_name_script.display(),
+            scripts_dir.display(),
+        );
+        let c = parse_captured_mpv_args(&sample);
+        assert_eq!(c.skip_args.len(), 3, "got: {:?}", c.skip_args);
         assert!(c.skip_args.iter().all(|a| is_skip_flag(a)));
         assert_eq!(c.url.as_deref(), Some("https://hls.example/index.m3u8"));
+
+        // Negative cases for individual flags
         assert!(!is_skip_flag("--no-terminal"));
         assert!(!is_skip_flag("--input-ipc-server=/tmp/x"));
+        assert!(!is_skip_flag(&format!("--script={}", marker_script.display())));
+        assert!(!is_skip_flag(&format!("--script={}", wrong_name_script.display())));
+        assert!(!is_skip_flag("--script=~/.config/mpv/scripts/../../tmp/x.lua"));
+        assert!(!is_skip_flag(&format!(
+            "--script={}/../../{}",
+            scripts_dir.display(),
+            marker_script.file_name().unwrap().to_string_lossy()
+        )));
+        assert!(!is_skip_flag("--script-opts="));
+        assert!(!is_skip_flag("--script-opts=osc-layout=box"));
+        assert!(!is_skip_flag("--script-opts=skip-=1"));
+        assert!(!is_skip_flag("--script-opts=skip-op="));
+        assert!(!is_skip_flag("--script-opts=skip-op=1,"));
+        assert!(!is_skip_flag("--script-opts=skip-op=1,other-opt=2"));
+        assert!(!is_skip_flag("--script-opts=skip-op=1;id"));
+        assert!(!is_skip_flag("--chapters-file="));
+        // Non-temp regular file must be rejected
+        let non_temp = std::env::current_dir().unwrap().join("Cargo.toml");
+        if non_temp.is_file() {
+            assert!(!is_skip_flag(&format!("--chapters-file={}", non_temp.display())));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlinked chapters file inside temp_dir must be rejected
+            let sym_chapters = base.join("sym.chapters");
+            symlink(&valid_chapters, &sym_chapters).unwrap();
+            assert!(!is_skip_flag(&format!("--chapters-file={}", sym_chapters.display())));
+
+            // Symlinked skip.lua pointing outside scripts dir must be rejected
+            let sym_dir = base.join("sym-mpv-home").join("scripts");
+            std::fs::create_dir_all(&sym_dir).unwrap();
+            let sym_script = sym_dir.join("skip.lua");
+            symlink(&marker_script, &sym_script).unwrap();
+            let _sym_home = EnvGuard::set("MPV_HOME", base.join("sym-mpv-home"));
+            assert!(!is_skip_flag(&format!("--script={}", sym_script.display())));
+        }
+
+        let _ = std::fs::remove_file(&marker_script);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_play_drops_untrusted_script_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let base = std::env::temp_dir().join(format!(
+            "toki-player-play-repro-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let argv_log = base.join("mpv-argv.log");
+        let marker_script = std::env::temp_dir().join("toki-marker-script.lua");
+        std::fs::write(&marker_script, "-- marker\n").unwrap();
+
+        let stub_mpv = bin_dir.join("mpv");
+        let stub_body = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"mpv 0.38.0-stub\"\n  exit 0\nfi\nout='{}'\n: > \"$out\"\nfor a in \"$@\"; do\n  printf '%s\\n' \"$a\" >> \"$out\"\n  case \"$a\" in\n    --input-ipc-server=*) : > \"${{a#--input-ipc-server=}}\" ;;\n  esac\ndone\nsleep 0.2\n",
+            argv_log.display()
+        );
+        std::fs::write(&stub_mpv, stub_body).unwrap();
+        let mut perms = std::fs::metadata(&stub_mpv).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_mpv, perms).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let _path_guard = EnvGuard::set("PATH", format!("{}:{orig_path}", bin_dir.display()));
+
+        let args = PlayArgs {
+            url: "https://example.invalid/stream.m3u8".to_string(),
+            subtitle_url: None,
+            audio_url: None,
+            referrer: None,
+            title: Some("Verify Test".to_string()),
+            mpv_extra_args: vec![
+                "--script=/tmp/toki-marker-script.lua".to_string(),
+                "--script-opts=skip-skip_chapters=op".to_string(),
+            ],
+            start: None,
+        };
+        let _ = player_play(args);
+        let _ = player_stop();
+
+        let captured = std::fs::read_to_string(&argv_log).unwrap_or_default();
+        assert!(
+            !captured.lines().any(|l| l == "--script=/tmp/toki-marker-script.lua"),
+            "untrusted --script flag leaked into mpv argv:\n{captured}"
+        );
+        assert!(
+            captured.lines().any(|l| l == "--script-opts=skip-skip_chapters=op"),
+            "valid --script-opts flag should be preserved in mpv argv:\n{captured}"
+        );
+
+        let _ = std::fs::remove_file(&marker_script);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1970,7 +2314,259 @@ https://ic.example/a/sub.jpeg
         assert_eq!(d.url, "https://ic.example/m/b.m3u8");
         assert_eq!(d.audio_url.as_deref(), Some("https://ic.example/m/aud.m3u8"));
         assert_eq!(d.subtitle_url.as_deref(), Some("https://ic.example/a/sub.jpeg"));
+        assert_eq!(d.referrer.as_deref(), Some("https://ultracloud.cc/"));
         assert_eq!(d.quality_label.as_deref(), Some("480p icarus-3-1"));
+    }
+
+    #[test]
+    fn parse_debug_output_no_pipe_referrer_none() {
+        let sample = "All links:\n720 >https://example.com/a.m3u8\nSelected link:\nhttps://example.com/a.m3u8\n";
+        let d = parse_debug_output(sample).unwrap();
+        assert_eq!(d.url, "https://example.com/a.m3u8");
+        assert!(d.referrer.is_none());
+    }
+
+    #[test]
+    fn provider_retry_delay_backoff_and_cap() {
+        assert_eq!(provider_retry_delay(0, None), Duration::from_millis(250));
+        assert_eq!(provider_retry_delay(1, None), Duration::from_millis(500));
+        assert_eq!(provider_retry_delay(0, Some("2")), Duration::from_secs(2));
+        assert_eq!(provider_retry_delay(0, Some(" 30 ")), Duration::from_secs(5));
+        assert_eq!(
+            provider_retry_delay(0, Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Duration::from_millis(250)
+        );
+    }
+
+    type MockResponse = (u16, Vec<(&'static str, &'static str)>, &'static str);
+    type MockHandle = std::thread::JoinHandle<Vec<(String, Option<String>)>>;
+
+    fn spawn_mock_server(responses: Vec<MockResponse>) -> (String, MockHandle) {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind mock server");
+        let base = format!("http://{}", server.server_addr());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, headers, body) in responses {
+                let Some(req) = server.recv_timeout(Duration::from_secs(5)).expect("recv") else {
+                    break;
+                };
+                let ua = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("user-agent"))
+                    .map(|h| h.value.as_str().to_string());
+                seen.push((req.url().to_string(), ua));
+                let mut resp = tiny_http::Response::from_string(body).with_status_code(status);
+                for (k, v) in headers {
+                    resp = resp.with_header(tiny_http::Header::from_bytes(k, v).unwrap());
+                }
+                req.respond(resp).expect("respond");
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    fn test_provider(base: String) -> Provider {
+        Provider { kind: ProviderKind::Hianime, base, agent: "TokiTestAgent/1.0".into() }
+    }
+
+    #[test]
+    fn provider_fetch_retries_429_and_5xx_with_backoff() {
+        let (base, handle) = spawn_mock_server(vec![
+            (429, vec![], "slow down"),
+            (503, vec![], "unavailable"),
+            (200, vec![], "ok body"),
+        ]);
+        let provider = test_provider(base);
+        let mut delays = Vec::new();
+        let body = provider_fetch_with(&provider, "/search", Some(("q", "frieren")), 2, |d| delays.push(d))
+            .expect("should recover after 2 retries");
+        assert_eq!(body, "ok body");
+        assert_eq!(delays, vec![Duration::from_millis(250), Duration::from_millis(500)]);
+        let seen = handle.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|(u, ua)| u == "/search?q=frieren" && ua.as_deref() == Some("TokiTestAgent/1.0")));
+    }
+
+    #[test]
+    fn provider_fetch_honors_and_caps_retry_after() {
+        let (base, handle) = spawn_mock_server(vec![
+            (429, vec![("Retry-After", "2")], "rate limited"),
+            (503, vec![("Retry-After", "60")], "overloaded"),
+            (200, vec![], "recovered"),
+        ]);
+        let provider = test_provider(base);
+        let mut delays = Vec::new();
+        let body = provider_fetch_with(&provider, "/search", None, 2, |d| delays.push(d))
+            .expect("should succeed");
+        assert_eq!(body, "recovered");
+        assert_eq!(delays, vec![Duration::from_secs(2), Duration::from_secs(5)]);
+        assert_eq!(handle.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn provider_fetch_exhausts_retries_on_5xx() {
+        let (base, handle) = spawn_mock_server(vec![
+            (500, vec![], "err1"),
+            (502, vec![], "err2"),
+            (503, vec![], "err3"),
+        ]);
+        let provider = test_provider(base);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&provider, "/search", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search failed: HTTP 503");
+        assert_eq!(delays, vec![Duration::from_millis(250), Duration::from_millis(500)]);
+        assert_eq!(handle.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn provider_fetch_does_not_retry_404_or_cloudflare() {
+        let (base, handle) = spawn_mock_server(vec![(404, vec![], "not found")]);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&test_provider(base), "/missing", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search failed: HTTP 404");
+        assert!(delays.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (base, handle) = spawn_mock_server(vec![(200, vec![], "<html><title>Just a moment...</title></html>")]);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&test_provider(base), "/cf200", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search blocked by Cloudflare");
+        assert!(delays.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (base, handle) = spawn_mock_server(vec![(503, vec![], "<html><title>Just a moment...</title></html>")]);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&test_provider(base), "/cf503", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search blocked by Cloudflare");
+        assert!(delays.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        let (base, handle) = spawn_mock_server(vec![(403, vec![("cf-mitigated", "challenge")], "blocked")]);
+        let mut delays = Vec::new();
+        let err = provider_fetch_with(&test_provider(base), "/cf403", None, 2, |d| delays.push(d)).unwrap_err();
+        assert_eq!(err, "Search blocked by Cloudflare");
+        assert!(delays.is_empty());
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hianime_listing_propagates_episode_list_error() {
+        let (base, handle) = spawn_mock_server(vec![
+            (200, vec![], "<div>Aired: Oct 5, 2024</div>"),
+            (404, vec![], "missing"),
+        ]);
+        let err = hianime_listing(&test_provider(base), "frieren-42").unwrap_err();
+        assert_eq!(err, "Search failed: HTTP 404");
+        let seen = handle.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "/frieren-42");
+        assert_eq!(seen[1].0, "/api/theme/episode/list/42");
+
+        // Empty trailing numeric segment skips episode-list fetch cleanly.
+        let (base, handle) = spawn_mock_server(vec![(200, vec![], "<div>Aired: Oct 5, 2024</div>")]);
+        let info = hianime_listing(&test_provider(base), "frieren-").unwrap();
+        assert!(info.episodes.is_empty());
+        assert!(info.episode_count.is_none());
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn debug_fallback_preserves_metadata_and_upgrades_master() {
+        let debug = DebugLinks {
+            url: "https://cdn.example/1080/index.m3u8".into(),
+            audio_url: None,
+            subtitle_url: None,
+            referrer: Some("https://embed.example/".into()),
+            quality_label: Some("1080p".into()),
+        };
+        let captured = CapturedPlayArgs {
+            url: None,
+            audio_url: None,
+            referrer: Some("https://fallback.example/".into()),
+            subtitle_url: Some("https://cdn.example/sub.vtt".into()),
+            matched_title: Some("Frieren Episode 1".into()),
+            skip_args: vec!["--chapters-file=/tmp/ch".into()],
+        };
+        let mut seen_upgrade = None;
+        let res = resolve_from_debug(debug, captured, true, |url, referrer| {
+            seen_upgrade = Some((url.to_string(), referrer.map(str::to_string)));
+            Some("https://cdn.example/master.m3u8".into())
+        });
+        assert_eq!(
+            seen_upgrade,
+            Some(("https://cdn.example/1080/index.m3u8".into(), Some("https://embed.example/".into())))
+        );
+        assert_eq!(res.url, "https://cdn.example/master.m3u8");
+        assert!(res.audio_url.is_none());
+        assert_eq!(res.referrer.as_deref(), Some("https://embed.example/"));
+        assert_eq!(res.subtitle_url.as_deref(), Some("https://cdn.example/sub.vtt"));
+        assert_eq!(res.matched_title.as_deref(), Some("Frieren Episode 1"));
+        assert_eq!(res.quality_label.as_deref(), Some("1080p"));
+        assert_eq!(res.mpv_extra_args, vec!["--chapters-file=/tmp/ch"]);
+        assert!(res.skip_applied);
+        assert!(res.ok);
+    }
+
+    #[test]
+    fn debug_fallback_merges_captured_and_handles_empty_state() {
+        // When debug omits referrer/audio_url, captured values are merged and master upgrade is skipped.
+        let debug = DebugLinks {
+            url: "https://cdn.example/720/index.m3u8".into(),
+            audio_url: None,
+            subtitle_url: None,
+            referrer: None,
+            quality_label: Some("720p".into()),
+        };
+        let captured = CapturedPlayArgs {
+            url: None,
+            audio_url: Some("https://cdn.example/audio.m3u8".into()),
+            referrer: Some("https://captured.example/".into()),
+            subtitle_url: None,
+            matched_title: Some("Show Ep 2".into()),
+            skip_args: Vec::new(),
+        };
+        let res = resolve_from_debug(debug, captured, true, |_, _| {
+            panic!("master_with_audio should not run when audio_url is present");
+        });
+        assert_eq!(res.url, "https://cdn.example/720/index.m3u8");
+        assert_eq!(res.audio_url.as_deref(), Some("https://cdn.example/audio.m3u8"));
+        assert_eq!(res.referrer.as_deref(), Some("https://captured.example/"));
+        assert_eq!(res.matched_title.as_deref(), Some("Show Ep 2"));
+        assert!(!res.skip_applied);
+
+        // When skip is false, skip_applied stays false even if skip_args exist.
+        let debug = DebugLinks {
+            url: "https://cdn.example/720/index.m3u8".into(),
+            audio_url: None,
+            subtitle_url: None,
+            referrer: None,
+            quality_label: None,
+        };
+        let captured = CapturedPlayArgs {
+            skip_args: vec!["--script=/tmp/skip.lua".into()],
+            ..CapturedPlayArgs::default()
+        };
+        let res = resolve_from_debug(debug, captured, false, |_, _| None);
+        assert!(!res.skip_applied);
+        assert_eq!(res.mpv_extra_args, vec!["--script=/tmp/skip.lua"]);
+
+        // Empty captured + 5.1 debug output keeps optional metadata empty.
+        let debug = DebugLinks {
+            url: "https://cdn.example/a.m3u8".into(),
+            audio_url: None,
+            subtitle_url: None,
+            referrer: None,
+            quality_label: Some("720".into()),
+        };
+        let res = resolve_from_debug(debug, CapturedPlayArgs::default(), true, |_, _| None);
+        assert_eq!(res.url, "https://cdn.example/a.m3u8");
+        assert!(res.referrer.is_none());
+        assert!(res.matched_title.is_none());
+        assert!(res.mpv_extra_args.is_empty());
+        assert!(!res.skip_applied);
+        assert!(res.ok);
     }
 
     #[test]
