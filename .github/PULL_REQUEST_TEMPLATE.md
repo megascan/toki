@@ -12,3 +12,4 @@
 - [ ] `README.md` `## Status` (and `## Layout`, if applicable) still matches shipped capabilities and open roadmap items
 - [ ] `code/README.md` updated if pages, Rust modules, scripts, or test commands changed (or N/A)
 - [ ] `docs/player-ani-cli.md` updated if player flags, provider search/parsing, proxy behavior, or playback lifecycle changed (or N/A)
+- [ ] `design.md` updated if theme tokens, borders, or contrast rules changed (or N/A)
