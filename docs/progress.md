@@ -6,7 +6,7 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 
 **Phase:** Tracker solid (AniList + local profiles) + Discovery + LAN server mode + hybrid player (ani-cli 5.2 miruro ranked search → in-app hls.js with AniSkip via loopback proxy; allowlisted mpv IPC fallback)\
 **App code:** `code/` — Tauri 2 + Vite/React; built-in AniList OAuth (`50558`) + multi-profile / local profiles (`local-list.ts`) with export/import; Discovery (`ForYouPage`, `lib/discover/`, on-device EmbeddingGemma 2 in `embedder.rs`); LAN server mode (`server.rs`); list/image/query caches; player probe/ranked search/resolve/play with in-app AniSkip; token in OS keyring  
-**Last updated:** 2026-12-17\
+**Last updated:** 2026-12-18\
 **Priority north star:** finish the v1 core loop — auto mark-watched → SQLite watch history — before Pace and Watch together.
 
 ## Current plan
@@ -38,10 +38,10 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 - Default notification pack after onboarding (which kinds start on).
 - “Watchable” alert: only after Play resolve, or airing-time + softer “checking sources”.
 - **True in-window libmpv embed** on Linux vs keeping in-app hls.js + external mpv long-term.
-- shadcn/ui + Radix are "mandatory" in `stack.md` but not adopted (hand-rolled Tailwind so far): adopt, or relax the stack rule.
 
 ## Settled (recent)
 
+- **UI kit & stack reconciliation (`docs/stack.md`):** Relaxed the mandatory `shadcn/ui + Radix` rule because the shipped frontend already delivers its full component library (`code/src/components/`, `code/src/components/show/`) with hand-rolled **Tailwind CSS 4**, `lucide-react`, `clsx`, and `tailwind-merge` and zero `@radix-ui/*` dependencies. Reconciled `docs/stack.md` to match the shipped architecture: `tauri-plugin-store` JSON persistence (`localStorage` in browser preview, SQLite deferred), the 10-module / 28-command Rust backend, in-app AniSkip, offline local profiles + export/import, LAN server mode, on-device EmbeddingGemma 2 (ONNX Runtime 1.28.3), `tokiimg://` artwork caching, and opt-in Discord webhooks.
 - **Repo layout:** app lives under `code/` (not flattened to root).
 - **Build order:** AniList tracker → UI → Player → Discovery (shipped) → v1 core loop (auto mark-watched + SQLite) → Pace → Watch together last.
 - Watch together remains specified but **low priority**.
@@ -58,6 +58,11 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 ## Session log
 
 _Rotation rule: keep only the most recent entries here (up to ~5 entries / keep `docs/progress.md` under 150 lines). Move older entries verbatim to [`docs/session-log-archive.md`](./session-log-archive.md) (contains `2026-09-01` through `2026-10-12`)._
+
+### 2026-12-18 — Frontend test runner
+
+- Run frontend tests through `bun run test` from `code/`. The Node test suites share one loader, and the TypeScript check includes test files.
+- The test loader resolves directory imports to their index files and supports `.mjs` aliases.
 
 ### 2026-12-17 — Player validation and control contrast
 

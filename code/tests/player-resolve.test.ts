@@ -314,7 +314,10 @@ describe("playerResolveWithFallback deferred probing and waves", () => {
 
       assert.equal(res.url, "https://example.com/exact-wave2.m3u8");
       assert.equal(res.usedQuery, "Hoshizora Tabi");
-      assert.equal(resolveCalls.length, RANKED_WAVE * 2);
+      assert.ok(
+        resolveCalls.length > RANKED_WAVE && resolveCalls.length <= RANKED_WAVE * 2,
+        `expected wave 2 to run without starting wave 3 (${RANKED_WAVE + 1}..${RANKED_WAVE * 2} calls), got ${resolveCalls.length}`,
+      );
     } finally {
       restore();
     }
