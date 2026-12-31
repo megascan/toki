@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Settings2 } from "lucide-react";
 import { TOUCH_QUERY, useMediaQuery } from "@/lib/media-query";
 import { cn } from "@/lib/utils";
@@ -70,11 +70,14 @@ export function PlaybackMenu({
   const [view, setView] = useState<View>("main");
   const sheet = useMediaQuery(TOUCH_QUERY);
 
-  const setOpen = (next: boolean) => {
-    setOpenState(next);
-    setView("main");
-    onOpenChange?.(next);
-  };
+  const setOpen = useCallback(
+    (next: boolean) => {
+      setOpenState(next);
+      setView("main");
+      onOpenChange?.(next);
+    },
+    [onOpenChange],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -94,7 +97,7 @@ export function PlaybackMenu({
       window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, view]);
+  }, [open, view, setOpen]);
 
   const pick = (fn: () => void) => {
     fn();
