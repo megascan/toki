@@ -38,10 +38,10 @@ Living recovery file. Cursor chats die; this file is what survived. Update after
 - Default notification pack after onboarding (which kinds start on).
 - “Watchable” alert: only after Play resolve, or airing-time + softer “checking sources”.
 - **True in-window libmpv embed** on Linux vs keeping in-app hls.js + external mpv long-term.
-- shadcn/ui + Radix are "mandatory" in `stack.md` but not adopted (hand-rolled Tailwind so far): adopt, or relax the stack rule.
 
 ## Settled (recent)
 
+- **UI kit & stack reconciliation (`docs/stack.md`):** Relaxed the mandatory `shadcn/ui + Radix` rule because the shipped frontend already delivers its full component library (`code/src/components/`, `code/src/components/show/`) with hand-rolled **Tailwind CSS 4**, `lucide-react`, `clsx`, and `tailwind-merge` and zero `@radix-ui/*` dependencies. Reconciled `docs/stack.md` to match the shipped architecture: `tauri-plugin-store` JSON persistence (`localStorage` in browser preview, SQLite deferred), the 10-module / 28-command Rust backend, in-app AniSkip, offline local profiles + export/import, LAN server mode, on-device EmbeddingGemma 2 (ONNX Runtime 1.28.3), `tokiimg://` artwork caching, and opt-in Discord webhooks.
 - **Repo layout:** app lives under `code/` (not flattened to root).
 - **Build order:** AniList tracker → UI → Player → Discovery (shipped) → v1 core loop (auto mark-watched + SQLite) → Pace → Watch together last.
 - Watch together remains specified but **low priority**.

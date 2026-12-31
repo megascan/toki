@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "@tanstack/react-router";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import {
@@ -33,7 +33,6 @@ import {
   useSetResume,
   type ResumePoint,
 } from "@/lib/player/resume";
-import { EmbeddedPlayer } from "@/components/EmbeddedPlayer";
 import { PlaybackMenu } from "@/components/PlaybackMenu";
 import { Check, ExternalLink, Loader2, Play, Plus, RotateCcw, SkipForward, Square, X } from "lucide-react";
 import { usePrefs } from "@/lib/prefs";
@@ -45,6 +44,10 @@ import { CastShelf, DetailsCard, RecommendedShelf, RelatedShelf, SourceCard } fr
 import { ShowHero } from "@/components/show/ShowHero";
 import { useAuth } from "@/lib/auth-context";
 import { toast } from "@/lib/toast";
+
+const EmbeddedPlayer = lazy(() =>
+  import("@/components/EmbeddedPlayer").then((m) => ({ default: m.EmbeddedPlayer })),
+);
 
 /** Episodes of the show's direct anime prequel, for matching a provider listing that merges both. */
 function prequelEpisodes(media: { relations?: { edges: Array<{ relationType: string | null; node: { type?: string | null; episodes?: number | null } | null }> } | null }) {
@@ -661,42 +664,44 @@ export function MediaPage() {
       {embed ? (
         <div className="shrink-0 bg-black">
           <div className="relative mx-auto aspect-video w-full max-w-[calc(66svh*16/9)]">
-            <EmbeddedPlayer
-              playlistUrl={embed.playlistUrl}
-              subtitleUrl={embed.subtitleUrl}
-              title={embed.title}
-              notice={playMsg}
-              skipTimes={skipTimes}
-              startAt={embed.startAt}
-              artwork={cover}
-              settings={{
-                quality,
-                qualityLabel: embed.qualityLabel,
-                onQuality: (q, at) => void onQualityChange(q, at),
-                dub: embed.dub,
-                onDub: (d, at) => void onAudioChange(d, at),
-                autoSkip: skipIntro,
-                onAutoSkip: (on) => void onToggleSkip(on),
-              }}
-              onOpenExternal={canUseMpv ? (at) => void onPlayExternal(embed.episode, at) : undefined}
-              onClose={() => void onStop()}
-              nextLabel={embed.episode + 1 <= maxReleased ? `Episode ${embed.episode + 1}` : null}
-              onNext={() => void onPlayNext(embed.episode)}
-              onMarkWatched={() => markPlayedWatched(embed.episode)}
-              onPosition={(at, dur) => onPosition(embed.episode, at, dur)}
-              onError={(msg) => {
-                // Ignore teardown/abort noise; keep real failures local + banner once.
-                if (/aborted|interrupted/i.test(msg)) return;
-                setError(msg);
-              }}
-              preferDub={dub}
-              onDubTrack={() => {
-                // The master had an English track even though no dub source was listed.
-                setEmbed((e) => (e && !e.dub ? { ...e, dub: true } : e));
-                setPlayMsg((m) => m?.replace(" · no dub found, playing sub", "") ?? m);
-              }}
-              className="absolute inset-0"
-            />
+            <Suspense fallback={null}>
+              <EmbeddedPlayer
+                playlistUrl={embed.playlistUrl}
+                subtitleUrl={embed.subtitleUrl}
+                title={embed.title}
+                notice={playMsg}
+                skipTimes={skipTimes}
+                startAt={embed.startAt}
+                artwork={cover}
+                settings={{
+                  quality,
+                  qualityLabel: embed.qualityLabel,
+                  onQuality: (q, at) => void onQualityChange(q, at),
+                  dub: embed.dub,
+                  onDub: (d, at) => void onAudioChange(d, at),
+                  autoSkip: skipIntro,
+                  onAutoSkip: (on) => void onToggleSkip(on),
+                }}
+                onOpenExternal={canUseMpv ? (at) => void onPlayExternal(embed.episode, at) : undefined}
+                onClose={() => void onStop()}
+                nextLabel={embed.episode + 1 <= maxReleased ? `Episode ${embed.episode + 1}` : null}
+                onNext={() => void onPlayNext(embed.episode)}
+                onMarkWatched={() => markPlayedWatched(embed.episode)}
+                onPosition={(at, dur) => onPosition(embed.episode, at, dur)}
+                onError={(msg) => {
+                  // Ignore teardown/abort noise; keep real failures local + banner once.
+                  if (/aborted|interrupted/i.test(msg)) return;
+                  setError(msg);
+                }}
+                preferDub={dub}
+                onDubTrack={() => {
+                  // The master had an English track even though no dub source was listed.
+                  setEmbed((e) => (e && !e.dub ? { ...e, dub: true } : e));
+                  setPlayMsg((m) => m?.replace(" · no dub found, playing sub", "") ?? m);
+                }}
+                className="absolute inset-0"
+              />
+            </Suspense>
           </div>
         </div>
       ) : null}
