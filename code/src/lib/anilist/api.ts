@@ -357,17 +357,18 @@ export async function importMediaListEntry(token: string, input: ImportListInput
  */
 export async function fetchMediaSummaries(ids: number[], by: "anilist" | "mal" = "anilist"): Promise<Media[]> {
   const unique = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
-  const out: Media[] = [];
-  for (let i = 0; i < unique.length; i += 50) {
-    const chunk = unique.slice(i, i + 50);
-    const data = await anilistRequest<{ Page: { media: Media[] } }>(
-      MEDIA_BY_IDS_QUERY,
-      by === "mal" ? { malIds: chunk } : { ids: chunk },
-      null,
-    );
-    out.push(...(data.Page.media ?? []));
-  }
-  return out;
+  const chunks: number[][] = [];
+  for (let i = 0; i < unique.length; i += 50) chunks.push(unique.slice(i, i + 50));
+  const pages = await Promise.all(
+    chunks.map((chunk) =>
+      anilistRequest<{ Page: { media: Media[] } }>(
+        MEDIA_BY_IDS_QUERY,
+        by === "mal" ? { malIds: chunk } : { ids: chunk },
+        null,
+      ),
+    ),
+  );
+  return pages.flatMap((data) => data.Page.media ?? []);
 }
 
 /** Only allow canonical https://anilist.co URLs (no credentials, non-default ports, or foreign origins). */
@@ -443,6 +444,7 @@ const NEUTRAL = new Set(["season", "part", "cour", "arc", "movie", "film", "spec
 const ENGLISH = new Set(["the", "of", "a", "an", "and", "in", "on", "to", "my", "is", "with", "from", "for", "i", "you", "your", "me", "we", "at", "as", "be", "not", "how", "why", "what", "who", "this", "that", "into", "world", "story", "love", "life", "lord", "king", "hero", "girl", "girls", "boy", "demon", "sword", "magic", "school", "academy", "beyond", "end"]);
 /** Function words of other languages AniList synonyms commonly use. */
 const FOREIGN = new Set(["le", "la", "les", "des", "du", "de", "el", "los", "las", "und", "der", "die", "das", "il", "di", "del", "une", "un"]);
+// eslint-disable-next-line no-control-regex -- intentionally checks Latin + ASCII control range
 const NON_LATIN = /[^\u0000-ɏ‘-‟…]/;
 
 const words = (s: string) =>

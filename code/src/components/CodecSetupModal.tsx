@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, Loader2, MonitorPlay, RotateCw, X } from "lucide-react";
+import { StatusMessage } from "@/components/a11y";
+import { announce } from "@/lib/announcer";
 import { codecProbe, restartApp, webviewCanPlayStreams, type CodecProbe } from "@/lib/codecs";
 import { cn } from "@/lib/utils";
 
@@ -104,6 +106,7 @@ export function CodecSetupModal() {
     try {
       await navigator.clipboard.writeText(command);
       setCopied(true);
+      announce("Command copied to clipboard");
     } catch {
       /* the command stays selectable */
     }
@@ -242,16 +245,19 @@ export function CodecSetupModal() {
         ) : null}
 
         <div className="mt-5 flex items-center justify-between gap-3">
-          {installed ? (
-            <span className="text-xs text-text-muted">Open in mpv works in the meantime.</span>
-          ) : probe?.applies ? (
-            <span className="flex items-center gap-2 text-xs text-text-muted" role="status" aria-live="polite">
-              <Loader2 className="size-3.5 animate-spin" aria-hidden />
-              Waiting for install…
-            </span>
-          ) : (
-            <span />
-          )}
+          <div className="flex items-center gap-2 text-xs text-text-muted">
+            {!installed && probe?.applies ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : null}
+            <StatusMessage as="span" srOnly={installed || !probe?.applies}>
+              {installed
+                ? stuck
+                  ? "Codecs found, but the player can't use them yet."
+                  : "Codecs installed"
+                : probe?.applies
+                  ? "Waiting for install…"
+                  : ""}
+            </StatusMessage>
+            {installed ? <span>Open in mpv works in the meantime.</span> : null}
+          </div>
           <div className="flex gap-2">
             <button type="button" autoFocus={!installed} onClick={dismiss} className="toki-btn">
               Not now
