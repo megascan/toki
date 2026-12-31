@@ -12,7 +12,13 @@ import {
 import tokiMark from "@/assets/toki.svg";
 import { WatchPrefsFields } from "@/components/WatchPrefsFields";
 import { getPrefs, setPrefs, type WatchPrefs } from "@/lib/prefs";
-import { buildAuthorizeUrl, openExternal } from "@/lib/anilist/auth";
+import {
+  ANILIST_CLIENT_ID,
+  buildAuthorizeUrl,
+  clearPendingOAuthLogin,
+  openExternal,
+  startPendingOAuthLogin,
+} from "@/lib/anilist/auth";
 import { useAnimeLists } from "@/lib/anilist/hooks";
 import { useAuth } from "@/lib/auth-context";
 import { MAX_NAME_LENGTH } from "@/lib/profiles";
@@ -486,12 +492,13 @@ function OtherPersonHint() {
       </p>
       <button
         type="button"
-        onClick={() =>
+        onClick={() => {
+          const { state } = startPendingOAuthLogin();
           void navigator.clipboard
-            .writeText(buildAuthorizeUrl())
+            .writeText(buildAuthorizeUrl(ANILIST_CLIENT_ID, state))
             .then(() => setCopied(true))
-            .catch(() => undefined)
-        }
+            .catch(() => clearPendingOAuthLogin());
+        }}
         className="text-[13px] font-medium text-accent hover:underline"
       >
         {copied ? "Copied — paste it into a private window" : "Copy sign-in link"}

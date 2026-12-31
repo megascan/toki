@@ -129,10 +129,85 @@ export const ANILIST_REDIRECT_URI = "toki://auth/callback";
 export const ANILIST_PIN_CLIENT_ID =
   (import.meta.env.VITE_ANILIST_PIN_CLIENT_ID as string | undefined)?.trim() || null;
 
-export function buildAuthorizeUrl(clientId = ANILIST_CLIENT_ID): string {
+export type PendingOAuthLogin = {
+  state: string;
+  expiresAt: number;
+};
+
+const PENDING_OAUTH_KEY = "toki:pending-oauth-login";
+export const PENDING_OAUTH_TTL_MS = 5 * 60 * 1000;
+
+let memoryPendingLogin: PendingOAuthLogin | null = null;
+
+function generateOAuthState(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function readPendingLogin(): PendingOAuthLogin | null {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(PENDING_OAUTH_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<PendingOAuthLogin>;
+      if (typeof parsed.state === "string" && parsed.state.length > 0 && typeof parsed.expiresAt === "number") {
+        return { state: parsed.state, expiresAt: parsed.expiresAt };
+      }
+      return null;
+    }
+  } catch {
+    // Fall back to in-memory state when localStorage is unavailable.
+  }
+  return memoryPendingLogin;
+}
+
+function writePendingLogin(pending: PendingOAuthLogin | null): void {
+  memoryPendingLogin = pending;
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (pending) localStorage.setItem(PENDING_OAUTH_KEY, JSON.stringify(pending));
+      else localStorage.removeItem(PENDING_OAUTH_KEY);
+    }
+  } catch {
+    // In-memory state is already updated.
+  }
+}
+
+export function startPendingOAuthLogin(now = Date.now()): PendingOAuthLogin {
+  const pending: PendingOAuthLogin = {
+    state: generateOAuthState(),
+    expiresAt: now + PENDING_OAUTH_TTL_MS,
+  };
+  writePendingLogin(pending);
+  return pending;
+}
+
+export function getPendingOAuthLogin(now = Date.now()): PendingOAuthLogin | null {
+  const pending = readPendingLogin();
+  if (!pending) return null;
+  if (pending.expiresAt <= now) {
+    clearPendingOAuthLogin();
+    return null;
+  }
+  return pending;
+}
+
+export function hasPendingOAuthLogin(now = Date.now()): boolean {
+  return getPendingOAuthLogin(now) !== null;
+}
+
+export function clearPendingOAuthLogin(): void {
+  writePendingLogin(null);
+}
+
+export function buildAuthorizeUrl(clientId = ANILIST_CLIENT_ID, state?: string): string {
   const params = new URLSearchParams({
     client_id: clientId,
     response_type: "token",
+    state: state ?? generateOAuthState(),
   });
   return `https://anilist.co/api/v2/oauth/authorize?${params.toString()}`;
 }
@@ -156,7 +231,55 @@ export async function openExternal(url: string): Promise<void> {
 }
 
 export async function beginOAuthLogin(): Promise<void> {
-  await openExternal(buildAuthorizeUrl());
+  const { state } = startPendingOAuthLogin();
+  try {
+    await openExternal(buildAuthorizeUrl(ANILIST_CLIENT_ID, state));
+  } catch (err) {
+    clearPendingOAuthLogin();
+    throw err;
+  }
+}
+
+/**
+ * Strict parser for desktop OAuth deep links (`toki://auth/callback#access_token=...`).
+ * Requires an active, unexpired pending desktop login and validates a matching
+ * `state` parameter whenever returned by AniList.
+ */
+export function parseDeepLinkOAuthCallback(input: string, now = Date.now()): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (
+    parsed.protocol !== "toki:" ||
+    parsed.hostname !== "auth" ||
+    parsed.port !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.pathname !== "/callback"
+  ) {
+    return null;
+  }
+
+  if (!parsed.hash.startsWith("#") || parsed.hash.length <= 1) return null;
+
+  const hashParams = new URLSearchParams(parsed.hash.slice(1));
+  const accessToken = hashParams.get("access_token")?.trim() || null;
+  if (!accessToken) return null;
+
+  const pending = getPendingOAuthLogin(now);
+  if (!pending) return null;
+
+  if (hashParams.has("state") && hashParams.get("state") !== pending.state) return null;
+  if (parsed.searchParams.has("state") && parsed.searchParams.get("state") !== pending.state) return null;
+
+  return accessToken;
 }
 
 export function parseOAuthCallback(input: string): string | null {
