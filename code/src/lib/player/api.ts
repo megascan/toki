@@ -146,7 +146,7 @@ export async function playerProbe(aniCliPath?: string): Promise<PlayerProbeResul
   }
   try {
     const raw = await invoke<Record<string, unknown>>("player_probe", {
-      aniCliPath: aniCliPath?.trim() || null,
+      aniCliPath: inRemote() ? null : aniCliPath?.trim() || null,
     });
     const aniCli = asBin(raw.aniCli ?? raw.ani_cli);
     const mpv = asBin(raw.mpv);
@@ -182,7 +182,7 @@ export async function playerResolve(input: {
       episode: input.episode,
       quality: input.quality ?? null,
       selectNth: input.selectNth ?? null,
-      aniCliPath: input.aniCliPath?.trim() || null,
+      aniCliPath: inRemote() ? null : input.aniCliPath?.trim() || null,
       skip: input.skip ?? false,
       dub: input.dub ?? false,
       probeMaxEpisode: input.probeMaxEpisode ?? false,
@@ -213,11 +213,12 @@ const searchCache = new Map<string, { at: number; listings: Promise<SearchListin
 
 /** The provider search ani-cli runs for `query` — every listing, with its `-S` number. */
 export function playerSearch(query: string, aniCliPath?: string): Promise<SearchListing[]> {
-  const key = `${aniCliPath?.trim() ?? ""}\n${query.trim().toLowerCase()}`;
+  const effectivePath = inRemote() ? null : aniCliPath?.trim() || null;
+  const key = `${effectivePath ?? ""}\n${query.trim().toLowerCase()}`;
   const hit = searchCache.get(key);
   if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit.listings;
   const listings = invoke<SearchListing[]>("player_search", {
-    args: { query, aniCliPath: aniCliPath?.trim() || null },
+    args: { query, aniCliPath: effectivePath },
   });
   searchCache.set(key, { at: Date.now(), listings });
   listings.catch(() => searchCache.delete(key));
@@ -339,10 +340,10 @@ export async function playerResolveWithFallback(input: FallbackInput): Promise<R
       input.selectNth && input.selectNth > 1
         ? { query: queries[0], selectNth: input.selectNth }
         : undefined,
-    search: (q) => playerSearch(q, input.aniCliPath),
+    search: (q) => playerSearch(q, inRemote() ? undefined : input.aniCliPath),
     listing: (id) =>
       invoke<ListingInfo>("player_listing", {
-        args: { id, aniCliPath: input.aniCliPath?.trim() || null },
+        args: { id, aniCliPath: inRemote() ? null : input.aniCliPath?.trim() || null },
       }).then((info) => {
         if (typeof info.episodeCount === "number" && info.episodeCount > 0) {
           listingCounts.set(id, info.episodeCount);

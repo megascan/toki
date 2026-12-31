@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import qrcode from "qrcode-generator";
 import { SettingsGroup, SettingsRow, Switch } from "@/components/settings";
+import { announce } from "@/lib/announcer";
 import { useAuth } from "@/lib/auth-context";
 import { profileSeed } from "@/lib/profiles";
 
@@ -180,6 +181,7 @@ function PairGroup({ profile }: { profile: { id: number; name: string; avatar: s
             onClick={() =>
               void navigator.clipboard.writeText(url).then(() => {
                 setCopied(true);
+                announce("Pairing link copied to clipboard");
                 window.setTimeout(() => setCopied(false), 1500);
               })
             }

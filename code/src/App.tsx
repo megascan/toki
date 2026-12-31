@@ -17,6 +17,7 @@ import { ServerProfilesSync } from "@/components/ServerProfilesSync";
 import { RemoteGate } from "@/components/RemoteGate";
 import { inTauri } from "@/lib/secrets";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
+import { useRouteTitle } from "@/lib/document-title";
 import { parseOAuthCallback } from "@/lib/anilist/auth";
 import { usePrefs } from "@/lib/prefs";
 import { isLocalProfile } from "@/lib/profiles";
@@ -223,14 +224,19 @@ function AddProfileGate() {
   );
 }
 
-const rootRoute = createRootRoute({
-  component: () => (
+function RootLayout() {
+  useRouteTitle();
+  return (
     <>
       <DeepLinkBridge />
       {inTauri() ? <ServerProfilesSync /> : null}
       <Outlet />
     </>
-  ),
+  );
+}
+
+const rootRoute = createRootRoute({
+  component: RootLayout,
 });
 
 /** Setup catch-up / replay: signed-in only, full-screen like onboarding. */
@@ -248,6 +254,7 @@ function SetupGate() {
 const setupRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/setup",
+  staticData: { title: "Setup" },
   validateSearch: parseSetupSearch,
   component: SetupGate,
 });
@@ -255,18 +262,21 @@ const setupRoute = createRoute({
 const loginRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/login",
+  staticData: { title: "Sign in" },
   component: LoginGate,
 });
 
 const profilesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/profiles",
+  staticData: { title: "Profiles" },
   component: ProfilesGate,
 });
 
 const addProfileRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/profiles/add",
+  staticData: { title: "Add profile" },
   validateSearch: parseAddProfileSearch,
   component: AddProfileGate,
 });
@@ -280,18 +290,21 @@ const authedRoute = createRoute({
 const homeRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/",
+  staticData: { title: "Home" },
   component: HomePage,
 });
 
 const forYouRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/for-you",
+  staticData: { title: "For you" },
   component: ForYouPage,
 });
 
 const libraryRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/library",
+  staticData: { title: "Library" },
   validateSearch: parseLibrarySearch,
   component: LibraryPage,
 });
@@ -299,6 +312,7 @@ const libraryRoute = createRoute({
 const searchRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/search",
+  staticData: { title: "Browse" },
   validateSearch: parseBrowseFilters,
   component: SearchPage,
 });
@@ -306,6 +320,7 @@ const searchRoute = createRoute({
 const settingsRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/settings",
+  staticData: { title: "Settings" },
   validateSearch: parseSettingsSearch,
   component: SettingsPage,
 });
@@ -313,6 +328,7 @@ const settingsRoute = createRoute({
 const mediaRoute = createRoute({
   getParentRoute: () => authedRoute,
   path: "/media/$id",
+  staticData: { title: "Show" },
   component: MediaPage,
 });
 

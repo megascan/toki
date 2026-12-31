@@ -133,6 +133,30 @@ query PickTitles($ids: [Int]) {
 type PickTitles = Pick<PickMedia, "id" | "format" | "title" | "synonyms">;
 const backfilled = new Set<number>();
 
+/** Fetch missing title/synonym fields in concurrent 50-ID chunks; failed chunks are skipped. */
+export async function fetchBackfillPickTitles(
+  staleIds: number[],
+  token: string | null,
+): Promise<Map<number, PickTitles>> {
+  const fresh = new Map<number, PickTitles>();
+  const ids = [...new Set(staleIds)];
+  const chunks: number[][] = [];
+  for (let i = 0; i < ids.length; i += 50) chunks.push(ids.slice(i, i + 50));
+  const pages = await Promise.all(
+    chunks.map((chunk) =>
+      anilistRequest<{ Page: { media: PickTitles[] } }>(
+        PICK_TITLES_QUERY,
+        { ids: chunk },
+        token,
+      ).catch(() => null),
+    ),
+  );
+  for (const res of pages) {
+    for (const m of res?.Page.media ?? []) fresh.set(m.id, m);
+  }
+  return fresh;
+}
+
 /**
  * Picks saved before Toki kept synonyms have no English fallback, and an
  * upcoming show's format or English title may have been announced since.
@@ -150,16 +174,7 @@ export function useBackfillPickTitles() {
     backfilled.add(profileId);
     if (!stale.length) return;
     void (async () => {
-      const fresh = new Map<number, PickTitles>();
-      const ids = [...new Set(stale)];
-      for (let i = 0; i < ids.length; i += 50) {
-        const res = await anilistRequest<{ Page: { media: PickTitles[] } }>(
-          PICK_TITLES_QUERY,
-          { ids: ids.slice(i, i + 50) },
-          token,
-        ).catch(() => null);
-        for (const m of res?.Page.media ?? []) fresh.set(m.id, m);
-      }
+      const fresh = await fetchBackfillPickTitles(stale, token);
       if (!fresh.size) return;
       const patch = <T extends { media: PickMedia }>(p: T): T => {
         const m = fresh.get(p.media.id);
