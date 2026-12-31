@@ -12,32 +12,25 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use url::Url;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-#[derive(Debug)]
 pub struct ProxySession {
-    pub port: u16,
     token: String,
     referrer: String,
     stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    server: Arc<Server>,
 }
 
 impl Drop for ProxySession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the server with a local request so accept unblocks promptly.
-        let _ = ureq::get(&format!("http://127.0.0.1:{}/__toki_stop", self.port))
-            .timeout(Duration::from_millis(200))
-            .call();
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
+        // Ends the accept loop; in-flight requests finish on their own threads.
+        self.server.unblock();
     }
 }
 
@@ -437,12 +430,8 @@ fn respond(request: tiny_http::Request, r: Reply) {
 
 fn handle_one(request: tiny_http::Request, token: &str, referrer: &str, base: &str, stop: &AtomicBool) {
     let url_path = request.url().to_string();
-    if url_path.starts_with("/__toki_stop") {
-        let _ = request.respond(Response::from_string("bye").with_status_code(StatusCode(200)));
-        return;
-    }
     if stop.load(Ordering::SeqCst) {
-        let _ = request.respond(Response::from_string("stopped").with_status_code(StatusCode(503)));
+        respond(request, Reply::text(503, "stopped"));
         return;
     }
 
@@ -506,25 +495,52 @@ pub fn start_proxy(
         .map_err(|e| format!("proxy addr: {e}"))?
         .port();
     // tiny_http needs ownership of the listener via from_listener
-    let server = Server::from_listener(listener, None).map_err(|e| format!("proxy server: {e}"))?;
+    let server = Arc::new(
+        Server::from_listener(listener, None).map_err(|e| format!("proxy server: {e}"))?,
+    );
 
     let token = session_token()?;
     let base = format!("http://127.0.0.1:{port}");
     let origin = format!("{base}/{token}");
 
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_t = Arc::clone(&stop);
-    let referrer_t = referrer.clone();
-    let token_t = token.clone();
+    struct WorkerCtx {
+        token: String,
+        referrer: String,
+        base: String,
+        stop: Arc<AtomicBool>,
+    }
+    let ctx = Arc::new(WorkerCtx {
+        token: token.clone(),
+        referrer: referrer.clone(),
+        base,
+        stop: Arc::clone(&stop),
+    });
+    let accept = Arc::clone(&server);
 
-    let join = thread::Builder::new()
+    thread::Builder::new()
         .name("toki-stream-proxy".into())
         .spawn(move || {
-            // tiny_http recv blocks; check stop between requests.
-            while !stop_t.load(Ordering::SeqCst) {
-                // recv_timeout yields Ok(None) on timeout; errors are transient.
-                if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(500)) {
-                    handle_one(req, &token_t, &referrer_t, &base, &stop_t);
+            for req in accept.incoming_requests() {
+                if ctx.stop.load(Ordering::SeqCst) {
+                    respond(req, Reply::text(503, "stopped"));
+                    continue;
+                }
+                let req_slot = Arc::new(Mutex::new(Some(req)));
+                let req_for_worker = Arc::clone(&req_slot);
+                let ctx = Arc::clone(&ctx);
+                if thread::Builder::new()
+                    .name("toki-stream-req".into())
+                    .spawn(move || {
+                        if let Some(req) = req_for_worker.lock().ok().and_then(|mut g| g.take()) {
+                            handle_one(req, &ctx.token, &ctx.referrer, &ctx.base, &ctx.stop);
+                        }
+                    })
+                    .is_err()
+                {
+                    if let Some(req) = req_slot.lock().ok().and_then(|mut g| g.take()) {
+                        respond(req, Reply::text(503, "proxy overloaded"));
+                    }
                 }
             }
         })
@@ -545,24 +561,25 @@ pub fn start_proxy(
     });
 
     let session = ProxySession {
-        port,
         token,
         referrer,
         stop,
-        join: Some(join),
+        server,
     };
 
-    let mut slot = PROXY.lock().map_err(|_| "proxy lock poisoned")?;
-    // Drop previous session (stops thread).
-    *slot = Some(session);
+    // Swap previous session out under PROXY, then drop it after releasing the mutex.
+    let prev = {
+        let mut slot = PROXY.lock().map_err(|_| "proxy lock poisoned")?;
+        slot.replace(session)
+    };
+    drop(prev);
 
     Ok((playlist_url, subtitle_path, port))
 }
 
 pub fn stop_proxy() {
-    if let Ok(mut slot) = PROXY.lock() {
-        *slot = None;
-    }
+    let prev = PROXY.lock().ok().and_then(|mut slot| slot.take());
+    drop(prev);
 }
 
 pub fn proxy_active() -> bool {
@@ -656,6 +673,184 @@ mod tests {
             other => panic!("expected 404 for tokenless request, got {other:?}"),
         }
         stop_proxy();
+    }
+
+    fn spawn_mock_upstream(
+        slow_delay: Duration,
+    ) -> (
+        u16,
+        Arc<Server>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Arc::new(Server::from_listener(listener, None).unwrap());
+        let accept = Arc::clone(&server);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for req in accept.incoming_requests() {
+                let tx = tx.clone();
+                thread::spawn(move || match req.url() {
+                    "/slow" => {
+                        let _ = tx.send(());
+                        thread::sleep(slow_delay);
+                        let _ = req.respond(Response::from_string("slow-ok"));
+                    }
+                    "/fast" => {
+                        let _ = req.respond(Response::from_string("fast-ok"));
+                    }
+                    _ => {
+                        let _ = req.respond(
+                            Response::from_string("not found").with_status_code(StatusCode(404)),
+                        );
+                    }
+                });
+            }
+        });
+        (port, server, rx)
+    }
+
+    #[test]
+    fn fast_and_options_do_not_stall_behind_slow_request() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let (upstream_port, upstream, slow_started) =
+            spawn_mock_upstream(Duration::from_millis(800));
+        let slow_url = format!("http://127.0.0.1:{upstream_port}/slow");
+        let fast_url = format!("http://127.0.0.1:{upstream_port}/fast");
+
+        let (slow_proxy_url, _, _) = start_proxy(&slow_url, None, None, None).expect("start");
+        let origin = slow_proxy_url
+            .split_once("/v/")
+            .expect("proxy URL must contain /v/")
+            .0
+            .to_string();
+        let fast_proxy_url = format!("{origin}{}", proxy_path_for(&fast_url));
+
+        let slow_handle = thread::spawn(move || {
+            ureq::get(&slow_proxy_url)
+                .timeout(Duration::from_secs(5))
+                .call()
+                .expect("slow request")
+                .into_string()
+                .unwrap()
+        });
+
+        slow_started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow request should reach mock upstream");
+
+        let fast_url_for_thread = fast_proxy_url.clone();
+        let fast_handle = thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let body = ureq::get(&fast_url_for_thread)
+                .timeout(Duration::from_secs(5))
+                .call()
+                .expect("fast request")
+                .into_string()
+                .unwrap();
+            (body, start.elapsed())
+        });
+
+        let options_handle = thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let resp = ureq::request("OPTIONS", &fast_proxy_url)
+                .timeout(Duration::from_secs(5))
+                .call()
+                .expect("options preflight");
+            let status = resp.status();
+            let acao = resp.header("access-control-allow-origin").map(str::to_string);
+            (status, acao, start.elapsed())
+        });
+
+        let (fast_body, fast_elapsed) = fast_handle.join().unwrap();
+        let (options_status, options_acao, options_elapsed) = options_handle.join().unwrap();
+
+        eprintln!(
+            "benchmark concurrency: /fast={:?} OPTIONS={:?}",
+            fast_elapsed, options_elapsed
+        );
+
+        assert_eq!(fast_body, "fast-ok");
+        assert_eq!(options_status, 204);
+        assert_eq!(options_acao.as_deref(), Some("*"));
+        assert!(
+            fast_elapsed < Duration::from_millis(300),
+            "/fast stalled behind /slow: took {fast_elapsed:?}"
+        );
+        assert!(
+            options_elapsed < Duration::from_millis(300),
+            "OPTIONS preflight stalled behind /slow: took {options_elapsed:?}"
+        );
+
+        assert_eq!(slow_handle.join().unwrap(), "slow-ok");
+        stop_proxy();
+        upstream.unblock();
+    }
+
+    #[test]
+    fn stop_and_replace_proxy_unblock_while_slow_fetch_in_flight() {
+        let _serial = TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let (upstream_port, upstream, slow_started) =
+            spawn_mock_upstream(Duration::from_millis(2000));
+        let slow_url = format!("http://127.0.0.1:{upstream_port}/slow");
+        let fast_url = format!("http://127.0.0.1:{upstream_port}/fast");
+
+        // 1. stop_proxy while a 2000ms /slow fetch is active
+        let (slow_proxy_url, _, _) = start_proxy(&slow_url, None, None, None).expect("start 1");
+        let slow_handle_1 = thread::spawn(move || {
+            let _ = ureq::get(&slow_proxy_url)
+                .timeout(Duration::from_secs(5))
+                .call();
+        });
+        slow_started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow request 1 should reach mock upstream");
+
+        let stop_start = std::time::Instant::now();
+        stop_proxy();
+        let stop_elapsed = stop_start.elapsed();
+
+        // 2. Replace active session via start_proxy while a 2000ms /slow fetch is active
+        let (slow_proxy_url_2, _, _) = start_proxy(&slow_url, None, None, None).expect("start 2");
+        let slow_handle_2 = thread::spawn(move || {
+            let _ = ureq::get(&slow_proxy_url_2)
+                .timeout(Duration::from_secs(5))
+                .call();
+        });
+        slow_started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow request 2 should reach mock upstream");
+
+        let replace_start = std::time::Instant::now();
+        let (fast_proxy_url, _, _) = start_proxy(&fast_url, None, None, None).expect("replace");
+        let replace_elapsed = replace_start.elapsed();
+
+        eprintln!(
+            "benchmark teardown: stop_proxy={:?} replace_start_proxy={:?}",
+            stop_elapsed, replace_elapsed
+        );
+
+        let fast_body = ureq::get(&fast_proxy_url)
+            .timeout(Duration::from_secs(5))
+            .call()
+            .expect("new session fast request")
+            .into_string()
+            .unwrap();
+        assert_eq!(fast_body, "fast-ok");
+
+        assert!(
+            stop_elapsed < Duration::from_millis(300),
+            "stop_proxy blocked behind /slow: took {stop_elapsed:?}"
+        );
+        assert!(
+            replace_elapsed < Duration::from_millis(300),
+            "start_proxy replacement blocked behind /slow: took {replace_elapsed:?}"
+        );
+
+        stop_proxy();
+        upstream.unblock();
+        let _ = slow_handle_1.join();
+        let _ = slow_handle_2.join();
     }
 }
 

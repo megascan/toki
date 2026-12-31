@@ -66,16 +66,21 @@ describe("attachStickyScrollPadding", () => {
     const origRAF = globalThis.requestAnimationFrame;
     const origCancelRAF = globalThis.cancelAnimationFrame;
 
-    let roCallback: ResizeObserverCallback | null = null;
+    const state: {
+      roCallback: ResizeObserverCallback | null;
+      pendingRaf: FrameRequestCallback | null;
+    } = {
+      roCallback: null,
+      pendingRaf: null,
+    };
     let observedTarget: Element | null = null;
     let disconnected = false;
-    let pendingRaf: FrameRequestCallback | null = null;
     let nextRafId = 1;
     let cancelledRafId: number | null = null;
 
     class FakeResizeObserver {
       constructor(cb: ResizeObserverCallback) {
-        roCallback = cb;
+        state.roCallback = cb;
       }
       observe(target: Element) {
         observedTarget = target;
@@ -88,12 +93,12 @@ describe("attachStickyScrollPadding", () => {
 
     globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
     globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-      pendingRaf = cb;
+      state.pendingRaf = cb;
       return nextRafId++;
     }) as typeof requestAnimationFrame;
     globalThis.cancelAnimationFrame = ((id: number) => {
       cancelledRafId = id;
-      pendingRaf = null;
+      state.pendingRaf = null;
     }) as typeof cancelAnimationFrame;
 
     try {
@@ -106,24 +111,24 @@ describe("attachStickyScrollPadding", () => {
       assert.equal(container.style.setCalls, 1);
 
       // Same height via ResizeObserver should not cause a redundant DOM write.
-      roCallback?.(
+      state.roCallback?.(
         [{ borderBoxSize: [{ blockSize: 95, inlineSize: 1280 }] } as unknown as ResizeObserverEntry],
         {} as ResizeObserver,
       );
-      pendingRaf?.(16);
+      state.pendingRaf?.(16);
       assert.equal(container.style.setCalls, 1);
 
       // Wrapping toolbar grows to 135.4px -> ceil(135.4) + 8 = 144px.
-      roCallback?.(
+      state.roCallback?.(
         [{ borderBoxSize: [{ blockSize: 135.4, inlineSize: 390 }] } as unknown as ResizeObserverEntry],
         {} as ResizeObserver,
       );
-      pendingRaf?.(32);
+      state.pendingRaf?.(32);
       assert.equal(container.style.props.get(STICKY_SCROLL_VAR.top), "144px");
       assert.equal(container.style.setCalls, 2);
 
       // Schedule a pending rAF then clean up before it runs.
-      roCallback?.(
+      state.roCallback?.(
         [{ borderBoxSize: [{ blockSize: 80, inlineSize: 1280 }] } as unknown as ResizeObserverEntry],
         {} as ResizeObserver,
       );
