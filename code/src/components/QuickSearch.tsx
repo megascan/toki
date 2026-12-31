@@ -164,7 +164,10 @@ export function QuickSearch({ compact }: { compact?: boolean }) {
     retry: false,
   });
   // Older results stay up while the next query loads, but never for a cleared field.
-  const remoteMedia = debounced.length >= 2 && query ? (remote.data?.media ?? []) : [];
+  const remoteMedia = useMemo(
+    () => (debounced.length >= 2 && query ? (remote.data?.media ?? []) : []),
+    [debounced, query, remote.data?.media],
+  );
 
   // Somewhere to go before you've typed anything.
   const jumps = useMemo((): Item[] => {
