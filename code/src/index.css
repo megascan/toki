@@ -272,6 +272,14 @@
     scroll-snap-align: start;
   }
 
+  /* Vertical scrollers with sticky chrome (WCAG 2.2 SC 2.4.11 / Technique C43). */
+  .toki-scroll-pad-top {
+    scroll-padding-top: var(--sticky-scroll-pad-top, 6rem);
+  }
+  .toki-scroll-pad-bottom {
+    scroll-padding-bottom: calc(var(--sticky-scroll-pad-bottom, 4.5rem) + env(safe-area-inset-bottom, 0px));
+  }
+
   .toki-field {
     @apply w-full rounded-md border border-border-control bg-bg px-3 py-1.5 text-sm text-text;
   }
