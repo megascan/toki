@@ -10,11 +10,17 @@
  * Move with the arrows / thumbnails / ←→ (desktop) or a horizontal swipe /
  * dots (touch). No autoplay (design.md §29: no constant animation).
  */
-import { useRef, useState, type KeyboardEvent, type TouchEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type TouchEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, ChevronLeft, ChevronRight, Flame, Play, Plus, Star } from "lucide-react";
 import { animeTarget } from "@/components/AnimeMenu";
 import { StatusLabel } from "@/components/anime";
+import {
+  CROSSFADE_MS,
+  mountedSlideIndices,
+  resolveHeroLayout,
+  type BackdropVariant,
+} from "@/components/hot-hero-model";
 import { Img } from "@/components/Img";
 import { mediaDisplayTitle } from "@/lib/anilist/api";
 import { seasonLabel } from "@/lib/anilist/browse";
@@ -22,6 +28,7 @@ import { useDeleteListEntry, useHotAiring, useSaveListEntry } from "@/lib/anilis
 import type { Media, MediaListEntry, MediaListStatus } from "@/lib/anilist/types";
 import { cleanDescription } from "@/lib/discover/embedder";
 import { useListedMap } from "@/lib/discover/hooks";
+import { TOUCH_QUERY, useMediaQuery } from "@/lib/media-query";
 import { formatAllowed, usePrefs } from "@/lib/prefs";
 import { formatTimeUntil } from "@/lib/time";
 import { toast } from "@/lib/toast";
@@ -36,16 +43,65 @@ const HERO_HEIGHT =
 
 const keyArt = (m: Media) => m.coverImage.extraLarge ?? m.coverImage.large;
 
+function readRootFontSizePx() {
+  return parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+}
+
 export function HotHero() {
   const { data, isLoading } = useHotAiring();
   const prefs = usePrefs();
   const listed = useListedMap();
   const shows = (data ?? []).filter((m) => formatAllowed(m.format, prefs)).slice(0, MAX_SLIDES);
   const [picked, setPicked] = useState(0);
+  const [outgoing, setOutgoing] = useState<number | null>(null);
+  const outgoingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const [containerMetrics, setContainerMetrics] = useState<{ width: number; rootFontSize: number } | null>(null);
   const index = Math.min(picked, Math.max(0, shows.length - 1));
   const touch = useRef<{ x: number; y: number } | null>(null);
+  const hasShows = shows.length > 0;
 
-  const go = (i: number) => setPicked((i + shows.length) % shows.length);
+  useEffect(() => {
+    return () => {
+      if (outgoingTimer.current !== null) clearTimeout(outgoingTimer.current);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!hasShows) return;
+    const el = sectionRef.current;
+    if (!el) return;
+
+    const update = (width: number) => {
+      const rootFontSize = readRootFontSizePx();
+      setContainerMetrics((prev) =>
+        prev && prev.width === width && prev.rootFontSize === rootFontSize ? prev : { width, rootFontSize },
+      );
+    };
+
+    update(el.getBoundingClientRect().width);
+
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      update(entry ? entry.contentRect.width : el.getBoundingClientRect().width);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hasShows]);
+
+  const go = (i: number) => {
+    if (shows.length <= 1) return;
+    const next = ((i % shows.length) + shows.length) % shows.length;
+    if (next === index) return;
+    setOutgoing(index);
+    setPicked(next);
+    if (outgoingTimer.current !== null) clearTimeout(outgoingTimer.current);
+    outgoingTimer.current = setTimeout(() => {
+      outgoingTimer.current = null;
+      setOutgoing(null);
+    }, CROSSFADE_MS);
+  };
 
   function onKeyDown(e: KeyboardEvent) {
     if (e.key === "ArrowRight") go(index + 1);
@@ -72,9 +128,12 @@ export function HotHero() {
   }
   if (!shows.length) return null;
   const show = shows[index];
+  const layout = resolveHeroLayout(containerMetrics?.width ?? null, containerMetrics?.rootFontSize ?? 16);
+  const mountedIndices = mountedSlideIndices(shows.length, index, outgoing);
 
   return (
     <section
+      ref={sectionRef}
       className={cn("relative isolate overflow-hidden", HERO_HEIGHT)}
       aria-roledescription="carousel"
       aria-label="Hot right now"
@@ -82,10 +141,11 @@ export function HotHero() {
       onTouchStart={onTouchStart}
       onTouchEnd={onTouchEnd}
     >
-      {/* Every slide's art stays mounted so switching is a crossfade, not a reload. */}
-      {shows.map((m, i) => (
-        <Backdrop key={m.id} media={m} active={i === index} />
-      ))}
+      {/* Mount only the active, next, and outgoing crossfade slides to avoid fetching all 8 backdrops up front. */}
+      {mountedIndices.map((i) => {
+        const m = shows[i];
+        return <Backdrop key={m.id} media={m} active={i === index} variant={layout.backdrop} />;
+      })}
       {/* §6: artwork → dark gradient → text. The bottom fade hands off into the page. */}
       <div className="absolute inset-0 -z-10 bg-gradient-to-t from-bg via-bg/50 to-transparent" />
       <div className="absolute inset-0 -z-10 hidden bg-gradient-to-r from-bg/95 via-bg/60 to-transparent @3xl:block" />
@@ -94,7 +154,7 @@ export function HotHero() {
       <div className="mx-auto flex h-full w-full max-w-[1440px] flex-col justify-end px-6 pb-6 @5xl:px-8 @5xl:pb-8">
         <div className="grid items-end gap-8 @4xl:grid-cols-[minmax(0,1fr)_auto]">
           <Details key={show.id} media={show} rank={index + 1} entry={listed.get(show.id)} />
-          <Poster key={`poster-${show.id}`} media={show} />
+          {layout.showPoster ? <Poster key={`poster-${show.id}`} media={show} /> : null}
         </div>
 
         <Picker shows={shows} index={index} onPick={go} />
@@ -103,7 +163,7 @@ export function HotHero() {
   );
 }
 
-function Backdrop({ media: m, active }: { media: Media; active: boolean }) {
+function Backdrop({ media: m, active, variant }: { media: Media; active: boolean; variant: BackdropVariant }) {
   const art = keyArt(m);
   return (
     <div
@@ -112,12 +172,16 @@ function Backdrop({ media: m, active }: { media: Media; active: boolean }) {
     >
       {m.coverImage.color ? <div className="absolute inset-0 opacity-30" style={{ backgroundColor: m.coverImage.color }} /> : null}
       {/* Narrow (phones): portrait key art, full-bleed. */}
-      {art ? <Img src={art} fade={false} className="absolute inset-0 h-full w-full object-cover object-top @3xl:hidden" /> : null}
+      {variant === "portrait" && art ? (
+        <Img src={art} fade={false} className="absolute inset-0 h-full w-full object-cover object-top" />
+      ) : null}
       {/* Wide: the banner (or blurred key art) as a dimmed backdrop; the poster carries the detail. */}
-      {m.bannerImage ? (
-        <Img src={m.bannerImage} fade={false} className="absolute inset-0 hidden h-full w-full object-cover object-[center_30%] opacity-80 @3xl:block" />
-      ) : art ? (
-        <Img src={art} fade={false} className="absolute inset-0 hidden h-full w-full scale-110 object-cover opacity-50 blur-2xl @3xl:block" />
+      {variant === "wide" ? (
+        m.bannerImage ? (
+          <Img src={m.bannerImage} fade={false} className="absolute inset-0 h-full w-full object-cover object-[center_30%] opacity-80" />
+        ) : art ? (
+          <Img src={art} fade={false} className="absolute inset-0 h-full w-full scale-110 object-cover opacity-50 blur-2xl" />
+        ) : null
       ) : null}
     </div>
   );
@@ -132,7 +196,7 @@ function Poster({ media: m }: { media: Media }) {
       params={{ id: String(m.id) }}
       tabIndex={-1}
       aria-hidden
-      className="toki-step-in hidden overflow-hidden rounded-xl shadow-2xl shadow-black/60 ring-1 ring-white/10 @4xl:block"
+      className="toki-step-in block overflow-hidden rounded-xl shadow-2xl shadow-black/60 ring-1 ring-white/10"
     >
       <Img src={art} className="aspect-[2/3] h-[min(52svh,460px)] w-auto object-cover" />
     </Link>
@@ -266,41 +330,45 @@ function HeroActions({ media, entry, title }: { media: Media; entry?: MediaListE
 
 /** Desktop: arrows + key-art thumbnails. Touch: dots (and swipe). */
 function Picker({ shows, index, onPick }: { shows: Media[]; index: number; onPick: (i: number) => void }) {
+  const isTouch = useMediaQuery(TOUCH_QUERY);
   return (
     <div className="mt-6 flex items-center justify-between gap-4">
-      <div className="flex items-center gap-1.5 pointer-coarse:hidden" role="tablist" aria-label="Trending shows">
-        {shows.map((m, i) => (
-          <button
-            key={m.id}
-            type="button"
-            role="tab"
-            aria-selected={i === index}
-            aria-label={`${i + 1}: ${mediaDisplayTitle(m)}`}
-            onClick={() => onPick(i)}
-            className={cn(
-              "relative overflow-hidden rounded-md ring-2 transition-[opacity,box-shadow,transform] duration-200",
-              i === index ? "opacity-100 ring-accent" : "opacity-50 ring-transparent hover:opacity-90",
-            )}
-          >
-            <Img src={m.coverImage.medium ?? m.coverImage.large} className="h-14 w-10 object-cover" />
-          </button>
-        ))}
-      </div>
-      <div className="hidden items-center gap-1 pointer-coarse:flex" role="tablist" aria-label="Trending shows">
-        {shows.map((m, i) => (
-          <button
-            key={m.id}
-            type="button"
-            role="tab"
-            aria-selected={i === index}
-            aria-label={`${i + 1}: ${mediaDisplayTitle(m)}`}
-            onClick={() => onPick(i)}
-            className="flex h-8 items-center px-0.5"
-          >
-            <span className={cn("block h-1.5 rounded-full transition-[width,background-color] duration-200", i === index ? "w-6 bg-accent" : "w-1.5 bg-white/30")} />
-          </button>
-        ))}
-      </div>
+      {isTouch ? (
+        <div className="flex items-center gap-1" role="tablist" aria-label="Trending shows">
+          {shows.map((m, i) => (
+            <button
+              key={m.id}
+              type="button"
+              role="tab"
+              aria-selected={i === index}
+              aria-label={`${i + 1}: ${mediaDisplayTitle(m)}`}
+              onClick={() => onPick(i)}
+              className="flex h-8 items-center px-0.5"
+            >
+              <span className={cn("block h-1.5 rounded-full transition-[width,background-color] duration-200", i === index ? "w-6 bg-accent" : "w-1.5 bg-white/30")} />
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="flex items-center gap-1.5" role="tablist" aria-label="Trending shows">
+          {shows.map((m, i) => (
+            <button
+              key={m.id}
+              type="button"
+              role="tab"
+              aria-selected={i === index}
+              aria-label={`${i + 1}: ${mediaDisplayTitle(m)}`}
+              onClick={() => onPick(i)}
+              className={cn(
+                "relative overflow-hidden rounded-md ring-2 transition-[opacity,box-shadow,transform] duration-200",
+                i === index ? "opacity-100 ring-accent" : "opacity-50 ring-transparent hover:opacity-90",
+              )}
+            >
+              <Img src={m.coverImage.medium ?? m.coverImage.large} loading="lazy" className="h-14 w-10 object-cover" />
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="flex items-center gap-2">
         <span className="text-xs tabular-nums text-text-secondary" aria-live="polite">
