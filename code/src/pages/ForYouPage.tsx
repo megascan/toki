@@ -317,10 +317,10 @@ function KeepDigging() {
           : null}
       </div>
 
-      <div ref={sentinel} className="flex min-h-12 items-center justify-center" role="status">
+      <div ref={sentinel} className="flex min-h-12 items-center justify-center">
         {isError ? (
           <div className="flex items-center gap-3 text-sm text-text-secondary">
-            AniList is busy — couldn't dig further right now.
+            <span role="alert">AniList is busy — couldn't dig further right now.</span>
             <button
               type="button"
               onClick={() => void (picks.length ? fetchNextPage() : refetch())}
@@ -330,7 +330,7 @@ function KeepDigging() {
             </button>
           </div>
         ) : isFetching ? (
-          <span className="inline-flex items-center gap-2 text-sm text-text-muted">
+          <span className="inline-flex items-center gap-2 text-sm text-text-muted" role="status">
             <Loader2 className="size-4 animate-spin" aria-hidden />
             Digging through the catalogue…
           </span>
@@ -339,7 +339,9 @@ function KeepDigging() {
             Load more
           </button>
         ) : picks.length ? (
-          <span className="text-sm text-text-muted">That's everything that matches your taste — for now. Scan again as your list grows.</span>
+          <span className="text-sm text-text-muted" role="status">
+            That's everything that matches your taste — for now. Scan again as your list grows.
+          </span>
         ) : null}
       </div>
     </section>
