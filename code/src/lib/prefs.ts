@@ -15,12 +15,14 @@ export type FormatPref = "TV" | "MOVIE" | "OVA" | "SHORT";
 export type AudioPref = "sub" | "dub";
 /** "anilist" = whatever the user picked on AniList (userPreferred). */
 export type TitleLanguage = "anilist" | "english" | "romaji" | "native";
+export type ToastTiming = "default" | "extended" | "persistent";
 
 export type WatchPrefs = {
   formats: FormatPref[];
   audio: AudioPref;
   titleLanguage: TitleLanguage;
   pauseOnBlur: boolean;
+  toastTiming: ToastTiming;
 };
 
 export const DEFAULT_PREFS: WatchPrefs = {
@@ -28,6 +30,7 @@ export const DEFAULT_PREFS: WatchPrefs = {
   audio: "sub",
   titleLanguage: "anilist",
   pauseOnBlur: false,
+  toastTiming: "default",
 };
 
 /** AniList `MediaFormat` values each preference covers. */

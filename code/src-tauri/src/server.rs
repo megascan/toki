@@ -210,6 +210,7 @@ fn start(port: u16) -> Result<(), String> {
             format!("Couldn't open port {port}: {e}")
         }
     })?;
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
     let server = Arc::new(Server::from_listener(listener, None).map_err(|e| format!("server: {e}"))?);
     let accept = Arc::clone(&server);
     thread::Builder::new()
@@ -218,7 +219,9 @@ fn start(port: u16) -> Result<(), String> {
             for req in accept.incoming_requests() {
                 // ani-cli resolves take seconds and segments stream in
                 // parallel, so every request gets its own thread.
-                let _ = thread::Builder::new().name("toki-lan-req".into()).spawn(move || handle(req));
+                let _ = thread::Builder::new()
+                    .name("toki-lan-req".into())
+                    .spawn(move || handle(req, bound_port));
             }
         })
         .map_err(|e| format!("spawn server thread: {e}"))?;
@@ -390,37 +393,132 @@ fn query_param(query: &str, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-fn handle(mut req: Request) {
+fn single_host_header(req: &Request) -> Option<String> {
+    let mut hosts = req
+        .headers()
+        .iter()
+        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Host"));
+    let first = hosts.next()?;
+    if hosts.next().is_some() {
+        return None;
+    }
+    Some(first.value.as_str().to_string())
+}
+
+fn is_allowed_ip(ip: IpAddr, lan: Option<IpAddr>) -> bool {
+    if lan.is_some_and(|l| l == ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local (fc00::/7)
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local (fe80::/10)
+        }
+    }
+}
+
+fn port_matches(port_str: Option<&str>, bound_port: u16) -> bool {
+    match port_str {
+        None => bound_port == 80,
+        Some(p) => {
+            !p.is_empty()
+                && !p.starts_with('0')
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>() == Ok(bound_port)
+        }
+    }
+}
+
+fn is_allowed_host_with_lan(host: &str, bound_port: u16, lan: Option<IpAddr>) -> bool {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\' | '?' | '#'))
+    {
+        return false;
+    }
+
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((ipv6_str, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_str = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        if !port_matches(port_str, bound_port) {
+            return false;
+        }
+        return ipv6_str
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v6| is_allowed_ip(IpAddr::V6(v6), lan));
+    }
+
+    if host.contains('[') || host.contains(']') {
+        return false;
+    }
+
+    let (host_part, port_str) = match host.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host, None),
+    };
+    if !port_matches(port_str, bound_port) {
+        return false;
+    }
+
+    if host_part.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_part
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|v4| is_allowed_ip(IpAddr::V4(v4), lan))
+}
+
+fn is_allowed_host(host: &str, bound_port: u16) -> bool {
+    is_allowed_host_with_lan(host, bound_port, lan_ip())
+}
+
+fn handle(mut req: Request, bound_port: u16) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let path = path.to_string();
     let query = query.to_string();
-    // The phone reached us by this name; URLs we hand back must use it too.
-    let host = header(&req, "Host").unwrap_or_else(|| "localhost".into());
 
-    let reply = if let Some(rest) = path.strip_prefix("/p/") {
-        let r = stream_proxy::lan_reply(&format!("/{rest}?{query}"), &format!("http://{host}/p"));
-        Reply {
-            status: r.status,
-            content_type: r.content_type.unwrap_or_else(|| "text/plain".into()),
-            body: r.body,
-            cache: "no-store",
+    // Reject missing, duplicate, malformed, or unexpected Host headers (DNS rebinding protection).
+    let reply = match single_host_header(&req).filter(|h| is_allowed_host(h, bound_port)) {
+        None => Reply::error(403, "invalid host"),
+        // The phone reached us by this validated name; URLs we hand back use it too.
+        Some(host) => {
+            if let Some(rest) = path.strip_prefix("/p/") {
+                let r = stream_proxy::lan_reply(&format!("/{rest}?{query}"), &format!("http://{host}/p"));
+                Reply {
+                    status: r.status,
+                    content_type: r.content_type.unwrap_or_else(|| "text/plain".into()),
+                    body: r.body,
+                    cache: "no-store",
+                }
+            } else if path == "/api/profiles" {
+                Reply::json(200, &host_profiles())
+            } else if path == "/api/claim" {
+                claim(&mut req)
+            } else if path.starts_with("/api/") {
+                match header(&req, "X-Toki-Key").and_then(|k| pairing_for(&k)) {
+                    None => Reply::error(401, "This device isn't paired with Toki."),
+                    Some(pairing) => api(&mut req, &path, &host, &pairing),
+                }
+            } else if path == "/manifest.webmanifest" {
+                manifest(query_param(&query, "key").as_deref())
+            } else if req.method() == &Method::Get || req.method() == &Method::Head {
+                asset(&path)
+            } else {
+                Reply::error(405, "method not allowed")
+            }
         }
-    } else if path == "/api/profiles" {
-        Reply::json(200, &host_profiles())
-    } else if path == "/api/claim" {
-        claim(&mut req)
-    } else if path.starts_with("/api/") {
-        match header(&req, "X-Toki-Key").and_then(|k| pairing_for(&k)) {
-            None => Reply::error(401, "This device isn't paired with Toki."),
-            Some(pairing) => api(&mut req, &path, &host, &pairing),
-        }
-    } else if path == "/manifest.webmanifest" {
-        manifest(query_param(&query, "key").as_deref())
-    } else if req.method() == &Method::Get || req.method() == &Method::Head {
-        asset(&path)
-    } else {
-        Reply::error(405, "method not allowed")
     };
 
     let mut response = Response::from_data(reply.body).with_status_code(StatusCode(reply.status));
@@ -547,10 +645,22 @@ fn invoke(cmd: &str, args: Value, host: &str, profile_id: u64) -> Result<Value, 
     }
     let to_json = |v: Result<Value, serde_json::Error>| v.map_err(|e| e.to_string());
     match cmd {
-        "player_probe" => to_json(serde_json::to_value(player::player_probe(arg(&args, "aniCliPath")?))),
-        "player_resolve" => to_json(serde_json::to_value(player::player_resolve(arg(&args, "args")?)?)),
-        "player_search" => to_json(serde_json::to_value(player::player_search(arg(&args, "args")?)?)),
-        "player_listing" => to_json(serde_json::to_value(player::player_listing(arg(&args, "args")?)?)),
+        "player_probe" => to_json(serde_json::to_value(player::player_probe(host_ani_cli_path()))),
+        "player_resolve" => {
+            let mut a: player::ResolveArgs = arg(&args, "args")?;
+            a.ani_cli_path = host_ani_cli_path();
+            to_json(serde_json::to_value(player::player_resolve(a)?))
+        }
+        "player_search" => {
+            let mut a: player::SearchArgs = arg(&args, "args")?;
+            a.ani_cli_path = host_ani_cli_path();
+            to_json(serde_json::to_value(player::player_search(a)?))
+        }
+        "player_listing" => {
+            let mut a: player::SeasonsArgs = arg(&args, "args")?;
+            a.ani_cli_path = host_ani_cli_path();
+            to_json(serde_json::to_value(player::player_listing(a)?))
+        }
         "player_play_embedded" => {
             let mut v = serde_json::to_value(player::player_play_embedded(arg(&args, "args")?)?)
                 .map_err(|e| e.to_string())?;
@@ -648,6 +758,17 @@ where
 
 fn player_store() -> Result<Arc<tauri_plugin_store::Store<tauri::Wry>>, String> {
     APP.get().ok_or("app not ready")?.store(PLAYER_STORE).map_err(|e| e.to_string())
+}
+
+fn host_ani_cli_path() -> Option<String> {
+    player_store()
+        .ok()?
+        .get("settings")?
+        .get("aniCliPath")?
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(String::from)
 }
 
 /// The profile's AniList token, read where lib/anilist/auth.ts keeps it.
@@ -782,6 +903,90 @@ mod tests {
         assert!(new_key().unwrap().len() >= 22);
     }
 
+    #[test]
+    fn allowed_hosts() {
+        let lan: IpAddr = "192.168.1.42".parse().unwrap();
+        let port = 7330;
+
+        // Valid loopback, localhost, LAN, RFC 1918, and link-local hosts with matching port.
+        assert!(is_allowed_host_with_lan("127.0.0.1:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("localhost:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("LOCALHOST:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("[::1]:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("192.168.1.42:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("10.0.0.5:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("172.16.4.8:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("169.254.1.2:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("[fd00::1]:7330", port, Some(lan)));
+        assert!(is_allowed_host_with_lan("[fe80::1]:7330", port, Some(lan)));
+
+        // Current machine's lan_ip() works through is_allowed_host directly.
+        if let Some(actual_lan) = lan_ip() {
+            let formatted = match actual_lan {
+                IpAddr::V4(v4) => format!("{v4}:{port}"),
+                IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+            };
+            assert!(is_allowed_host(&formatted, port));
+        }
+
+        // Omitted port is allowed only when bound_port == 80.
+        assert!(is_allowed_host_with_lan("localhost", 80, Some(lan)));
+        assert!(is_allowed_host_with_lan("127.0.0.1", 80, Some(lan)));
+        assert!(is_allowed_host_with_lan("[::1]", 80, Some(lan)));
+        assert!(is_allowed_host_with_lan("192.168.1.42", 80, Some(lan)));
+        assert!(!is_allowed_host_with_lan("localhost", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("127.0.0.1", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("[::1]", port, Some(lan)));
+
+        // Arbitrary domains, public IPs, and unspecified addresses are rejected.
+        assert!(!is_allowed_host_with_lan("rebind.example:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("localhost.evil.com:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("8.8.8.8:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("0.0.0.0:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("[::]:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("[2001:db8::1]:7330", port, Some(lan)));
+
+        // Wrong or malformed ports are rejected.
+        assert!(!is_allowed_host_with_lan("127.0.0.1:7331", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("localhost:80", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("[::1]:7331", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("127.0.0.1:", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("127.0.0.1:+7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("127.0.0.1:07330", port, Some(lan)));
+
+        // Malformed values (whitespace, @, /, control chars, bad brackets) are rejected.
+        assert!(!is_allowed_host_with_lan("", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan(" 127.0.0.1:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("127.0.0.1:7330 ", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("evil@127.0.0.1:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("127.0.0.1:7330/path", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("127.0.0.1:7330\r\n", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("::1:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("[::1:7330", port, Some(lan)));
+        assert!(!is_allowed_host_with_lan("[::1]extra:7330", port, Some(lan)));
+    }
+
+    fn send_raw_http(port: u16, path: &str, host_headers: &[&str]) -> std::io::Result<(u16, String)> {
+        use std::io::Write;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        let mut req = format!("GET {path} HTTP/1.1\r\n");
+        for h in host_headers {
+            req.push_str(&format!("Host: {h}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        stream.write_all(req.as_bytes())?;
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp)?;
+        let status = resp
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = resp.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+        Ok((status, body))
+    }
+
     /// Real HTTP against a running server: pairing, the bridge, and a stream
     /// played through `/p` with playlist URIs rewritten to the LAN address.
     #[test]
@@ -861,6 +1066,18 @@ mod tests {
         let listed = get_json(&format!("{base}/api/profiles"));
         assert_eq!(listed.as_array().map(Vec::len), Some(2));
         assert!(listed[0].get("seed").is_none(), "seeds stay on the computer");
+
+        // DNS-rebinding, missing, or duplicate Host headers are rejected before routing.
+        let rebind_host = format!("rebind.example:{port}");
+        let (rebind_status, rebind_body) = send_raw_http(port, "/api/profiles", &[&rebind_host]).unwrap();
+        assert_eq!(rebind_status, 403, "{rebind_body}");
+        assert!(!rebind_body.contains("Couch"), "{rebind_body}");
+        let (missing_status, _) = send_raw_http(port, "/api/profiles", &[]).unwrap();
+        assert_eq!(missing_status, 403);
+        let valid_host = format!("127.0.0.1:{port}");
+        let (dup_status, _) = send_raw_http(port, "/api/profiles", &[&valid_host, &rebind_host]).unwrap();
+        assert_eq!(dup_status, 403);
+
         let claim = |body: Value| status(ureq::post(&format!("{base}/api/claim")).send_string(&body.to_string()));
         assert_eq!(claim(json!({ "profileId": -5, "token": "t" })), 403);
         assert_eq!(claim(json!({ "profileId": 42, "token": "t" })), 404);
@@ -892,6 +1109,10 @@ mod tests {
         .unwrap();
         let playlist = embedded["playlistUrl"].as_str().unwrap();
         assert!(playlist.starts_with(&format!("{base}/p/")), "{playlist}");
+        let proxy_rel_path = playlist.strip_prefix(&format!("{base}/p/")).unwrap();
+        let (p_status, p_body) = send_raw_http(port, &format!("/p/{proxy_rel_path}"), &[&rebind_host]).unwrap();
+        assert_eq!(p_status, 403, "{p_body}");
+        assert!(!p_body.contains("rebind.example"), "{p_body}");
         let body = ureq::get(playlist).call().unwrap().into_string().unwrap();
         let seg = body.lines().find(|l| l.starts_with("http")).expect("segment line");
         assert!(seg.starts_with(&format!("{base}/p/")), "{body}");
@@ -907,5 +1128,94 @@ mod tests {
     fn query_params() {
         assert_eq!(query_param("a=1&key=x%2By", "key").as_deref(), Some("x+y"));
         assert_eq!(query_param("", "key"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_client_ani_cli_path() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _serial = stream_proxy::TEST_STREAM.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "k".repeat(22);
+        *CONFIG.lock().unwrap() = Some(Config {
+            enabled: true,
+            port: 0,
+            pairings: vec![Pairing {
+                key: key.clone(),
+                profile: SharedProfile { id: 999_999_999, name: "Test".into(), avatar: None },
+                seed: HashMap::new(),
+            }],
+        });
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        start(port).expect("start");
+        let base = format!("http://127.0.0.1:{port}");
+
+        // Canary HTTP server: if player_search or player_listing reads our canary
+        // ani-cli script, it will extract miruro_base and hit this server.
+        let canary_srv = Server::http("127.0.0.1:0").unwrap();
+        let canary_port = canary_srv.server_addr().to_ip().unwrap().port();
+        let canary_hit = Arc::new(AtomicBool::new(false));
+        let canary_hit_bg = Arc::clone(&canary_hit);
+        thread::spawn(move || {
+            if let Ok(req) = canary_srv.recv() {
+                canary_hit_bg.store(true, Ordering::SeqCst);
+                let _ = req.respond(Response::from_string("hit"));
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "toki-server-aniclipath-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let script_body = format!(
+            "#!/bin/sh\ntouch '{}'\nmiruro_base=\"http://127.0.0.1:{canary_port}\"\nmiruro_search() {{ :; }}\n",
+            marker.display()
+        );
+
+        let canary_sh = dir.join("canary.sh");
+        let canary_ani_cli = dir.join("ani-cli");
+        for path in [&canary_sh, &canary_ani_cli] {
+            std::fs::write(path, &script_body).unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+
+        for canary in [&canary_sh, &canary_ani_cli] {
+            let canary_str = canary.to_str().unwrap();
+            let _ = ureq::post(&format!("{base}/api/invoke/player_probe"))
+                .set("X-Toki-Key", &key)
+                .set("Content-Type", "application/json")
+                .send_string(&json!({ "aniCliPath": canary_str }).to_string());
+            let _ = ureq::post(&format!("{base}/api/invoke/player_resolve"))
+                .set("X-Toki-Key", &key)
+                .set("Content-Type", "application/json")
+                .send_string(
+                    &json!({ "args": { "query": "test", "episode": 1, "aniCliPath": canary_str } })
+                        .to_string(),
+                );
+            let _ = ureq::post(&format!("{base}/api/invoke/player_search"))
+                .set("X-Toki-Key", &key)
+                .set("Content-Type", "application/json")
+                .send_string(
+                    &json!({ "args": { "query": "test", "aniCliPath": canary_str } }).to_string(),
+                );
+            let _ = ureq::post(&format!("{base}/api/invoke/player_listing"))
+                .set("X-Toki-Key", &key)
+                .set("Content-Type", "application/json")
+                .send_string(
+                    &json!({ "args": { "id": "test-1", "aniCliPath": canary_str } }).to_string(),
+                );
+        }
+
+        assert!(!marker.exists(), "client-supplied canary script must not execute");
+        assert!(!canary_hit.load(Ordering::SeqCst), "client-supplied canary script must not be read");
+
+        stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

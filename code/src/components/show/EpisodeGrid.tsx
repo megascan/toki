@@ -3,7 +3,7 @@
  * airing on a date, or not out yet. Long shows split into 100-episode pages
  * with a "go to episode" box, so One Piece doesn't render 1,180 tiles.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Loader2, Play } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -37,11 +37,14 @@ export function EpisodeGrid({
   onPlay: (ep: number) => void;
 }) {
   const pages = Math.ceil(episodes.length / PAGE);
-  const pageOf = (ep: number) => Math.min(pages - 1, Math.max(0, Math.floor((ep - 1) / PAGE)));
+  const pageOf = useCallback(
+    (ep: number) => Math.min(pages - 1, Math.max(0, Math.floor((ep - 1) / PAGE))),
+    [pages],
+  );
   const [page, setPage] = useState(() => pageOf(selected));
   const [jump, setJump] = useState("");
   // Follow the selection across pages (e.g. after "Next episode").
-  useEffect(() => setPage(pageOf(selected)), [selected, pages]);
+  useEffect(() => setPage(pageOf(selected)), [selected, pageOf]);
 
   const shown = useMemo(() => episodes.slice(page * PAGE, page * PAGE + PAGE), [episodes, page]);
 
